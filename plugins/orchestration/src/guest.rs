@@ -1,10 +1,11 @@
-use nacho_contracts::services;
-use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
+use nacho_contracts::{services, topics};
+use nacho_sdk::{InterceptOutcome, Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 use serde_json::Value;
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
+use crate::system_prompt;
 
 #[derive(Clone, Copy)]
 struct WasmHost {
@@ -52,6 +53,7 @@ impl NachoPlugin for OrchestrationPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::ORCHESTRATION)?;
+        let _ = ctx.intercept(topics::AGENT_SYSTEM_PROMPT, system_prompt::PRIORITY)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)?;
         Ok(())
@@ -69,6 +71,20 @@ impl NachoPlugin for OrchestrationPlugin {
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
         Payload::json(&output)
+    }
+
+    fn on_intercept(
+        &self,
+        _ctx: PluginCtx,
+        topic: &str,
+        data: Payload,
+    ) -> Result<InterceptOutcome, PluginError> {
+        if topic != topics::AGENT_SYSTEM_PROMPT {
+            return Ok(InterceptOutcome::Pass(data));
+        }
+        let value = request_json(&data)?;
+        let output = system_prompt::on_intercept(value).map_err(plugin_error)?;
+        Ok(InterceptOutcome::Pass(Payload::json(&output)?))
     }
 }
 

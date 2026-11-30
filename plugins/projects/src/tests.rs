@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Mutex;
 
+use nacho_contracts::agent::SystemPromptPayload;
 use nacho_contracts::projects::{
     AddProjectReq, GetSessionProjectReq, GitChangedFile, GitStatusRes, ListProjectsRes,
     ListSessionProjectsRes, LocalFsListRes, LocalFsReadRes, ProjectSessionReq, SelectProjectReq,
@@ -21,6 +22,7 @@ use crate::api;
 use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::manifest::{ID, PROVIDES, REQUIRES};
 use crate::native::ProjectsNativePlugin;
+use crate::system_prompt;
 
 #[derive(Default)]
 struct FakeHost {
@@ -402,4 +404,43 @@ fn unknown_method_is_rejected() {
     let host = FakeHost::new();
     let error = call(&host, "missing", Value::Null).expect_err("error");
     assert_eq!(error.code, "unknown_method");
+}
+
+#[test]
+fn system_prompt_interceptor_appends_bound_project_section() {
+    let host = FakeHost::new();
+    let info = add(&host, "/work/demo", Some("demo"));
+    let project_id = info["id"].as_str().unwrap().to_owned();
+    let bind = ProjectSessionReq {
+        session_id: "s1".to_owned(),
+        project_id,
+    };
+    call(&host, "bind_session", encode(&bind).unwrap()).unwrap();
+    let input = encode(&SystemPromptPayload {
+        session_id: "s1".to_owned(),
+        sections: Vec::new(),
+    })
+    .unwrap();
+    let output: SystemPromptPayload =
+        decode(block_on(system_prompt::on_intercept(&host, input)).unwrap()).unwrap();
+    assert_eq!(output.sections.len(), 1);
+    assert_eq!(output.sections[0].plugin_id, ID);
+    assert_eq!(
+        output.sections[0].text,
+        "Active project: demo at /work/demo. Git branch: main. 1 files changed."
+    );
+}
+
+#[test]
+fn system_prompt_interceptor_is_noop_when_unbound() {
+    let mut host = FakeHost::new();
+    host.cwd = None;
+    let input = encode(&SystemPromptPayload {
+        session_id: "s1".to_owned(),
+        sections: Vec::new(),
+    })
+    .unwrap();
+    let output: SystemPromptPayload =
+        decode(block_on(system_prompt::on_intercept(&host, input)).unwrap()).unwrap();
+    assert!(output.sections.is_empty());
 }

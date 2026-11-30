@@ -12,6 +12,8 @@ mod native;
 mod paths;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod store;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod system_prompt;
 #[cfg(all(test, feature = "native"))]
 mod tests;
 

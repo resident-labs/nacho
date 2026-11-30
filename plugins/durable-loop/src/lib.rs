@@ -18,6 +18,10 @@ mod pre_model;
 mod pre_model_tests;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod store;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod system_prompt;
+#[cfg(all(test, feature = "native"))]
+mod system_prompt_tests;
 #[cfg(all(test, feature = "native"))]
 mod tests;
 

@@ -66,6 +66,19 @@ pub struct TurnRes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPromptSection {
+    pub plugin_id: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemPromptPayload {
+    pub session_id: String,
+    #[serde(default)]
+    pub sections: Vec<SystemPromptSection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreModelMessage {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -77,6 +90,10 @@ pub struct PreModelPayload {
     pub session_id: String,
     pub turn_id: u64,
     pub step: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_system_prompt: Option<String>,
     #[serde(default)]
     pub append: Vec<PreModelMessage>,
 }

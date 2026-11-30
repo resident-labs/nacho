@@ -5,7 +5,6 @@ use std::sync::Mutex;
 use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::exec::{CodeModeRunRes, ExecBackendHint};
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ModelConfig, ToolCall, ToolDef};
-use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo, SessionProjectRes};
 use nacho_contracts::services;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
@@ -215,7 +214,6 @@ struct FakeHost {
     invocations: Mutex<Vec<String>>,
     tools: bool,
     extra_tools: Vec<String>,
-    project: Option<ProjectInfo>,
 }
 
 impl FakeHost {
@@ -229,7 +227,6 @@ impl FakeHost {
             (services::CODEMODE, "run") => self.run_code(),
             (services::TOOLS, "list_defs") => self.list_defs(),
             (services::TOOLS, "invoke") => self.invoke_tool(input),
-            (services::PROJECTS, "get_session_project") => self.session_project(input),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             _ => Err(HostError::new("unknown", "unknown method")),
@@ -341,14 +338,6 @@ impl FakeHost {
         })
     }
 
-    fn session_project(&self, input: Value) -> Result<Value, HostError> {
-        let request: GetSessionProjectReq = decode(input)?;
-        encode(&SessionProjectRes {
-            session_id: request.session_id,
-            project: self.project.clone(),
-        })
-    }
-
     fn kv_get(&self, input: Value) -> Result<Value, HostError> {
         let request: KvGetReq = decode(input)?;
         let value = self
@@ -415,16 +404,6 @@ fn named_tool(name: &str) -> ToolDef {
         name: name.to_owned(),
         description: String::new(),
         parameters: json!({}),
-    }
-}
-
-fn project() -> ProjectInfo {
-    ProjectInfo {
-        id: "p1".to_owned(),
-        name: "demo".to_owned(),
-        root_path: "/work/demo".to_owned(),
-        git_branch: Some("main".to_owned()),
-        changed_count: 2,
     }
 }
 
@@ -894,10 +873,7 @@ fn cancel_turn_and_turn_status_methods() {
 
 #[test]
 fn new_conversation_injects_coding_system_prompt() {
-    let host = FakeHost {
-        project: Some(project()),
-        ..FakeHost::default()
-    };
+    let host = FakeHost::default();
     host.completions
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -910,17 +886,21 @@ fn new_conversation_injects_coding_system_prompt() {
         return;
     };
     assert_eq!(first.messages[0].role, "system");
-    assert!(first.messages[0].content.contains("/work/demo"));
-    assert!(first.messages[0].content.contains("main"));
+    assert_eq!(
+        first.messages[0].content,
+        crate::system_prompt::base_prompt(&[named_tool("code_exec")])
+    );
+    assert!(
+        emitted_topics(&host)
+            .iter()
+            .any(|topic| topic == topics::AGENT_SYSTEM_PROMPT)
+    );
     assert!(first.tools.iter().any(|tool| tool.name == "code_exec"));
 }
 
 #[test]
 fn mock_provider_keeps_history_deterministic() {
-    let host = FakeHost {
-        project: Some(project()),
-        ..FakeHost::default()
-    };
+    let host = FakeHost::default();
     host.completions
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -949,36 +929,27 @@ fn real_provider_requests_stream_for_session() {
 }
 
 #[test]
-fn self_extensibility_hint_only_appears_when_devtools_tools_are_active() {
-    let without = FakeHost {
+fn durable_loop_does_not_hardcode_plugin_prompt_hints() {
+    let host = FakeHost {
         tools: true,
-        project: Some(project()),
+        extra_tools: vec![
+            "nacho_docs".to_owned(),
+            "delegate_task".to_owned(),
+            "swarm_add".to_owned(),
+        ],
         ..FakeHost::default()
     };
-    without
-        .completions
+    host.completions
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|error| error.into_inner())
         .push_back(response("ok", Vec::new()));
     let mut req = request(4, None);
     req.model_config.provider = "openai-compatible".to_owned();
-    let _ = block_on(driver::run_turn(&without, req.clone()));
-    let without_prompt = requests(&without)[0].messages[0].content.clone();
-    assert!(!without_prompt.contains("nacho_docs"));
-
-    let with_devtools = FakeHost {
-        tools: true,
-        extra_tools: vec!["nacho_docs".to_owned()],
-        project: Some(project()),
-        ..FakeHost::default()
-    };
-    with_devtools
-        .completions
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back(response("ok", Vec::new()));
-    let _ = block_on(driver::run_turn(&with_devtools, req));
-    let with_prompt = requests(&with_devtools)[0].messages[0].content.clone();
-    assert!(with_prompt.contains("nacho_docs"));
-    assert!(with_prompt.contains("https://github.com/OlaHulleberg/nacho/tree/main/docs"));
+    let _ = block_on(driver::run_turn(&host, req));
+    let prompt = requests(&host)[0].messages[0].content.clone();
+    assert!(prompt.contains("and use run_command to verify your work."));
+    assert!(prompt.contains("Available tools: read_file, write_file, run_command, nacho_docs, delegate_task, swarm_add."));
+    assert!(!prompt.contains("Orchestration:"));
+    assert!(!prompt.contains("Swarm:"));
+    assert!(!prompt.contains("Self-extensibility:"));
 }

@@ -1,7 +1,6 @@
 use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::{ChatMessage, CompleteReq, CompleteRes, ToolDef};
-use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo, SessionProjectRes};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
@@ -10,6 +9,7 @@ use crate::host::{Host, HostError, call_json};
 use crate::machine::{self, Advance, ExecCall};
 use crate::pre_model;
 use crate::store;
+use crate::system_prompt;
 
 const CODE_EXEC: &str = "code_exec";
 const MOCK_PROVIDER: &str = "mock";
@@ -107,11 +107,12 @@ fn pending_exec(checkpoint: &LoopCheckpoint, call_id: &str) -> Result<ExecCall, 
 async fn model_step<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result<(), HostError> {
     emit_thinking(host, checkpoint).await;
     store::clear_stream(host, &checkpoint.session_id).await;
-    pre_model::apply_hook(host, checkpoint).await?;
+    let tools = tool_definitions(host).await;
+    pre_model::apply_hook(host, checkpoint, &tools).await?;
     let request = CompleteReq {
         config: checkpoint.model_config.clone(),
         messages: checkpoint.messages.clone(),
-        tools: tool_definitions(host).await,
+        tools,
         stream_session_id: stream_session(checkpoint),
     };
     let result = call_json::<_, _, CompleteRes>(host, services::LLM, "complete", &request).await;
@@ -373,99 +374,18 @@ async fn cancelled<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result
 }
 
 async fn inject_system_prompt<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) {
-    let project = session_project(host, &checkpoint.session_id).await;
     let tools = tool_definitions(host).await;
+    let content = system_prompt::build(host, &checkpoint.session_id, &tools).await;
     checkpoint.messages.insert(
         0,
         ChatMessage {
             role: "system".to_owned(),
-            content: system_prompt(project.as_ref(), &tools),
+            content,
             images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         },
     );
-}
-
-async fn session_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
-    let request = GetSessionProjectReq {
-        session_id: session_id.to_owned(),
-    };
-    let response: SessionProjectRes =
-        call_json(host, services::PROJECTS, "get_session_project", &request)
-            .await
-            .ok()?;
-    response.project
-}
-
-fn system_prompt(project: Option<&ProjectInfo>, tools: &[ToolDef]) -> String {
-    let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
-    let has_shell = names.contains(&"run_command");
-    let verify = if has_shell {
-        "and use run_command to verify your work."
-    } else {
-        "and use code_exec when you need to run code."
-    };
-    let tool_list = if names.is_empty() {
-        "read_file, write_file, edit_file, list_files, search_files, code_exec".to_owned()
-    } else {
-        names.join(", ")
-    };
-    let mut prompt = format!(
-        "You are Nacho, an autonomous coding agent. Inspect the project before changing it, \
-         prefer edit_file for surgical changes, {verify} Available tools: {tool_list}. \
-         On remote runtimes, fast file and POSIX shell commands run instantly in a lightweight \
-         isolate; compilers, test suites, and native toolchains (cargo, npm, pytest, git) \
-         escalate automatically to an on-demand Linux container (or pass backend: \"container\" \
-         with an optional timeout_ms)."
-    );
-    if let Some(project) = project {
-        prompt.push_str(&format!(
-            "\nActive project: {} at {}.",
-            project.name, project.root_path
-        ));
-        if let Some(branch) = &project.git_branch {
-            prompt.push_str(&format!(" Git branch: {branch}."));
-        }
-        if project.changed_count > 0 {
-            prompt.push_str(&format!(" {} files changed.", project.changed_count));
-        }
-    }
-    append_orchestration_hints(&mut prompt, &names);
-    prompt
-}
-
-fn append_orchestration_hints(prompt: &mut String, names: &[&str]) {
-    if names.contains(&"delegate_task") {
-        prompt.push_str(
-            "\nOrchestration: use delegate_task (with role and async/wait mode) to spawn \
-             isolated subagents, task_status/task_cancel to manage them, and launch_thread, \
-             list_threads, read_thread, send_to_thread, and wait_thread to coordinate across \
-             top-level threads.",
-        );
-    }
-    if names.contains(&"swarm_add") {
-        prompt.push_str(
-            "\nSwarm: when coordinating a multi-agent swarm, use swarm_title to name the goal, \
-             swarm_add to spawn named workers (or n copies / sharded tasks), swarm_post with \
-             @mentions or @all to communicate on the shared board, swarm_read and swarm_status \
-             to check progress, and swarm_kill to retire finished workers.",
-        );
-    }
-    if names.contains(&"nacho_docs")
-        || names.contains(&"plugin_list")
-        || names.contains(&"ui_set_theme")
-    {
-        prompt.push_str(
-            "\nSelf-extensibility: you are running inside Nacho, a live hot-swappable Cordis \
-             microkernel where UI surfaces, themes, layouts, tools, and integrations are equal \
-             plugins (docs: https://github.com/OlaHulleberg/nacho/tree/main/docs). When asked \
-             to customize Nacho, live-edit the UI/theme, or build/load/toggle/install plugins, \
-             call nacho_docs first for exact contracts and recipes, use ui_* tools for instant \
-             live edits, or plugin_scaffold + wasm32-wasip2 build + plugin_load_file/wasm for \
-             stateful WASM plugins.",
-        );
-    }
 }
 
 async fn emit_thinking<H: Host>(host: &H, checkpoint: &LoopCheckpoint) {

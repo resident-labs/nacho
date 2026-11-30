@@ -178,26 +178,33 @@ async fn set_session_root<H: Host>(
     Ok(Value::Null)
 }
 
-async fn get_session_project<H: Host>(
+pub(crate) async fn session_project_info<H: Host>(
     host: &H,
-    request: GetSessionProjectReq,
-) -> Result<Value, HostError> {
-    let mut project = resolve_project(host, None, Some(&request.session_id)).await?;
-    if let Some(root_override) = store::session_root(host, &request.session_id).await? {
+    session_id: &str,
+) -> Result<Option<ProjectInfo>, HostError> {
+    let mut project = resolve_project(host, None, Some(session_id)).await?;
+    if let Some(root_override) = store::session_root(host, session_id).await? {
         if let Some(ref mut item) = project {
             item.root_path = root_override;
         } else {
             project = Some(StoredProject {
-                id: format!("wt-{}", request.session_id),
+                id: format!("wt-{session_id}"),
                 name: paths::project_name(&root_override),
                 root_path: root_override,
             });
         }
     }
-    let info = match project {
-        Some(value) => Some(enrich(host, &value).await),
-        None => None,
-    };
+    match project {
+        Some(value) => Ok(Some(enrich(host, &value).await)),
+        None => Ok(None),
+    }
+}
+
+async fn get_session_project<H: Host>(
+    host: &H,
+    request: GetSessionProjectReq,
+) -> Result<Value, HostError> {
+    let info = session_project_info(host, &request.session_id).await?;
     encode(&SessionProjectRes {
         session_id: request.session_id,
         project: info,

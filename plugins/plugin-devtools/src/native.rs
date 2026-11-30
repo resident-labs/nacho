@@ -1,11 +1,15 @@
 use std::sync::Mutex;
 
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use nacho_contracts::topics;
+use nacho_kernel::{
+    BoxFuture, Context, InterceptOutcome, KernelError, Manifest, Payload, PluginInstance,
+};
 use serde_json::Value;
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
+use crate::system_prompt;
 
 pub struct PluginDevtoolsNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -104,6 +108,7 @@ impl PluginInstance for PluginDevtoolsNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(SERVICE)?;
+            let _ = ctx.intercept(topics::AGENT_SYSTEM_PROMPT, system_prompt::PRIORITY)?;
             let host = ContextHost { ctx: ctx.clone() };
             api::mount(&host).await.map_err(kernel_error)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
@@ -140,6 +145,21 @@ impl PluginInstance for PluginDevtoolsNativePlugin {
                 .await
                 .map_err(kernel_error)?;
             Payload::json(&output)
+        })
+    }
+
+    fn on_intercept<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<InterceptOutcome, KernelError>> {
+        Box::pin(async move {
+            if topic != topics::AGENT_SYSTEM_PROMPT {
+                return Ok(InterceptOutcome::Pass(data));
+            }
+            let value = request_json(&data)?;
+            let output = system_prompt::on_intercept(value).map_err(kernel_error)?;
+            Ok(InterceptOutcome::Pass(Payload::json(&output)?))
         })
     }
 }
