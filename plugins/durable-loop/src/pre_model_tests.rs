@@ -149,7 +149,8 @@ impl PreModelHost {
             .unwrap_or_else(|error| error.into_inner())
             .get(&(req.namespace, req.key))
             .cloned();
-        encode(&KvGetRes { value })
+        let version = u64::from(value.is_some());
+        encode(&KvGetRes { value, version })
     }
 
     fn kv_put(&self, input: Value) -> Result<Value, HostError> {

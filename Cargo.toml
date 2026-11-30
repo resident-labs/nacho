@@ -36,6 +36,7 @@ exclude = [
     "plugins/provider-alibaba-token-plan",
     "plugins/provider-opencode-go",
     "plugins/projects",
+    "plugins/prompt-diff",
     "plugins/tools-core",
     "plugins/orchestration",
     "plugins/swarm",

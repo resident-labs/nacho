@@ -21,6 +21,7 @@ nacho-orchestration = { path = "../../plugins/orchestration", features = ["nativ
 nacho-plugin-devtools = { path = "../../plugins/plugin-devtools", features = ["native"] }
 nacho-plugin-repos = { path = "../../plugins/plugin-repos", features = ["native"] }
 nacho-projects = { path = "../../plugins/projects", features = ["native"] }
+nacho-prompt-diff = { path = "../../plugins/prompt-diff", features = ["native"] }
 nacho-provider-alibaba-token-plan = { path = "../../plugins/provider-alibaba-token-plan", features = ["native"] }
 nacho-provider-anthropic = { path = "../../plugins/provider-anthropic", features = ["native"] }
 nacho-provider-deepseek = { path = "../../plugins/provider-deepseek", features = ["native"] }
