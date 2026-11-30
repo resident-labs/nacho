@@ -388,6 +388,18 @@ impl Host for FakeHost {
             .push(topic.to_owned());
         Box::pin(async { Ok(()) })
     }
+
+    fn emit_intercept<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Value,
+    ) -> HostFuture<'a, Result<Option<Value>, HostError>> {
+        self.emitted
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(topic.to_owned());
+        Box::pin(async move { Ok(Some(data)) })
+    }
 }
 
 fn tool_definition() -> Result<Value, HostError> {

@@ -34,6 +34,7 @@ pub mod services {
 pub mod topics {
     pub const SESSION_EVENT: &str = "session.event";
     pub const AGENT_STEP: &str = "agent.step";
+    pub const AGENT_PRE_MODEL: &str = "agent.pre_model";
     pub const AGENT_THINKING: &str = "agent.thinking";
     pub const AGENT_DELTA: &str = "agent.delta";
     pub const AGENT_TOOL_CALL: &str = "agent.tool_call";

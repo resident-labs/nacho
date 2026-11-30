@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json};
 use crate::machine::{self, Advance, ExecCall};
+use crate::pre_model;
 use crate::store;
 
 const CODE_EXEC: &str = "code_exec";
@@ -106,6 +107,7 @@ fn pending_exec(checkpoint: &LoopCheckpoint, call_id: &str) -> Result<ExecCall, 
 async fn model_step<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) -> Result<(), HostError> {
     emit_thinking(host, checkpoint).await;
     store::clear_stream(host, &checkpoint.session_id).await;
+    pre_model::apply_hook(host, checkpoint).await?;
     let request = CompleteReq {
         config: checkpoint.model_config.clone(),
         messages: checkpoint.messages.clone(),

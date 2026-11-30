@@ -64,3 +64,12 @@ pub struct TurnRes {
     pub phase: LoopPhase,
     pub steps_executed: u32,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreModelPayload {
+    pub session_id: String,
+    pub turn_id: u64,
+    pub step: u32,
+    #[serde(default)]
+    pub append_messages: Vec<ChatMessage>,
+}

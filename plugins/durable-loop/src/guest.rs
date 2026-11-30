@@ -38,6 +38,22 @@ impl Host for WasmHost {
             Ok(())
         })
     }
+
+    fn emit_intercept<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Value,
+    ) -> HostFuture<'a, Result<Option<Value>, HostError>> {
+        let ctx = self.ctx;
+        Box::pin(async move {
+            let response = ctx.emit_json(topic, &data).map_err(host_error)?;
+            if response.body.is_empty() {
+                return Ok(None);
+            }
+            let value = response.parse_json().map_err(host_error)?;
+            Ok(Some(value))
+        })
+    }
 }
 
 impl NachoPlugin for DurableLoopPlugin {
