@@ -66,10 +66,17 @@ pub struct TurnRes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreModelMessage {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::llm::ImageAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreModelPayload {
     pub session_id: String,
     pub turn_id: u64,
     pub step: u32,
     #[serde(default)]
-    pub append_messages: Vec<ChatMessage>,
+    pub append: Vec<PreModelMessage>,
 }

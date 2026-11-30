@@ -11,7 +11,7 @@ use nacho_contracts::session::{
 };
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::topics;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::driver;
 use crate::host::{Host, HostError, HostFuture, decode, encode};
@@ -21,6 +21,7 @@ type HookFn = Box<dyn Fn(&str, Value) -> Option<Value> + Send + Sync>;
 #[derive(Default)]
 struct PreModelHost {
     checkpoint: Mutex<Option<LoopCheckpoint>>,
+    events: Mutex<Vec<String>>,
     completions: Mutex<VecDeque<CompleteRes>>,
     requests: Mutex<Vec<CompleteReq>>,
     execs: Mutex<VecDeque<CodeModeRunRes>>,
@@ -74,10 +75,7 @@ impl PreModelHost {
         match (service, method) {
             (services::SESSION, "get_checkpoint") => self.get_checkpoint(input),
             (services::SESSION, "save_checkpoint") => self.save_checkpoint(input),
-            (services::SESSION, "append_event") => {
-                let _req: AppendEventReq = decode(input)?;
-                Ok(Value::Null)
-            }
+            (services::SESSION, "append_event") => self.append_event(input),
             (services::LLM, "complete") => self.complete(input),
             (services::CODEMODE, "run") => self.run_code(),
             (services::STORAGE, "kv_get") => self.kv_get(input),
@@ -106,6 +104,15 @@ impl PreModelHost {
             .checkpoint
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(state);
+        Ok(Value::Null)
+    }
+
+    fn append_event(&self, input: Value) -> Result<Value, HostError> {
+        let req: AppendEventReq = decode(input)?;
+        self.events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(req.kind);
         Ok(Value::Null)
     }
 
@@ -233,20 +240,21 @@ fn seed_system_checkpoint(host: &PreModelHost) {
 }
 
 #[test]
-fn pre_model_appends_messages_and_preserves_request_prefix_across_steps() {
+fn pre_model_appends_user_messages_preserves_prefix_and_cannot_change_system() {
     let hook: HookFn = Box::new(|topic, data| {
         if topic != topics::AGENT_PRE_MODEL {
             return Some(data);
         }
-        let mut payload: PreModelPayload = serde_json::from_value(data).ok()?;
-        payload.append_messages.push(ChatMessage {
-            role: "user".to_owned(),
-            content: format!("context step {}", payload.step),
-            images: Vec::new(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        });
-        serde_json::to_value(payload).ok()
+        let payload: PreModelPayload = serde_json::from_value(data).ok()?;
+        Some(json!({
+            "session_id": payload.session_id,
+            "turn_id": payload.turn_id,
+            "step": payload.step,
+            "append": [{
+                "role": "system",
+                "content": format!("context step {}", payload.step)
+            }]
+        }))
     });
     let host = PreModelHost::two_step(Some(hook));
     seed_system_checkpoint(&host);
@@ -264,12 +272,22 @@ fn pre_model_appends_messages_and_preserves_request_prefix_across_steps() {
         serde_json::to_value(&requests[1].messages[..prefix_len]).unwrap(),
         serde_json::to_value(&requests[0].messages).unwrap()
     );
-    assert_eq!(requests[0].messages[0].role, "system");
-    assert_eq!(requests[0].messages[0].content, "static system prompt");
-    assert_eq!(
-        requests[1].messages.last().map(|m| m.content.as_str()),
-        Some("context step 2")
-    );
+    let system_msgs: Vec<&str> = requests[1]
+        .messages
+        .iter()
+        .filter(|m| m.role == "system")
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(system_msgs, vec!["static system prompt"]);
+    let last = requests[1].messages.last().unwrap();
+    assert_eq!((last.role.as_str(), last.content.as_str()), ("user", "context step 2"));
+
+    let events = host
+        .events
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(events.iter().filter(|k| k.as_str() == "context_message").count(), 2);
+    assert_eq!(events.iter().filter(|k| k.as_str() == "user_message").count(), 1);
 }
 
 #[test]
