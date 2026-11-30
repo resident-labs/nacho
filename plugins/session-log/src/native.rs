@@ -83,6 +83,7 @@ impl Store for NativeStore<'_> {
         let request = LogAppendReq {
             stream: stream.to_owned(),
             data,
+            expected_seq: None,
         };
         let response: LogAppendRes = self.call("log_append", &request).await?;
         Ok(response.seq)

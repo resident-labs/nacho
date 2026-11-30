@@ -127,7 +127,7 @@ All service keys are defined in `nacho_contracts::services`:
 
 | Service Key | Key Methods | Purpose |
 |---|---|---|
-| `service.storage` | `kv_get`, `kv_put`, `kv_delete`, `kv_list`, `log_append`, `log_read` | Persistent SQLite KV store (namespaced) & append-only event logs. |
+| `service.storage` | `kv_get`, `kv_put`, `kv_delete`, `kv_list`, `kv_batch`, `log_append`, `log_read` | Persistent namespaced KV store (with per-key `version` and atomic CAS `kv_batch`) & append-only event logs (with optional `expected_seq`). |
 | `service.timer` | `schedule`, `cancel`, `cancel_owner` | Bounded one-shot wakeups (`50ms..24h`, max `64` per owner) emitting events onto the kernel bus; auto-cancelled when the owning plugin is disabled, unloaded, or hot-swapped. |
 | `service.ui` | `register_surface`, `register_provider`, `register_keybindings`, `set_theme_patch`, `set_layout_patch`, `unregister_plugin`, `get_snapshot`, `dispatch_action` | Declarative UI composition, keyboard shortcuts, themes, layouts, and interactive actions. |
 | `service.tools` | `list_defs`, `register_tool`, `unregister_plugin`, `invoke` | Dynamic LLM agent tool registry. |
@@ -143,6 +143,11 @@ All service keys are defined in `nacho_contracts::services`:
 | `service.shell_local` | `run`, `cancel` | Scoped local shell execution. |
 | `service.git_local` | `status`, `diff`, `worktree_add`, `worktree_remove` | Local git inspection & worktrees. |
 | `service.devtools` | `get_permissions`, `set_permission`, `reset_overrides`, `invoke_tool`, `ui_action` | Self-editing devtools & scoped agent permissions. |
+
+### Optimistic Concurrency (`service.storage`)
+- **Per-key `version`:** `kv_get` returns `{ value, version }` where `version` is `0` when absent, `1` on creation, incremented on every `kv_put` or `kv_batch` put, and reset to `0` on delete.
+- **Atomic `kv_batch`:** Accepts `{ ops: KvBatchOp[] }` (`put` / `delete`, each with optional `expected_version`; `0` requires absence). All ops succeed or roll back atomically, returning `{ applied, versions, conflicts }`.
+- **Guarded `log_append`:** Accepts optional `expected_seq`; if the stream's current tail sequence differs, the append rolls back and returns plugin error code `"conflict"`.
 
 ---
 

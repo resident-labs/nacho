@@ -207,7 +207,7 @@ pub struct NachoSessionDo {
 impl NachoSessionDo {
     async fn boot_kernel(&self) -> Result<Kernel, KernelError> {
         let kernel = Kernel::new();
-        let storage = DoSqliteStoragePlugin::new(self.state.storage().sql(), self.hub.clone());
+        let storage = DoSqliteStoragePlugin::new(self.state.storage(), self.hub.clone());
         let bridge = CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone());
         let plugins: Vec<Arc<dyn PluginInstance>> = vec![
             Arc::new(storage),

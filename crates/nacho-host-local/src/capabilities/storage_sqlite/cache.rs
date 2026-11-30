@@ -4,10 +4,16 @@ use std::sync::Arc;
 use nacho_contracts::storage::LogEntry;
 use serde_json::Value;
 
+#[derive(Clone)]
+pub(super) struct CachedKv {
+    pub(super) value: Value,
+    pub(super) version: u64,
+}
+
 #[derive(Default)]
 pub(super) struct MemoryCache {
     pub(super) generation: u64,
-    pub(super) kv: HashMap<String, BTreeMap<String, Value>>,
+    pub(super) kv: HashMap<String, BTreeMap<String, CachedKv>>,
     pub(super) kv_get_bytes: HashMap<(String, String), Arc<[u8]>>,
     pub(super) kv_list_bytes: HashMap<(String, String), Arc<[u8]>>,
     pub(super) logs: HashMap<String, Vec<LogEntry>>,

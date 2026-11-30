@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
-use super::*;
+use nacho_contracts::storage::{KvBatchOp, KvConflict};
 use serde_json::json;
+
+use super::*;
 
 fn put(plugin: &SqliteStoragePlugin, namespace: &str, key: &str, value: serde_json::Value) {
     let req = KvPutReq {
@@ -12,7 +14,7 @@ fn put(plugin: &SqliteStoragePlugin, namespace: &str, key: &str, value: serde_js
     plugin.kv_put(Payload::json(&req).unwrap()).unwrap();
 }
 
-fn get(plugin: &SqliteStoragePlugin, namespace: &str, key: &str) -> Option<serde_json::Value> {
+fn get_res(plugin: &SqliteStoragePlugin, namespace: &str, key: &str) -> KvGetRes {
     let req = KvGetReq {
         namespace: namespace.to_owned(),
         key: key.to_owned(),
@@ -22,7 +24,19 @@ fn get(plugin: &SqliteStoragePlugin, namespace: &str, key: &str) -> Option<serde
         .unwrap()
         .parse_json::<KvGetRes>()
         .unwrap()
-        .value
+}
+
+fn get(plugin: &SqliteStoragePlugin, namespace: &str, key: &str) -> Option<serde_json::Value> {
+    get_res(plugin, namespace, key).value
+}
+
+fn batch(plugin: &SqliteStoragePlugin, ops: Vec<KvBatchOp>) -> KvBatchRes {
+    let req = KvBatchReq { ops };
+    plugin
+        .kv_batch(Payload::json(&req).unwrap())
+        .unwrap()
+        .parse_json::<KvBatchRes>()
+        .unwrap()
 }
 
 fn list_keys(plugin: &SqliteStoragePlugin, namespace: &str, prefix: &str) -> Vec<KvEntry> {
@@ -50,6 +64,7 @@ fn append_log(plugin: &SqliteStoragePlugin, stream: &str, data: serde_json::Valu
     let req = LogAppendReq {
         stream: stream.to_owned(),
         data,
+        expected_seq: None,
     };
     plugin
         .log_append(Payload::json(&req).unwrap())
@@ -153,6 +168,290 @@ fn files_are_persisted_across_reopen() {
 }
 
 #[test]
+fn kv_version_increments_and_resets_on_delete() {
+    let plugin = SqliteStoragePlugin::in_memory().unwrap();
+    let missing = get_res(&plugin, "ns", "k");
+    assert_eq!(missing.value, None);
+    assert_eq!(missing.version, 0);
+
+    put(&plugin, "ns", "k", json!("v1"));
+    let first = get_res(&plugin, "ns", "k");
+    assert_eq!(first.value, Some(json!("v1")));
+    assert_eq!(first.version, 1);
+
+    put(&plugin, "ns", "k", json!("v1"));
+    let second = get_res(&plugin, "ns", "k");
+    assert_eq!(second.value, Some(json!("v1")));
+    assert_eq!(second.version, 2);
+
+    delete(&plugin, "ns", "k");
+    let deleted = get_res(&plugin, "ns", "k");
+    assert_eq!(deleted.value, None);
+    assert_eq!(deleted.version, 0);
+
+    put(&plugin, "ns", "k", json!("v3"));
+    let recreated = get_res(&plugin, "ns", "k");
+    assert_eq!(recreated.value, Some(json!("v3")));
+    assert_eq!(recreated.version, 1);
+}
+
+#[test]
+fn schema_migration_adds_version_column_to_legacy_table() {
+    let dir = std::env::temp_dir().join(format!("nacho-storage-mig-{}", std::process::id()));
+    let path = dir.join("legacy.sqlite");
+    std::fs::create_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_file(&path);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE kv (
+                namespace TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY(namespace, key)
+            );
+            INSERT INTO kv (namespace, key, value) VALUES ('ns', 'old', '\"hello\"');",
+        )
+        .unwrap();
+    }
+    {
+        let plugin = SqliteStoragePlugin::open(&path).unwrap();
+        let res = get_res(&plugin, "ns", "old");
+        assert_eq!(res.value, Some(json!("hello")));
+        assert_eq!(res.version, 1);
+        put(&plugin, "ns", "old", json!("updated"));
+        let updated = get_res(&plugin, "ns", "old");
+        assert_eq!(updated.value, Some(json!("updated")));
+        assert_eq!(updated.version, 2);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn kv_batch_cas_conflict_applies_nothing() {
+    let plugin = SqliteStoragePlugin::in_memory().unwrap();
+    put(&plugin, "ns", "a", json!(1));
+    put(&plugin, "ns", "a", json!(2));
+
+    let res = batch(
+        &plugin,
+        vec![KvBatchOp::Put {
+            namespace: "ns".to_owned(),
+            key: "a".to_owned(),
+            value: json!(3),
+            expected_version: Some(1),
+        }],
+    );
+    assert!(!res.applied);
+    assert!(res.versions.is_empty());
+    assert_eq!(
+        res.conflicts,
+        vec![KvConflict {
+            namespace: "ns".to_owned(),
+            key: "a".to_owned(),
+            expected_version: 1,
+            actual_version: 2,
+        }]
+    );
+    let current = get_res(&plugin, "ns", "a");
+    assert_eq!(current.value, Some(json!(2)));
+    assert_eq!(current.version, 2);
+}
+
+#[test]
+fn kv_batch_all_or_nothing_rollback_on_later_conflict() {
+    let plugin = SqliteStoragePlugin::in_memory().unwrap();
+    put(&plugin, "ns1", "a", json!("orig_a"));
+    put(&plugin, "ns2", "b", json!("orig_b"));
+
+    let res = batch(
+        &plugin,
+        vec![
+            KvBatchOp::Put {
+                namespace: "ns1".to_owned(),
+                key: "a".to_owned(),
+                value: json!("new_a"),
+                expected_version: Some(1),
+            },
+            KvBatchOp::Put {
+                namespace: "ns2".to_owned(),
+                key: "b".to_owned(),
+                value: json!("new_b"),
+                expected_version: Some(99),
+            },
+        ],
+    );
+    assert!(!res.applied);
+    assert_eq!(res.conflicts.len(), 1);
+    assert_eq!(res.conflicts[0].key, "b");
+    assert_eq!(res.conflicts[0].actual_version, 1);
+
+    let a = get_res(&plugin, "ns1", "a");
+    assert_eq!(a.value, Some(json!("orig_a")));
+    assert_eq!(a.version, 1);
+    let b = get_res(&plugin, "ns2", "b");
+    assert_eq!(b.value, Some(json!("orig_b")));
+    assert_eq!(b.version, 1);
+}
+
+#[test]
+fn kv_batch_create_only_expected_zero() {
+    let plugin = SqliteStoragePlugin::in_memory().unwrap();
+    let created = batch(
+        &plugin,
+        vec![KvBatchOp::Put {
+            namespace: "ns".to_owned(),
+            key: "once".to_owned(),
+            value: json!("first"),
+            expected_version: Some(0),
+        }],
+    );
+    assert!(created.applied);
+    assert_eq!(created.versions, vec![1]);
+    assert!(created.conflicts.is_empty());
+
+    let dup = batch(
+        &plugin,
+        vec![KvBatchOp::Put {
+            namespace: "ns".to_owned(),
+            key: "once".to_owned(),
+            value: json!("second"),
+            expected_version: Some(0),
+        }],
+    );
+    assert!(!dup.applied);
+    assert_eq!(
+        dup.conflicts,
+        vec![KvConflict {
+            namespace: "ns".to_owned(),
+            key: "once".to_owned(),
+            expected_version: 0,
+            actual_version: 1,
+        }]
+    );
+    assert_eq!(get(&plugin, "ns", "once"), Some(json!("first")));
+}
+
+#[test]
+fn kv_batch_same_key_multiple_ops_and_rollback() {
+    let plugin = SqliteStoragePlugin::in_memory().unwrap();
+    let ok = batch(
+        &plugin,
+        vec![
+            KvBatchOp::Put {
+                namespace: "ns".to_owned(),
+                key: "k".to_owned(),
+                value: json!(1),
+                expected_version: Some(0),
+            },
+            KvBatchOp::Put {
+                namespace: "ns".to_owned(),
+                key: "k".to_owned(),
+                value: json!(2),
+                expected_version: Some(1),
+            },
+            KvBatchOp::Delete {
+                namespace: "ns".to_owned(),
+                key: "k".to_owned(),
+                expected_version: Some(2),
+            },
+        ],
+    );
+    assert!(ok.applied);
+    assert_eq!(ok.versions, vec![1, 2, 0]);
+    assert_eq!(get_res(&plugin, "ns", "k").version, 0);
+
+    let rolled = batch(
+        &plugin,
+        vec![
+            KvBatchOp::Put {
+                namespace: "ns".to_owned(),
+                key: "k".to_owned(),
+                value: json!(10),
+                expected_version: Some(0),
+            },
+            KvBatchOp::Put {
+                namespace: "ns".to_owned(),
+                key: "k".to_owned(),
+                value: json!(20),
+                expected_version: Some(0),
+            },
+        ],
+    );
+    assert!(!rolled.applied);
+    assert_eq!(rolled.conflicts.len(), 1);
+    assert_eq!(rolled.conflicts[0].actual_version, 1);
+    assert_eq!(get_res(&plugin, "ns", "k").value, None);
+    assert_eq!(get_res(&plugin, "ns", "k").version, 0);
+}
+
+#[test]
+fn kv_batch_cache_consistency_on_rollback() {
+    let plugin = SqliteStoragePlugin::in_memory().unwrap();
+    put(&plugin, "ns", "a", json!("a1"));
+    put(&plugin, "ns", "b", json!("b1"));
+    assert_eq!(get_res(&plugin, "ns", "a").version, 1);
+    assert_eq!(list_keys(&plugin, "ns", "").len(), 2);
+
+    let failed = batch(
+        &plugin,
+        vec![
+            KvBatchOp::Put {
+                namespace: "ns".to_owned(),
+                key: "a".to_owned(),
+                value: json!("a2"),
+                expected_version: Some(1),
+            },
+            KvBatchOp::Delete {
+                namespace: "ns".to_owned(),
+                key: "b".to_owned(),
+                expected_version: Some(5),
+            },
+        ],
+    );
+    assert!(!failed.applied);
+    assert_eq!(get_res(&plugin, "ns", "a").value, Some(json!("a1")));
+    assert_eq!(get_res(&plugin, "ns", "a").version, 1);
+    assert_eq!(list_keys(&plugin, "ns", "").len(), 2);
+}
+
+#[test]
+fn kv_batch_cache_consistency_on_success() {
+    let plugin = SqliteStoragePlugin::in_memory().unwrap();
+    put(&plugin, "ns", "a", json!("a1"));
+    put(&plugin, "ns", "b", json!("b1"));
+    assert_eq!(get_res(&plugin, "ns", "a").version, 1);
+    assert_eq!(list_keys(&plugin, "ns", "").len(), 2);
+
+    let applied = batch(
+        &plugin,
+        vec![
+            KvBatchOp::Put {
+                namespace: "ns".to_owned(),
+                key: "a".to_owned(),
+                value: json!("a2"),
+                expected_version: Some(1),
+            },
+            KvBatchOp::Delete {
+                namespace: "ns".to_owned(),
+                key: "b".to_owned(),
+                expected_version: Some(1),
+            },
+        ],
+    );
+    assert!(applied.applied);
+    assert_eq!(applied.versions, vec![2, 0]);
+    assert_eq!(get_res(&plugin, "ns", "a").value, Some(json!("a2")));
+    assert_eq!(get_res(&plugin, "ns", "a").version, 2);
+    assert_eq!(get_res(&plugin, "ns", "b").value, None);
+    assert_eq!(get_res(&plugin, "ns", "b").version, 0);
+    let listed = list_keys(&plugin, "ns", "");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].key, "a");
+    assert_eq!(listed[0].value, json!("a2"));
+}
+
+#[test]
 fn log_append_concurrent_threads_produce_contiguous_seqs() {
     let plugin = Arc::new(SqliteStoragePlugin::in_memory().unwrap());
     let threads = 8;
@@ -182,13 +481,59 @@ fn log_append_concurrent_threads_produce_contiguous_seqs() {
 }
 
 #[test]
+fn log_append_expected_seq_match_and_conflict() {
+    let plugin = SqliteStoragePlugin::in_memory().unwrap();
+    let first = LogAppendReq {
+        stream: "cas".to_owned(),
+        data: json!("one"),
+        expected_seq: Some(0),
+    };
+    let res1: LogAppendRes = plugin
+        .log_append(Payload::json(&first).unwrap())
+        .unwrap()
+        .parse_json()
+        .unwrap();
+    assert_eq!(res1.seq, 1);
+
+    let second = LogAppendReq {
+        stream: "cas".to_owned(),
+        data: json!("two"),
+        expected_seq: Some(1),
+    };
+    let res2: LogAppendRes = plugin
+        .log_append(Payload::json(&second).unwrap())
+        .unwrap()
+        .parse_json()
+        .unwrap();
+    assert_eq!(res2.seq, 2);
+
+    let stale = LogAppendReq {
+        stream: "cas".to_owned(),
+        data: json!("stale"),
+        expected_seq: Some(1),
+    };
+    let err = plugin
+        .log_append(Payload::json(&stale).unwrap())
+        .unwrap_err();
+    match err {
+        KernelError::Plugin { code, message } => {
+            assert_eq!(code, "conflict");
+            assert!(message.contains('2'));
+        }
+        other => panic!("expected conflict error, got {other:?}"),
+    }
+
+    let entries = read_log(&plugin, "cas", 0, None);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].seq, 1);
+    assert_eq!(entries[1].seq, 2);
+}
+
+#[test]
 fn stale_kv_cache_insert_rejected_after_aba_mutation() {
     let plugin = SqliteStoragePlugin::in_memory().unwrap();
     put(&plugin, "ns", "k", json!("v1"));
-    let stale_get = Payload::json(&KvGetRes {
-        value: get(&plugin, "ns", "k"),
-    })
-    .unwrap();
+    let stale_get = Payload::json(&get_res(&plugin, "ns", "k")).unwrap();
     let stale_list = Payload::json(&KvListRes {
         entries: list_keys(&plugin, "ns", ""),
     })
@@ -222,7 +567,9 @@ fn stale_kv_cache_insert_rejected_after_aba_mutation() {
         );
     }
 
-    assert_eq!(get(&plugin, "ns", "k"), Some(json!("v2")));
+    let current = get_res(&plugin, "ns", "k");
+    assert_eq!(current.value, Some(json!("v2")));
+    assert_eq!(current.version, 1);
     let listed = list_keys(&plugin, "ns", "");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].value, json!("v2"));
@@ -239,7 +586,7 @@ fn concurrent_kv_readers_and_aba_writers_never_poison_cache() {
         let flag = Arc::clone(&done);
         readers.push(std::thread::spawn(move || {
             while !flag.load(std::sync::atomic::Ordering::Relaxed) {
-                get(&store, "ns", "k");
+                get_res(&store, "ns", "k");
                 list_keys(&store, "ns", "");
             }
         }));
@@ -254,7 +601,7 @@ fn concurrent_kv_readers_and_aba_writers_never_poison_cache() {
     for reader in readers {
         reader.join().unwrap();
     }
-    assert_eq!(get(&plugin, "ns", "k"), Some(json!(50)));
+    assert_eq!(get_res(&plugin, "ns", "k").value, Some(json!(50)));
     let listed = list_keys(&plugin, "ns", "");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].value, json!(50));

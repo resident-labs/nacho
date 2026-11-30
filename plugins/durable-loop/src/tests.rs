@@ -346,7 +346,8 @@ impl FakeHost {
             .unwrap_or_else(|error| error.into_inner())
             .get(&(request.namespace, request.key))
             .cloned();
-        encode(&KvGetRes { value })
+        let version = u64::from(value.is_some());
+        encode(&KvGetRes { value, version })
     }
 
     fn kv_put(&self, input: Value) -> Result<Value, HostError> {

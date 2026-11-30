@@ -123,7 +123,11 @@ pub(crate) async fn append_message<H: Host>(
         "body": body,
         "mentions": &mentions
     });
-    let req = LogAppendReq { stream, data };
+    let req = LogAppendReq {
+        stream,
+        data,
+        expected_seq: None,
+    };
     let res: LogAppendRes = call_json(host, services::STORAGE, "log_append", &req).await?;
     Ok(SwarmMessage {
         seq: res.seq,

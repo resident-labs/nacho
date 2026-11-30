@@ -39,7 +39,8 @@ impl FakeHost {
             "kv_get" => {
                 let req: KvGetReq = serde_json::from_value(input).unwrap();
                 let value = self.kv.lock().unwrap().get(&(req.namespace, req.key)).cloned();
-                Ok(serde_json::to_value(KvGetRes { value }).unwrap())
+                let version = u64::from(value.is_some());
+                Ok(serde_json::to_value(KvGetRes { value, version }).unwrap())
             }
             "kv_put" => {
                 let req: KvPutReq = serde_json::from_value(input).unwrap();

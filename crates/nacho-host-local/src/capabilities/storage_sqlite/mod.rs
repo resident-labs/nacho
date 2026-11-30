@@ -1,3 +1,4 @@
+mod batch;
 mod cache;
 #[cfg(test)]
 mod tests;
@@ -8,13 +9,14 @@ use std::sync::{Mutex, MutexGuard, RwLock};
 
 use nacho_contracts::services;
 use nacho_contracts::storage::{
-    KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq, LogAppendReq,
-    LogAppendRes, LogEntry, LogReadReq, LogReadRes,
+    KvBatchReq, KvBatchRes, KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes,
+    KvPutReq, LogAppendReq, LogAppendRes, LogEntry, LogReadReq, LogReadRes,
 };
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use cache::MemoryCache;
+use batch::{apply_batch_to_cache, execute_kv_batch_tx};
+use cache::{CachedKv, MemoryCache};
 
 const PLUGIN_ID: &str = "nacho.host.storage-sqlite";
 const DEFAULT_LOG_LIMIT: usize = 1_000;
@@ -49,6 +51,7 @@ impl SqliteStoragePlugin {
                     namespace TEXT NOT NULL,
                     key TEXT NOT NULL,
                     value TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 1,
                     PRIMARY KEY(namespace, key)
                 );
                 CREATE TABLE IF NOT EXISTS logs (
@@ -59,6 +62,7 @@ impl SqliteStoragePlugin {
                 );",
             )
             .map_err(storage_err)?;
+        ensure_kv_version_column(&connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
             cache: RwLock::new(MemoryCache::default()),
@@ -80,17 +84,27 @@ impl SqliteStoragePlugin {
         }
         let connection = self.connection()?;
         let mut stmt = connection
-            .prepare_cached("SELECT key, value FROM kv WHERE namespace = ?1 ORDER BY key")
+            .prepare_cached("SELECT key, value, version FROM kv WHERE namespace = ?1 ORDER BY key")
             .map_err(storage_err)?;
         let rows = stmt
             .query_map(params![namespace], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
             })
             .map_err(storage_err)?;
         let mut loaded = BTreeMap::new();
         for row in rows {
-            let (key, text) = row.map_err(storage_err)?;
-            loaded.insert(key, serde_json::from_str(&text).map_err(json_err)?);
+            let (key, text, version) = row.map_err(storage_err)?;
+            loaded.insert(
+                key,
+                CachedKv {
+                    value: serde_json::from_str(&text).map_err(json_err)?,
+                    version: version as u64,
+                },
+            );
         }
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         guard.kv.entry(namespace.to_owned()).or_insert(loaded);
@@ -136,16 +150,15 @@ impl SqliteStoragePlugin {
             }
         }
         self.ensure_namespace(&req.namespace)?;
-        let (value, observed_gen) = {
+        let (value, version, observed_gen) = {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            let val = guard
-                .kv
-                .get(&req.namespace)
-                .and_then(|ns| ns.get(&req.key))
-                .cloned();
-            (val, guard.generation)
+            let (val, ver) = match guard.kv.get(&req.namespace).and_then(|ns| ns.get(&req.key)) {
+                Some(entry) => (Some(entry.value.clone()), entry.version),
+                None => (None, 0),
+            };
+            (val, ver, guard.generation)
         };
-        let payload = Payload::json(&KvGetRes { value })?;
+        let payload = Payload::json(&KvGetRes { value, version })?;
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         guard.cache_kv_get_bytes(cache_key, observed_gen, payload.body.as_slice());
         Ok(payload)
@@ -153,33 +166,31 @@ impl SqliteStoragePlugin {
 
     fn kv_put(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: KvPutReq = input.parse_json()?;
-        {
-            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if guard
-                .kv
-                .get(&req.namespace)
-                .and_then(|ns| ns.get(&req.key))
-                == Some(&req.value)
-            {
-                return ok_payload();
-            }
-        }
         let text = serde_json::to_string(&req.value).map_err(json_err)?;
         let connection = self.connection()?;
-        {
+        let version: u64 = {
             let mut stmt = connection
                 .prepare_cached(
-                    "INSERT INTO kv (namespace, key, value) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
+                    "INSERT INTO kv (namespace, key, value, version) VALUES (?1, ?2, ?3, 1)
+                     ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, version = kv.version + 1
+                     RETURNING version",
                 )
                 .map_err(storage_err)?;
-            stmt.execute(params![req.namespace, req.key, text])
+            let next: i64 = stmt
+                .query_row(params![req.namespace, req.key, text], |row| row.get(0))
                 .map_err(storage_err)?;
-        }
+            next as u64
+        };
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         guard.bump_generation();
         if let Some(ns) = guard.kv.get_mut(&req.namespace) {
-            ns.insert(req.key.clone(), req.value);
+            ns.insert(
+                req.key.clone(),
+                CachedKv {
+                    value: req.value,
+                    version,
+                },
+            );
         }
         guard.kv_get_bytes.remove(&(req.namespace.clone(), req.key));
         guard.invalidate_namespace_lists(&req.namespace);
@@ -226,7 +237,7 @@ impl SqliteStoragePlugin {
                         .filter(|(k, _)| k.starts_with(&req.prefix))
                         .map(|(k, v)| KvEntry {
                             key: k.clone(),
-                            value: v.clone(),
+                            value: v.value.clone(),
                         })
                         .collect()
                 })
@@ -239,11 +250,29 @@ impl SqliteStoragePlugin {
         Ok(payload)
     }
 
+    fn kv_batch(&self, input: Payload) -> Result<Payload, KernelError> {
+        let req: KvBatchReq = input.parse_json()?;
+        if req.ops.is_empty() {
+            return Payload::json(&KvBatchRes {
+                applied: true,
+                versions: Vec::new(),
+                conflicts: Vec::new(),
+            });
+        }
+        let mut connection = self.connection()?;
+        let res = execute_kv_batch_tx(&mut connection, &req.ops)?;
+        if res.applied {
+            let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+            apply_batch_to_cache(&mut guard, req.ops, &res.versions);
+        }
+        Payload::json(&res)
+    }
+
     fn log_append(&self, input: Payload) -> Result<Payload, KernelError> {
         let req: LogAppendReq = input.parse_json()?;
         let data_text = serde_json::to_string(&req.data).map_err(json_err)?;
         let mut connection = self.connection()?;
-        let seq = append_log_tx(&mut connection, &req.stream, &data_text)?;
+        let seq = append_log_tx(&mut connection, &req.stream, &data_text, req.expected_seq)?;
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         guard.bump_generation();
         if let Some(entries) = guard.logs.get_mut(&req.stream) {
@@ -292,6 +321,7 @@ impl SqliteStoragePlugin {
             "kv_put" => self.kv_put(input),
             "kv_delete" => self.kv_delete(input),
             "kv_list" => self.kv_list(input),
+            "kv_batch" => self.kv_batch(input),
             "log_append" => self.log_append(input),
             "log_read" => self.log_read(input),
             other => Err(KernelError::plugin(
@@ -340,10 +370,38 @@ impl PluginInstance for SqliteStoragePlugin {
     }
 }
 
+fn ensure_kv_version_column(connection: &Connection) -> Result<(), KernelError> {
+    let has_version = {
+        let mut stmt = connection
+            .prepare("PRAGMA table_info(kv)")
+            .map_err(storage_err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(storage_err)?;
+        let mut found = false;
+        for row in rows {
+            if row.map_err(storage_err)? == "version" {
+                found = true;
+            }
+        }
+        found
+    };
+    if !has_version {
+        connection
+            .execute(
+                "ALTER TABLE kv ADD COLUMN version INTEGER NOT NULL DEFAULT 1",
+                [],
+            )
+            .map_err(storage_err)?;
+    }
+    Ok(())
+}
+
 fn append_log_tx(
     connection: &mut Connection,
     stream: &str,
     data_text: &str,
+    expected_seq: Option<u64>,
 ) -> Result<u64, KernelError> {
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -357,6 +415,18 @@ fn append_log_tx(
             .map_err(storage_err)?;
         current as u64
     };
+    match expected_seq {
+        Some(expected) if expected != current_seq => {
+            tx.rollback().map_err(storage_err)?;
+            return Err(KernelError::plugin(
+                "conflict",
+                format!(
+                    "log_append conflict on stream {stream}: expected_seq {expected}, current_seq {current_seq}"
+                ),
+            ));
+        }
+        _ => {}
+    }
     let next_seq = current_seq + 1;
     {
         let mut ins_stmt = tx

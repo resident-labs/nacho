@@ -130,6 +130,7 @@ impl Store for GuestStore {
         let request = LogAppendReq {
             stream: stream.to_owned(),
             data,
+            expected_seq: None,
         };
         let response: LogAppendRes = self.call("log_append", &request)?;
         Ok(response.seq)

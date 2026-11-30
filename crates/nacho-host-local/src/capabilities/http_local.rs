@@ -412,7 +412,11 @@ async fn apply_sync_op(ctx: &Context, op: SyncOp) {
                 Err(_) => false,
             };
             if !exists {
-                let req = LogAppendReq { stream, data };
+                let req = LogAppendReq {
+                    stream,
+                    data,
+                    expected_seq: None,
+                };
                 if let Ok(payload) = Payload::json(&req) {
                     let _ = ctx.call_service(services::STORAGE, "log_append", payload).await;
                 }
