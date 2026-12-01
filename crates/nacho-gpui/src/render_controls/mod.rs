@@ -21,6 +21,7 @@ use crate::ui_renderer::{RenderCtx, render_children, tone_badge_colors, tone_fg}
 
 use self::buttons::{hover_icon_path, render_action_button, render_button};
 use self::dropdown::render_dropdown;
+pub(crate) use self::dropdown::{dropdown_menu_shell, render_dropdown_anchor};
 use self::inputs::render_text_input;
 
 pub fn render_control_node(
