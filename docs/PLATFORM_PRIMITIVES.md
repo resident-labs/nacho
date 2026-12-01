@@ -107,7 +107,7 @@ All contract changes in `crates/nacho-contracts/src/lib.rs` MUST be additive wit
 - **Renderer behavior (`nacho-gpui`):**
   - Map `PositionSpec::Absolute` to GPUI `.absolute()` + `.top(px(..))`/`.right(..)`/`.bottom(..)`/`.left(..)`.
   - Wrap nodes with `z_index` in `deferred(el).with_priority(z as usize)`.
-  - Render `UiNode::Overlay` via `deferred(...).with_priority(200)` with `.absolute().inset_0().occlude()` so background pointer events are blocked; clicking the dimmed backdrop dispatches `dismiss`.
+  - Render `UiNode::Overlay` as a layer on the window root, after the UI tree and below the context menu and image lightbox, with `.absolute().inset_0().occlude()` so it covers the whole window wherever the node sits and background pointer events are blocked; dropdown menus inside it paint above the backdrop; clicking the dimmed backdrop dispatches `dismiss`. An overlay inside a virtualized list row stays in its row.
 
 ### P6. Per-Node Custom Colors, Typography & Hover Styles
 - **Location:** `crates/nacho-contracts` (`NodeColors`, `FontWeightSpec`) + `crates/nacho-gpui/src/render_layout.rs` & `render_content.rs`
