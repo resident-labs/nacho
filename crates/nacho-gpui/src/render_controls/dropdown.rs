@@ -74,7 +74,7 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
     container.into_any_element()
 }
 
-fn render_dropdown_anchor(menu: AnyElement, opens_up: bool) -> AnyElement {
+pub(crate) fn render_dropdown_anchor(menu: AnyElement, opens_up: bool) -> AnyElement {
     let anchor = if opens_up {
         Anchor::BottomLeft
     } else {
@@ -445,28 +445,40 @@ fn render_dropdown_menu(
             searchable,
         },
     );
-    let menu = apply_dropdown_menu_width(
+    let menu = dropdown_menu_shell(
+        SharedString::from(format!("dd-menu-{id}-{path}")),
+        palette,
+        dropdown_menu_width(*variant, searchable, has_rail, has_side),
+    )
+    .on_mouse_down_out(rctx.cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+        if !trigger_bounds.get().contains(&ev.position) {
+            this.close_dropdown(cx);
+        }
+    }))
+    .child(content);
+    apply_animation(
+        menu,
+        SharedString::from(format!("anim-dd-{id}-{path}")),
+        menu_animation.as_ref(),
+    )
+}
+
+pub(crate) fn dropdown_menu_shell(
+    id: SharedString,
+    palette: NachoPalette,
+    width: Option<f32>,
+) -> gpui::Stateful<gpui::Div> {
+    apply_dropdown_menu_width(
         v_flex()
-            .id(SharedString::from(format!("dd-menu-{id}-{path}")))
+            .id(id)
             .occlude()
             .rounded(px(12.))
             .bg(palette.panel)
             .border_1()
             .border_color(palette.border)
             .shadow_lg()
-            .overflow_hidden()
-            .on_mouse_down_out(rctx.cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                if !trigger_bounds.get().contains(&ev.position) {
-                    this.close_dropdown(cx);
-                }
-            }))
-            .child(content),
-        dropdown_menu_width(*variant, searchable, has_rail, has_side),
-    );
-    apply_animation(
-        menu,
-        SharedString::from(format!("anim-dd-{id}-{path}")),
-        menu_animation.as_ref(),
+            .overflow_hidden(),
+        width,
     )
 }
 
