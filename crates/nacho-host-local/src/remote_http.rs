@@ -37,6 +37,7 @@ pub(crate) fn routes() -> Router<AppState> {
             "/sessions/{session_id}/service/{service}/{method}",
             post(call_service),
         )
+        .merge(crate::files::routes())
 }
 
 async fn session_status(State(state): State<AppState>) -> Response {

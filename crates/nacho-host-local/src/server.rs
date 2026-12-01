@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -35,6 +35,7 @@ pub(crate) struct AppState {
     pub(crate) rpc: Arc<RpcAcpPlugin>,
     pub(crate) token: Option<Arc<String>>,
     pub(crate) ws_tickets: Arc<WsTicketStore>,
+    pub(crate) file_staging_dir: PathBuf,
 }
 
 pub async fn boot_full_kernel(
@@ -141,6 +142,20 @@ pub fn build_router_with_token(
     rpc: Arc<RpcAcpPlugin>,
     token: Option<String>,
 ) -> Router {
+    build_router_with_staging_dir(
+        kernel,
+        rpc,
+        token,
+        crate::files::default_file_staging_dir(),
+    )
+}
+
+pub fn build_router_with_staging_dir(
+    kernel: Kernel,
+    rpc: Arc<RpcAcpPlugin>,
+    token: Option<String>,
+    file_staging_dir: PathBuf,
+) -> Router {
     let token = token
         .filter(|value| !value.trim().is_empty())
         .map(Arc::new);
@@ -149,6 +164,7 @@ pub fn build_router_with_token(
         rpc,
         token,
         ws_tickets: Arc::new(WsTicketStore::new()),
+        file_staging_dir,
     };
     Router::new()
         .route("/status", get(status))
