@@ -22,6 +22,7 @@ const ICONS = {
   "circle": "circle|cx=12|cy=12|r=10",
   "circle-alert": "circle|cx=12|cy=12|r=10;line|x1=12|x2=12|y1=8|y2=12;line|x1=12|x2=12.01|y1=16|y2=16",
   "circle-check": "circle|cx=12|cy=12|r=10;path|d=m16 9-5.5 5.5L8 12",
+  "circle-dot": "circle|cx=12|cy=12|r=10;circle|cx=12|cy=12|r=1",
   "circle-x": "circle|cx=12|cy=12|r=10;path|d=m15 9-6 6;path|d=m9 9 6 6",
   "clock": "circle|cx=12|cy=12|r=10;path|d=M12 6v6l4 2",
   "cloud": "path|d=M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z",
@@ -38,6 +39,7 @@ const ICONS = {
   "file": "path|d=M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z;path|d=M14 2v5a1 1 0 0 0 1 1h5",
   "file-code": "path|d=M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z;path|d=M14 2v5a1 1 0 0 0 1 1h5;path|d=M10 12.5 8 15l2 2.5;path|d=m14 12.5 2 2.5-2 2.5",
   "file-diff": "path|d=M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z;path|d=M9 10h6;path|d=M12 13V7;path|d=M9 17h6",
+  "file-pen": "path|d=M12.659 22H18a2 2 0 0 0 2-2V8a2.4 2.4 0 0 0-.706-1.706l-3.588-3.588A2.4 2.4 0 0 0 14 2H6a2 2 0 0 0-2 2v9.34;path|d=M14 2v5a1 1 0 0 0 1 1h5;path|d=M10.378 12.622a1 1 0 0 1 3 3.003L8.36 20.637a2 2 0 0 1-.854.506l-2.867.837a.5.5 0 0 1-.62-.62l.836-2.869a2 2 0 0 1 .506-.853z",
   "file-pen-line": "path|d=M14.364 13.634a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506l4.013-4.009a1 1 0 0 0-3.004-3.004z;path|d=M14.487 7.858A1 1 0 0 1 14 7V2;path|d=M20 19.645V20a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l2.516 2.516;path|d=M8 18h1",
   "file-text": "path|d=M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z;path|d=M14 2v5a1 1 0 0 0 1 1h5;path|d=M10 9H8;path|d=M16 13H8;path|d=M16 17H8",
   "files": "path|d=M15 2h-4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V8;path|d=M16.706 2.706A2.4 2.4 0 0 0 15 2v5a1 1 0 0 0 1 1h5a2.4 2.4 0 0 0-.706-1.706z;path|d=M5 7a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h8a2 2 0 0 0 1.732-1",
@@ -50,7 +52,7 @@ const ICONS = {
   "git-fork": "circle|cx=12|cy=18|r=3;circle|cx=6|cy=6|r=3;circle|cx=18|cy=6|r=3;path|d=M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9;path|d=M12 12v3",
   "git-merge": "circle|cx=18|cy=18|r=3;circle|cx=6|cy=6|r=3;path|d=M6 21V9a9 9 0 0 0 9 9",
   "git-pull-request": "circle|cx=18|cy=18|r=3;circle|cx=6|cy=6|r=3;path|d=M13 6h3a2 2 0 0 1 2 2v7;line|x1=6|x2=6|y1=9|y2=21",
-  "github": "path|",
+  "github": "path|d=M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4;path|d=M9 18c-4.51 2-5-2-7-2",
   "globe": "circle|cx=12|cy=12|r=10;path|d=M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20;path|d=M2 12h20",
   "hard-drive": "path|d=M10 16h.01;path|d=M2.212 11.577a2 2 0 0 0-.212.896V18a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5.527a2 2 0 0 0-.212-.896L18.55 5.11A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z;path|d=M21.946 12.013H2.054;path|d=M6 16h.01",
   "heart": "path|d=M2 9.5a5.5 5.5 0 0 1 9.591-3.676.56.56 0 0 0 .818 0A5.49 5.49 0 0 1 22 9.5c0 2.29-1.5 4-3 5.5l-5.492 5.313a2 2 0 0 1-3 .019L5 15c-1.5-1.5-3-3.2-3-5.5",
@@ -72,10 +74,12 @@ const ICONS = {
   "log-out": "path|d=m16 17 5-5-5-5;path|d=M21 12H9;path|d=M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4",
   "logs": "path|d=M3 5h1;path|d=M3 12h1;path|d=M3 19h1;path|d=M8 5h1;path|d=M8 12h1;path|d=M8 19h1;path|d=M13 5h8;path|d=M13 12h8;path|d=M13 19h8",
   "menu": "path|d=M4 5h16;path|d=M4 12h16;path|d=M4 19h16",
+  "message-circle": "path|d=M2.992 16.342a2 2 0 0 1 .094 1.167l-1.065 3.29a1 1 0 0 0 1.236 1.168l3.413-.998a2 2 0 0 1 1.099.092 10 10 0 1 0-4.777-4.719",
   "message-square": "path|d=M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z",
   "message-square-plus": "path|d=M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z;path|d=M12 8v6;path|d=M9 11h6",
   "monitor": "rect|width=20|height=14|x=2|y=3|rx=2;line|x1=8|x2=16|y1=21|y2=21;line|x1=12|x2=12|y1=17|y2=21",
   "moon": "path|d=M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401",
+  "orbit": "path|d=M20.341 6.484A10 10 0 0 1 10.266 21.85;path|d=M3.659 17.516A10 10 0 0 1 13.74 2.152;circle|cx=12|cy=12|r=3;circle|cx=19|cy=5|r=2;circle|cx=5|cy=19|r=2",
   "package": "path|d=M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z;path|d=M12 22V12;polyline|points=3.29 7 12 12 20.71 7;path|d=m7.5 4.27 9 5.15",
   "palette": "path|d=M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z;circle|cx=13.5|cy=6.5|r=.5|fill=currentColor;circle|cx=17.5|cy=10.5|r=.5|fill=currentColor;circle|cx=6.5|cy=12.5|r=.5|fill=currentColor;circle|cx=8.5|cy=7.5|r=.5|fill=currentColor",
   "panel-left": "rect|width=18|height=18|x=3|y=3|rx=2;path|d=M9 3v18",
@@ -132,6 +136,8 @@ const ALIASES = {
   bolt: "zap",
   home: "house",
 };
+
+const FALLBACK_ICON = "circle|cx=12|cy=12|r=6";
 
 const SVG_ELEMENTS = new Set([
   "svg",
@@ -211,7 +217,16 @@ const CASED_ELEMENTS = /** @type {Record<string, string>} */ ({
  * @returns {boolean}
  */
 export function hasIcon(name) {
-  return name in ICONS || name in ALIASES;
+  return Object.hasOwn(ICONS, name) || Object.hasOwn(ALIASES, name);
+}
+
+/**
+ * @param {string} name
+ * @returns {string}
+ */
+function encodedShapes(name) {
+  const canonical = Object.hasOwn(ALIASES, name) ? ALIASES[name] : name;
+  return Object.hasOwn(ICONS, canonical) ? ICONS[canonical] : FALLBACK_ICON;
 }
 
 /**
@@ -344,7 +359,6 @@ export function icon(name, size, options = {}) {
       parsed ? parsed.children : [],
     );
   }
-  const encoded = ICONS[ALIASES[raw] ?? raw];
   return s(
     "svg",
     {
@@ -358,6 +372,6 @@ export function icon(name, size, options = {}) {
       "stroke-linejoin": "round",
       "aria-hidden": "true",
     },
-    encoded ? decodeShapes(encoded) : [],
+    decodeShapes(encodedShapes(raw)),
   );
 }
