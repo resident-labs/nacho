@@ -1,0 +1,304 @@
+{
+  "root": {
+    "type": "box",
+    "style": { "axis": "horizontal", "full_height": true, "bg": "canvas" },
+    "children": [
+      {
+        "type": "box",
+        "style": { "axis": "vertical", "width": 252, "full_height": true, "bg": "panel", "border": "right", "padding_x": 8, "padding_y": 8, "gap": 6 },
+        "children": [
+          {
+            "type": "row",
+            "gap": 8,
+            "children": [
+              { "type": "avatar", "asset": "nacho-logo.png", "size": 22 },
+              { "type": "rich_text", "value": "Workspace", "size": "sm", "bold": true },
+              { "type": "spacer" },
+              { "type": "window_controls" }
+            ]
+          },
+          {
+            "type": "text_input",
+            "field_id": "fixture.search",
+            "placeholder": "Search",
+            "icon": "search",
+            "shortcut_hint": "⌘K",
+            "service": "fixture.ui",
+            "submit_action": "search"
+          },
+          {
+            "type": "list_item",
+            "id": "item-1",
+            "icon": "message-square",
+            "title": "First thread",
+            "subtitle": "2 minutes ago",
+            "trailing": "+12 -3",
+            "badge": "new",
+            "active": true,
+            "service": "fixture.ui",
+            "action_id": "open",
+            "payload": { "id": 1 }
+          },
+          {
+            "type": "clickable",
+            "id": "row-2",
+            "service": "fixture.ui",
+            "action_id": "open",
+            "payload": { "id": 2 },
+            "style": { "axis": "horizontal", "padding_x": 8, "padding_y": 6, "radius": 7, "hover_group": "row-2", "drag": { "channel": "threads", "payload": { "id": 2 }, "preview_label": "Second thread" }, "drop": { "channel": "threads", "service": "fixture.ui", "action_id": "reorder", "payload": { "id": 2 } } },
+            "context_menu": [
+              { "id": "rename", "label": "Rename", "icon": "pencil", "service": "fixture.ui", "action_id": "rename" },
+              { "id": "delete", "label": "Delete", "icon": "trash-2", "tone": "danger", "divider": "before", "service": "fixture.ui", "action_id": "delete" }
+            ],
+            "children": [
+              { "type": "status_dot", "tone": "success", "size": 6 },
+              { "type": "text", "value": "Second thread", "tone": "muted" },
+              {
+                "type": "box",
+                "style": { "reveal_on_hover_group": "row-2" },
+                "children": [{ "type": "icon", "name": "more-horizontal", "size": 14, "tone": "muted" }]
+              }
+            ]
+          },
+          {
+            "type": "dropdown",
+            "id": "profile",
+            "label": "Local host",
+            "subtitle": "Connected",
+            "status_tone": "success",
+            "trigger_style": "profile",
+            "placement": "top",
+            "items": [
+              { "id": "settings", "label": "Settings", "icon": "settings", "service": "fixture.ui", "action_id": "settings" },
+              { "id": "theme", "label": "Light theme", "icon": "sun", "service": "fixture.ui", "action_id": "theme" }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "box",
+        "style": { "axis": "vertical", "flex_grow": 1, "full_height": true },
+        "children": [
+          {
+            "type": "box",
+            "style": { "axis": "horizontal", "height": 46, "padding_x": 16, "align": "center", "gap": 8, "border": "bottom", "window_region": "drag" },
+            "children": [
+              { "type": "rich_text", "value": "First thread", "size": "sm", "weight": "semibold" },
+              { "type": "badge", "label": "draft", "tone": "warning" },
+              { "type": "spacer" },
+              {
+                "type": "action_button",
+                "id": "toggle-panel",
+                "icon": "panel-right",
+                "tooltip": "Toggle panel",
+                "variant": "icon",
+                "service": "fixture.ui",
+                "action_id": "toggle_panel"
+              }
+            ]
+          },
+          {
+            "type": "box",
+            "style": { "axis": "horizontal", "flex_grow": 1, "full_height": true },
+            "children": [
+              {
+                "type": "box",
+                "style": { "axis": "vertical", "flex_grow": 1, "full_height": true },
+                "children": [
+                  {
+                    "type": "scroll",
+                    "id": "messages",
+                    "mode": "virtualized_tail",
+                    "style": { "flex_grow": 1 },
+                    "on_near_start": { "service": "fixture.ui", "action_id": "load_older" },
+                    "children": [
+                      {
+                        "type": "box",
+                        "style": { "axis": "vertical", "max_width": 760, "center_x": true, "gap": 12, "padding_x": 20, "padding_y": 16 },
+                        "children": [
+                          {
+                            "type": "box",
+                            "style": { "bg": "user_bubble", "radius": 14, "padding_x": 14, "padding_y": 10, "align": "end" },
+                            "children": [{ "type": "selectable_text", "id": "msg-1", "value": "Show me the diff, please." }]
+                          },
+                          {
+                            "type": "image_gallery",
+                            "id": "gallery-1",
+                            "thumb_size": 64,
+                            "images": [
+                              { "id": "img-1", "name": "dot.png", "mime_type": "image/png", "size_bytes": 68, "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=" }
+                            ]
+                          },
+                          {
+                            "type": "markdown",
+                            "id": "msg-2",
+                            "content": "Here is **the change** with a [link](https://example.com) and `inline code`.\n\n- [x] parse\n- [ ] render\n\n| a | b |\n|---|--:|\n| 1 | 2 |\n\n```rust\nfn main() {}\n```"
+                          },
+                          {
+                            "type": "collapsible",
+                            "id": "tool-1",
+                            "title": "Edited src/lib.rs",
+                            "subtitle": "1 file",
+                            "trailing": "+3 -1",
+                            "icon": "file-pen",
+                            "tone": "accent",
+                            "default_open": true,
+                            "children": [
+                              {
+                                "type": "diff_view",
+                                "path": "src/lib.rs",
+                                "additions": 3,
+                                "deletions": 1,
+                                "lines": [
+                                  { "kind": "context", "line_no": 1, "text": "pub fn a() {}" },
+                                  { "kind": "remove", "line_no": 2, "text": "pub fn b() {}" },
+                                  { "kind": "add", "line_no": 2, "text": "pub fn b() -> u8 { 1 }" }
+                                ]
+                              },
+                              { "type": "code", "value": "cargo test", "language": "sh" }
+                            ]
+                          },
+                          {
+                            "type": "image",
+                            "id": "img-inline",
+                            "source": { "kind": "base64", "mime_type": "image/png", "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=" },
+                            "width": 120,
+                            "height": 80,
+                            "radius": 8,
+                            "fit": "cover",
+                            "alt": "Preview",
+                            "lightbox": true
+                          },
+                          { "type": "spinner", "label": "Thinking", "size": 16 }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "type": "box",
+                    "style": { "axis": "vertical", "max_width": 760, "center_x": true, "padding_x": 20, "padding_y": 12 },
+                    "children": [
+                      {
+                        "type": "composer",
+                        "field_id": "fixture.composer",
+                        "placeholder": "Ask anything",
+                        "service": "fixture.ui",
+                        "action_id": "send",
+                        "supports_attachments": true,
+                        "attachment_hint": "Images up to 10 MB",
+                        "bottom_left": [
+                          {
+                            "type": "dropdown",
+                            "id": "model",
+                            "label": "Default",
+                            "icon": "sparkles",
+                            "variant": "ghost",
+                            "items": [
+                              { "id": "m1", "label": "Small", "group": "Local", "active": true, "service": "fixture.ui", "action_id": "pick", "payload": { "id": "m1" }, "pin": { "pinned": true, "action_id": "pin" } },
+                              { "id": "m2", "label": "Medium", "group": "Local", "service": "fixture.ui", "action_id": "pick", "payload": { "id": "m2" }, "pin": { "pinned": false, "action_id": "pin" } },
+                              { "id": "m3", "label": "Large", "group": "Remote", "subtitle": "slow", "service": "fixture.ui", "action_id": "pick", "payload": { "id": "m3" }, "pin": { "pinned": false, "action_id": "pin" } },
+                              { "id": "m4", "label": "Huge", "group": "Remote", "service": "fixture.ui", "action_id": "pick", "payload": { "id": "m4" } },
+                              { "id": "m5", "label": "Tiny", "group": "Remote", "service": "fixture.ui", "action_id": "pick", "payload": { "id": "m5" } },
+                              { "id": "m6", "label": "Mini", "group": "Remote", "service": "fixture.ui", "action_id": "pick", "payload": { "id": "m6" } },
+                              { "id": "m7", "label": "Micro", "group": "Remote", "service": "fixture.ui", "action_id": "pick", "payload": { "id": "m7" } },
+                              { "id": "m8", "label": "Nano", "group": "Remote", "service": "fixture.ui", "action_id": "pick", "payload": { "id": "m8" } },
+                              { "id": "manage", "label": "Manage", "divider": "before", "service": "fixture.ui", "action_id": "manage" }
+                            ],
+                            "side_panel": {
+                              "title": "Effort",
+                              "subtitle": "Medium",
+                              "items": [{ "id": "e1", "label": "Low", "service": "fixture.ui", "action_id": "effort" }]
+                            }
+                          }
+                        ],
+                        "bottom_right": [
+                          {
+                            "type": "action_button",
+                            "id": "send",
+                            "variant": "circle_send",
+                            "service": "fixture.ui",
+                            "action_id": "send",
+                            "field_ids": ["fixture.composer"]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "type": "box",
+                "style": { "axis": "vertical", "width": 312, "full_height": true, "border": "left", "bg": "panel", "padding_x": 12, "padding_y": 12, "gap": 10 },
+                "children": [
+                  {
+                    "type": "card",
+                    "title": "Status",
+                    "tone": "success",
+                    "children": [
+                      { "type": "key_value", "key": "Branch", "value": "main" },
+                      { "type": "progress", "value": 3, "max": 4, "label": "Tasks" }
+                    ]
+                  },
+                  {
+                    "type": "toggle_switch",
+                    "id": "auto",
+                    "label": "Auto-approve",
+                    "checked": false,
+                    "service": "fixture.ui",
+                    "action_id": "toggle"
+                  },
+                  { "type": "divider" },
+                  {
+                    "type": "grid",
+                    "columns": 2,
+                    "gap": 8,
+                    "children": [
+                      { "type": "button", "label": "Run", "action_id": "run", "tone": "accent" },
+                      { "type": "button", "label": "Stop", "action_id": "stop", "tone": "danger" }
+                    ]
+                  },
+                  {
+                    "type": "column",
+                    "gap": 4,
+                    "children": [
+                      {
+                        "type": "split_pane",
+                        "id": "split",
+                        "axis": "vertical",
+                        "initial_ratio_pct": 60,
+                        "min_first_px": 40,
+                        "min_second_px": 40,
+                        "first": { "type": "text", "value": "Top pane" },
+                        "second": { "type": "text", "value": "Bottom pane" }
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "overlay",
+        "id": "dialog",
+        "dim_backdrop": true,
+        "dismiss": { "service": "fixture.ui", "action_id": "close_dialog" },
+        "children": [
+          {
+            "type": "card",
+            "title": "Confirm",
+            "children": [{ "type": "text", "value": "Are you sure?", "bold": true }]
+          }
+        ]
+      }
+    ]
+  },
+  "surfaces": [],
+  "theme": { "mode": "dark", "accent": "#5B76FF" },
+  "layout": { "use_system_titlebar": false },
+  "keybindings": [
+    { "id": "new", "plugin_id": "fixture", "chord": "cmd+n", "scope": "global", "service": "fixture.ui", "action_id": "new", "priority": 0 },
+    { "id": "focus", "chord": "/", "service": "fixture.ui", "action_id": "focus_search" }
+  ]
+}
