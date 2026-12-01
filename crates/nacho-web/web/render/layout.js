@@ -363,8 +363,13 @@ export function boxStyle(input, options) {
     css["min-height"] = "0";
   }
   if (style.padding_x !== null && style.padding_x !== undefined) {
-    css["padding-left"] = px(style.padding_x);
-    css["padding-right"] = px(style.padding_x);
+    if (style.padding_x > 16) {
+      css["--n-px"] = px(style.padding_x);
+      classes.push("n-pad-x");
+    } else {
+      css["padding-left"] = px(style.padding_x);
+      css["padding-right"] = px(style.padding_x);
+    }
   }
   if (style.padding_y !== null && style.padding_y !== undefined) {
     css["padding-top"] = px(style.padding_y);
