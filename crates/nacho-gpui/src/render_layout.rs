@@ -161,6 +161,7 @@ fn render_overlay(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> An
     else {
         return div().into_any_element();
     };
+    let layer_at = rctx.overlays.as_ref().map(Vec::len);
     let rendered = render_children(rctx, children, path, "ov");
     let content = div()
         .id(SharedString::from(format!("overlay-content-{id}")))
@@ -173,6 +174,7 @@ fn render_overlay(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> An
         .flex()
         .items_center()
         .justify_center()
+        .text_color(rctx.palette.text)
         .occlude();
     if *dim_backdrop {
         backdrop = backdrop.bg(rgba(0x0000_0088));
@@ -189,9 +191,14 @@ fn render_overlay(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> An
             this.dispatch_ui_action(req.clone(), cx);
         }));
     }
-    deferred(backdrop.child(content))
-        .with_priority(200)
-        .into_any_element()
+    let layer = backdrop.child(content).into_any_element();
+    match (rctx.overlays.as_mut(), layer_at) {
+        (Some(overlays), Some(at)) => {
+            overlays.insert(at, layer);
+            div().into_any_element()
+        }
+        _ => deferred(layer).with_priority(200).into_any_element(),
+    }
 }
 
 fn maybe_animate_box<E: gpui::Styled + IntoElement + 'static>(

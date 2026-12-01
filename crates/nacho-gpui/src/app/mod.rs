@@ -263,24 +263,26 @@ impl Render for NachoApp {
             });
         }
         let palette = self.palette;
-        let content = if let Some(root) = self.ui_root.clone() {
+        let (content, overlays) = if let Some(root) = self.ui_root.clone() {
             render_ui_root(self, &root, palette, window, cx)
         } else {
-            match &self.launch_mode {
+            let fallback = match &self.launch_mode {
                 LaunchMode::InProcess { .. } => {
                     render_in_process_splash(self, palette, cx).into_any_element()
                 }
                 LaunchMode::Remote(endpoint) => {
                     render_fallback_connect(self, endpoint, palette, cx).into_any_element()
                 }
-            }
+            };
+            (fallback, Vec::new())
         };
         let mut root = div()
             .relative()
             .size_full()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_root_key_down))
-            .child(content);
+            .child(content)
+            .children(overlays);
         if let Some(menu) = self.open_context_menu.clone() {
             root = root.child(crate::render_layout::render_context_menu_overlay(
                 &menu, palette, cx,
