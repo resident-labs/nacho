@@ -44,7 +44,15 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
         matches!(trigger_style, DropdownTriggerStyle::Profile) && !label.trim().is_empty();
     let searchable = items.len() > DROPDOWN_SEARCH_THRESHOLD;
     let is_open = rctx.app.open_dropdown.as_deref() == Some(id.as_str());
-    let trigger_bounds = Rc::new(Cell::new(Bounds::default()));
+    let trigger_bounds = rctx
+        .window
+        .use_keyed_state(
+            SharedString::from(format!("dd-trigger-bounds-{id}-{path}")),
+            rctx.cx,
+            |_, _| Rc::new(Cell::new(Bounds::<Pixels>::default())),
+        )
+        .read(rctx.cx)
+        .clone();
     let bounds_capture = Rc::clone(&trigger_bounds);
     let trigger = render_dropdown_trigger(rctx, node, path, is_open, searchable);
     let trigger_wrap = div()
@@ -434,6 +442,7 @@ fn render_dropdown_menu(
         return div().into_any_element();
     };
     let palette = rctx.palette;
+    let trigger_width = f32::from(trigger_bounds.get().size.width);
     let has_side = side_panel.as_ref().is_some_and(|panel| !panel.items.is_empty());
     let (content, has_rail) = render_dropdown_menu_body(
         rctx,
@@ -461,7 +470,7 @@ fn render_dropdown_menu(
                 }
             }))
             .child(content),
-        dropdown_menu_width(*variant, searchable, has_rail, has_side),
+        dropdown_menu_width(*variant, searchable, has_rail, has_side, trigger_width),
     );
     apply_animation(
         menu,
