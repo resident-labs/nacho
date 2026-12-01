@@ -57,6 +57,11 @@ pub struct DeleteSessionReq {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GetSessionReq {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppendEventReq {
     pub session_id: String,
     pub kind: String,
