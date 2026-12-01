@@ -48,11 +48,14 @@ pub(super) fn render_dropdown_main_col(
     main_col.into_any_element()
 }
 
+const DROPDOWN_MENU_MIN_WIDTH: f32 = 232.;
+
 pub(super) fn dropdown_menu_width(
     variant: ButtonVariant,
     searchable: bool,
     has_rail: bool,
     has_side: bool,
+    trigger_width: f32,
 ) -> Option<f32> {
     let extra = if has_side { 196. } else { 0. };
     if has_rail {
@@ -73,6 +76,8 @@ pub(super) fn dropdown_menu_width(
         )
     } else if has_side {
         Some(280. + extra)
+    } else if matches!(variant, ButtonVariant::Secondary) {
+        Some(trigger_width.max(DROPDOWN_MENU_MIN_WIDTH))
     } else {
         None
     }
@@ -84,7 +89,7 @@ pub(super) fn apply_dropdown_menu_width(
 ) -> gpui::Stateful<gpui::Div> {
     match fixed_width {
         Some(width) => menu.w(px(width)),
-        None => menu.min_w(px(232.)).max_w(px(300.)),
+        None => menu.min_w(px(DROPDOWN_MENU_MIN_WIDTH)).max_w(px(300.)),
     }
 }
 
