@@ -20,6 +20,7 @@ use nacho_contracts::topics;
 use serde_json::{Value, json};
 
 mod auto_compact_tests;
+mod clear_tests;
 mod command_tests;
 mod compact_tests;
 

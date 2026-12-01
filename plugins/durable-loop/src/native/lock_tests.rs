@@ -92,6 +92,15 @@ fn compact_on_a_locked_session_answers_busy_at_once() {
 }
 
 #[test]
+fn clear_on_a_locked_session_answers_busy_at_once() {
+    let (kernel, plugin, calls) = mounted();
+    let _guard = block_on(plugin.session_lock("busy").lock_owned());
+    let error = call(&kernel, "clear", "busy").unwrap_err();
+    assert!(error.to_string().contains("session_busy"), "{error}");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn compact_on_a_free_session_reaches_the_services() {
     let (kernel, _plugin, calls) = mounted();
     let error = call(&kernel, "compact", "free").unwrap_err();
