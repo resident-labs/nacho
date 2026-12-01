@@ -22,7 +22,7 @@ fn text_input_shell(focused: bool, palette: NachoPalette) -> gpui::Div {
         .overflow_hidden()
         .items_center()
         .gap_2()
-        .px_2p5()
+        .px_3()
         .py_1p5()
         .rounded(px(8.))
         .bg(palette.code_bg)
@@ -71,7 +71,8 @@ pub(super) fn render_text_input(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> 
         .appearance(false)
         .bordered(false)
         .focus_ring(false)
-        .with_size(Size::Small);
+        .with_size(Size::Small)
+        .px_0();
     if *masked {
         input = input.mask_toggle();
     }
