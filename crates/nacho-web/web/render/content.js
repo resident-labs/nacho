@@ -78,18 +78,49 @@ const IMAGE_EVENTS = {
 };
 
 /**
+ * @param {string} url
+ * @param {RenderCtx} ctx
+ * @returns {{ src: string | null, loading: boolean }}
+ */
+function resolveAuthedImage(url, ctx) {
+  const cached = ctx.state.fileBlobCache.get(url);
+  if (cached) {
+    return { src: cached.status === "ready" ? cached.blobUrl ?? null : null, loading: cached.status === "loading" };
+  }
+  ctx.state.fileBlobCache.set(url, { status: "loading" });
+  void ctx
+    .fetchFile(url)
+    .then(async (res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      ctx.state.fileBlobCache.set(url, { status: "ready", blobUrl });
+      ctx.requestRender();
+    })
+    .catch(() => {
+      ctx.state.fileBlobCache.set(url, { status: "error" });
+      ctx.requestRender();
+    });
+  return { src: null, loading: true };
+}
+
+/**
  * @param {ImageNode} node
  * @param {RenderCtx} ctx
  * @returns {VElement}
  */
 function renderImage(node, ctx) {
-  const src = imageSourceUrl(node.source, ctx);
+  const rawSrc = imageSourceUrl(node.source, ctx);
+  const authed = node.source.kind === "url" && rawSrc !== null && rawSrc.startsWith("/files/");
+  const resolved = authed ? resolveAuthedImage(rawSrc, ctx) : { src: rawSrc, loading: false };
+  const src = resolved.src;
   const name = node.alt?.trim() || "Image";
   const zoom = node.lightbox && src !== null;
+  const autoSize = node.width == null && node.height == null;
   return h(
     "span",
     {
-      class: cx("n-img", zoom && "is-zoomable"),
+      class: cx("n-img", zoom && "is-zoomable", autoSize && "is-auto"),
       style: { width: px(node.width), height: px(node.height), "border-radius": px(node.radius) },
       role: zoom ? "button" : undefined,
       tabindex: zoom ? "0" : undefined,
@@ -122,7 +153,7 @@ function renderImage(node, ctx) {
             style: { "object-fit": (node.fit ?? "contain").replace("_", "-") },
             on: IMAGE_EVENTS,
           }),
-      h("span", { class: cx("n-img-fallback", src === null && "is-shown") }, icon("image-off", 16)),
+      h("span", { class: cx("n-img-fallback", src === null && !resolved.loading && "is-shown") }, icon("image-off", 16)),
     ],
   );
 }

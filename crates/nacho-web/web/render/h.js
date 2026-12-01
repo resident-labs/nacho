@@ -5,6 +5,7 @@
  *   create?: (el: any) => void,
  *   prepatch?: (el: any) => void,
  *   update?: (el: any) => void,
+ *   remove?: (el: any) => void,
  * }} Hooks
  *
  * @typedef {{
