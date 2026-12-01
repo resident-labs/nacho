@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use gpui::{
@@ -171,41 +172,121 @@ pub fn sync_single_list_state(
     next: &VirtualListData,
     state: &ListState,
 ) -> VirtualSyncOutcome {
-    let prev_len = prev.rows.len();
     let next_len = next.rows.len();
     let tail = next.metrics.mode == ScrollMode::VirtualizedTail;
-    if prev.metrics.mode != next.metrics.mode {
-        apply_follow_mode(state, next.metrics.mode);
+    let same_mode = prev.metrics.mode == next.metrics.mode;
+    let diff = if same_mode {
+        diff_rows(&prev.rows, &next.rows)
+    } else {
+        None
+    };
+    let Some(diff) = diff else {
+        if !same_mode {
+            apply_follow_mode(state, next.metrics.mode);
+        }
         state.reset(next_len);
         if tail {
             state.scroll_to_end();
         }
         return VirtualSyncOutcome::Reset;
+    };
+    if diff.is_empty() {
+        return if prev.metrics == next.metrics {
+            VirtualSyncOutcome::Unchanged
+        } else {
+            VirtualSyncOutcome::Updated
+        };
     }
-    let first_diff = prev
-        .rows
+    diff.apply(state);
+    if tail && state.is_following_tail() {
+        state.scroll_to_end();
+    }
+    VirtualSyncOutcome::Updated
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RowDiff {
+    dropped_front: usize,
+    added_front: usize,
+    remeasured: Range<usize>,
+    spliced: Range<usize>,
+    inserted: usize,
+}
+
+impl RowDiff {
+    fn is_empty(&self) -> bool {
+        self.dropped_front == 0
+            && self.added_front == 0
+            && self.remeasured.is_empty()
+            && self.spliced.is_empty()
+            && self.inserted == 0
+    }
+
+    fn apply(&self, state: &ListState) {
+        if self.dropped_front > 0 || self.added_front > 0 {
+            state.splice(0..self.dropped_front, self.added_front);
+        }
+        if !self.remeasured.is_empty() {
+            state.remeasure_items(self.remeasured.clone());
+        }
+        if !self.spliced.is_empty() || self.inserted > 0 {
+            state.splice(self.spliced.clone(), self.inserted);
+        }
+    }
+}
+
+fn diff_rows(prev: &[VirtualListRow], next: &[VirtualListRow]) -> Option<RowDiff> {
+    let (dropped_front, added_front) = align_front(prev, next);
+    let old = &prev[dropped_front..];
+    let new = &next[added_front..];
+    let prefix = common_len(old.iter(), new.iter());
+    let suffix =
+        common_len(old.iter().rev(), new.iter().rev()).min(old.len().min(new.len()) - prefix);
+    let old_end = old.len() - suffix;
+    let new_changed = new.len() - prefix - suffix;
+    let kept = (old_end - prefix).min(new_changed);
+    let old_kept = &old[prefix..prefix + kept];
+    let new_kept = &new[prefix..prefix + kept];
+    let shared = dropped_front + added_front + prefix + suffix > 0
+        || old_kept.iter().zip(new_kept).any(|(a, b)| a == b);
+    if !shared && !prev.is_empty() {
+        return None;
+    }
+    let changed = old_kept
         .iter()
-        .zip(next.rows.iter())
-        .position(|(a, b)| a != b)
-        .unwrap_or_else(|| prev_len.min(next_len));
-    if first_diff == 0 && prev_len > 0 {
-        state.reset(next_len);
-        if tail {
-            state.scroll_to_end();
-        }
-        return VirtualSyncOutcome::Reset;
+        .zip(new_kept)
+        .rposition(|(a, b)| a != b)
+        .map_or(0, |ix| ix + 1);
+    let start = added_front + prefix;
+    Some(RowDiff {
+        dropped_front,
+        added_front,
+        remeasured: start..start + changed,
+        spliced: start + kept..added_front + old_end,
+        inserted: new_changed - kept,
+    })
+}
+
+fn align_front(prev: &[VirtualListRow], next: &[VirtualListRow]) -> (usize, usize) {
+    let (Some(first_prev), Some(first_next)) = (prev.first(), next.first()) else {
+        return (0, 0);
+    };
+    if first_prev.node == first_next.node {
+        return (0, 0);
     }
-    if first_diff < prev_len || next_len != prev_len {
-        state.splice(first_diff..prev_len, next_len - first_diff);
-        if tail && state.is_following_tail() {
-            state.scroll_to_end();
-        }
-        return VirtualSyncOutcome::Updated;
+    if let Some(dropped) = prev.iter().position(|row| row.node == first_next.node) {
+        return (dropped, 0);
     }
-    if prev.metrics != next.metrics {
-        return VirtualSyncOutcome::Updated;
-    }
-    VirtualSyncOutcome::Unchanged
+    next.iter()
+        .position(|row| row.node == first_prev.node)
+        .map_or((0, 0), |added| (0, added))
+}
+
+fn common_len<'a>(
+    a: impl Iterator<Item = &'a VirtualListRow>,
+    b: impl Iterator<Item = &'a VirtualListRow>,
+) -> usize {
+    a.zip(b).take_while(|(x, y)| x == y).count()
 }
 
 fn ensure_virtual_entry<'a>(
@@ -485,6 +566,9 @@ fn collect_virtual_scrolls_mut(node: &mut UiNode, out: &mut HashMap<String, Virt
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod sync_tests;
 
 #[cfg(test)]
 mod tests {
