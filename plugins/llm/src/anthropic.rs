@@ -101,6 +101,7 @@ fn headers(request: &CompleteReq) -> BTreeMap<String, String> {
     if let Some(api_key) = &request.config.api_key {
         headers.insert("x-api-key".to_owned(), api_key.clone());
     }
+    headers.extend(request.headers.clone());
     headers
 }
 
@@ -504,6 +505,7 @@ mod tests {
                 parameters: json!({ "type": "object" }),
             }],
             stream_session_id: None,
+            headers: Default::default(),
         }
     }
 

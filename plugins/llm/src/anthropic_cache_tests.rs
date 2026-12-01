@@ -87,6 +87,7 @@ fn marks_last_tool_system_and_last_message_block() {
             tool_def("code_exec", "run code"),
         ],
         stream_session_id: None,
+        headers: Default::default(),
     };
     let body = built_body(&request);
     assert!(body["tools"][0].get("cache_control").is_none());
@@ -114,6 +115,7 @@ fn marks_only_last_message_when_tools_and_system_are_absent() {
         messages: vec![message("user", "hello"), message("assistant", "hi there")],
         tools: Vec::new(),
         stream_session_id: None,
+        headers: Default::default(),
     };
     let body = built_body(&request);
     assert!(body.get("tools").is_none());
@@ -152,6 +154,7 @@ fn skips_trailing_empty_and_whitespace_text_blocks() {
         ],
         tools: Vec::new(),
         stream_session_id: None,
+        headers: Default::default(),
     };
     let body = built_body(&request);
     assert!(body["messages"][3]["content"][0].get("cache_control").is_none());
@@ -183,6 +186,7 @@ fn marks_image_block_when_trailing_text_is_whitespace() {
         ],
         tools: Vec::new(),
         stream_session_id: None,
+        headers: Default::default(),
     };
     let body = built_body(&request);
     assert_eq!(body["messages"][0]["content"][0]["type"], json!("image"));
@@ -199,6 +203,7 @@ fn skips_message_breakpoint_when_all_messages_are_empty_text() {
         messages: vec![message("user", ""), message("assistant", "   \n")],
         tools: Vec::new(),
         stream_session_id: None,
+        headers: Default::default(),
     };
     let body = built_body(&request);
     assert_eq!(count_cache_control(&body), 0);

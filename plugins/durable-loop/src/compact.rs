@@ -214,6 +214,7 @@ async fn request_summary<H: Host>(
         ],
         tools: Vec::new(),
         stream_session_id: None,
+        headers: Default::default(),
     };
     let response: CompleteRes = call_json(host, services::LLM, "complete", &request).await?;
     let summary = response.content.trim();

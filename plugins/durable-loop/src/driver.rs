@@ -161,6 +161,7 @@ async fn model_step<H: Host>(
         messages: hooks::messages_for_model(checkpoint),
         tools: tool_definitions(host).await,
         stream_session_id: stream_session(checkpoint),
+        headers: Default::default(),
     };
     let result = call_json::<_, _, CompleteRes>(host, services::LLM, "complete", &request).await;
     store::clear_stream(host, &checkpoint.session_id).await;

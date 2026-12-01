@@ -86,6 +86,7 @@ fn headers(request: &CompleteReq) -> BTreeMap<String, String> {
     if let Some(api_key) = &request.config.api_key {
         headers.insert("Authorization".to_owned(), format!("Bearer {api_key}"));
     }
+    headers.extend(request.headers.clone());
     headers
 }
 

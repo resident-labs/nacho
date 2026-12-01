@@ -617,6 +617,7 @@ async fn probe_completion<H: Host>(host: &H, config: ModelConfig) -> Result<(), 
         }],
         tools: Vec::new(),
         stream_session_id: None,
+        headers: Default::default(),
     };
     let value = host
         .call(services::LLM, "complete", encode(&request)?)
