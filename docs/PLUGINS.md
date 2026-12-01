@@ -147,6 +147,7 @@ All service keys are defined in `nacho_contracts::services`:
 | `service.shell_local` | `run`, `cancel` | Scoped local shell execution. |
 | `service.git_local` | `status`, `diff`, `worktree_add`, `worktree_remove` | Local git inspection & worktrees. |
 | `service.file_store` | `put`, `get_meta`, `resolve_local`, `resolve_for_session`, `read_bytes`, `delete` | Scoped file attachment storage backing `/files` HTTP upload and download routes (`nacho.file-store-local`). `put` takes `bytes_base64` (any backend) or a host-staged `staged_name` (local fast-path); `resolve_local` and `resolve_for_session`'s optional `session_path` are local-only, and `/files/{id}` falls back to `get_meta` + `read_bytes` for stores without them. |
+| `service.media_viewer` | `open`, `close`, `select`, `toggle_source`, `register_previewer`, `unregister_plugin`, `render_ui`, `ui_action` | Standalone modal media viewer rendering `UiNode::FilePreview` in `ui-shell`'s `overlay` slot (`nacho.media-viewer`). |
 | `service.devtools` | `get_permissions`, `set_permission`, `reset_overrides`, `invoke_tool`, `ui_action` | Self-editing devtools & scoped agent permissions. |
 
 A native plugin that only displays the official catalog can call `nacho_plugin_repos::read_official_index(&ctx)` with the `native` feature and declare `service.http` in its manifest. The reader returns the verified index as JSON using the built-in official URL and signing key. It does not require `service.plugin_repos` or use repository settings, credentials, or lifecycle methods.

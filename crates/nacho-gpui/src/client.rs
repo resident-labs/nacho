@@ -157,6 +157,36 @@ impl NachoClient {
         }
     }
 
+    pub async fn fetch_file_bytes(
+        &self,
+        endpoint: &EndpointKind,
+        path: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, ClientError> {
+        let url = resolve_file_url(endpoint, path)?;
+        let mut req = self.http.get(url);
+        if let Some(limit) = max_bytes.filter(|n| *n > 0) {
+            req = req.header("Range", format!("bytes=0-{}", limit - 1));
+        }
+        let response = req
+            .send()
+            .await
+            .map_err(|e| ClientError::Network(e.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ClientError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| ClientError::Network(e.to_string()))?;
+        Ok(bytes.to_vec())
+    }
+
     pub async fn upload_file(
         &self,
         endpoint: &EndpointKind,
@@ -262,6 +292,24 @@ pub fn remote_url(base_url: &str, session_id: &str, suffix: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
     let tail = suffix.trim_start_matches('/');
     format!("{trimmed}/sessions/{session_id}/{tail}")
+}
+
+pub fn resolve_file_url(endpoint: &EndpointKind, path: &str) -> Result<String, ClientError> {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.contains('\\')
+        || trimmed.contains("://")
+    {
+        return Err(ClientError::Network("invalid file URL".to_owned()));
+    }
+    let files_base = files_upload_url(endpoint)?;
+    let root = files_base.strip_suffix("/files").unwrap_or(&files_base);
+    let rel = trimmed.trim_start_matches('/');
+    if rel.is_empty() {
+        return Err(ClientError::Network("invalid file URL".to_owned()));
+    }
+    Ok(format!("{root}/{rel}"))
 }
 
 pub fn files_upload_url(endpoint: &EndpointKind) -> Result<String, ClientError> {
@@ -424,5 +472,28 @@ mod tests {
         assert!(matches!(remote_act, Ok(ref r) if r.ok && r.message.as_deref() == Some("cf-ok")));
 
         let _ = handle.join();
+    }
+
+    #[test]
+    fn resolve_file_url_rejects_external_and_unsafe_paths() {
+        let endpoint = EndpointKind::Local("http://127.0.0.1:7420/rpc".to_owned());
+        assert_eq!(
+            resolve_file_url(&endpoint, "/files/att_123").ok().as_deref(),
+            Some("http://127.0.0.1:7420/files/att_123")
+        );
+        for bad in [
+            "",
+            "/",
+            "//evil.example/files/a",
+            "https://evil.example/files/a",
+            "http://evil.example/files/a",
+            "file:///etc/passwd",
+            "/files\\a",
+        ] {
+            assert!(
+                resolve_file_url(&endpoint, bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

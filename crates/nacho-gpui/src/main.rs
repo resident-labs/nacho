@@ -1,6 +1,7 @@
 mod app;
 mod assets;
 mod client;
+mod file_preview;
 mod keybindings;
 mod media;
 mod remote_image;
