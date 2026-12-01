@@ -11,6 +11,7 @@
  * @typedef {{ id: string, query: string, highlight: number }} OpenDropdown
  * @typedef {{ id: number, message: string, tone: "default" | "danger" }} Toast
  * @typedef {{ channel: string, payload: unknown }} DragState
+ * @typedef {"left" | "inner" | "right"} DrawerSlot
  *
  * @typedef {{
  *   fields: Map<string, FieldState>,
@@ -24,7 +25,7 @@
  *   dropdownGroups: Map<string, string | null>,
  *   contextMenu: ContextMenuState | null,
  *   lightbox: LightboxState | null,
- *   drawers: { left: boolean, right: boolean },
+ *   drawer: DrawerSlot | null,
  *   attachments: Map<string, PendingImage[]>,
  *   composerSupports: Map<string, boolean>,
  *   pendingToggles: Map<string, boolean>,
@@ -49,7 +50,7 @@ export function createClientState() {
     dropdownGroups: new Map(),
     contextMenu: null,
     lightbox: null,
-    drawers: { left: false, right: false },
+    drawer: null,
     attachments: new Map(),
     composerSupports: new Map(),
     pendingToggles: new Map(),

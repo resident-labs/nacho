@@ -21,8 +21,10 @@ import { DRAWER_BREAKPOINT, GRID_MIN_CELL, SPLIT_BREAKPOINT, consumeLongPress, l
  * @typedef {import("../types.js").DropdownItem} DropdownItem
  * @typedef {import("../types.js").UiActionTarget} UiActionTarget
  *
- * @typedef {"row" | "stage" | "drawer-left" | "drawer-right" | "topbar" | "rows"} LayoutRole
- * @typedef {{ roles: WeakMap<object, LayoutRole>, left: boolean, right: boolean, topbar: boolean }} LayoutPlan
+ * @typedef {import("../state.js").DrawerSlot} DrawerSlot
+ *
+ * @typedef {"row" | "stage" | "drawer-left" | "drawer-inner" | "drawer-right" | "topbar" | "rows"} LayoutRole
+ * @typedef {{ roles: WeakMap<object, LayoutRole>, left: boolean, inner: boolean, right: boolean, topbar: boolean }} LayoutPlan
  */
 
 const SIDE_PANEL_MIN = 160;
@@ -33,7 +35,16 @@ const BOUNDARY_REARM_PX = 400;
 const PIN_TOLERANCE_PX = 32;
 
 /** @type {LayoutPlan} */
-export const EMPTY_PLAN = { roles: new WeakMap(), left: false, right: false, topbar: false };
+export const EMPTY_PLAN = { roles: new WeakMap(), left: false, inner: false, right: false, topbar: false };
+
+/** @type {Partial<Record<LayoutRole, DrawerSlot>>} */
+const DRAWER_ROLES = { "drawer-left": "left", "drawer-inner": "inner", "drawer-right": "right" };
+
+const DRAWER_TOGGLES = /** @type {Record<DrawerSlot, { label: string, icon: string }>} */ ({
+  left: { label: "Open sidebar", icon: "panel-left" },
+  inner: { label: "Open page menu", icon: "list" },
+  right: { label: "Open side panel", icon: "panel-right" },
+});
 
 /**
  * @param {UiNode} node
@@ -45,21 +56,48 @@ function isBox(node) {
 
 /**
  * @param {UiNode} node
- * @returns {boolean}
+ * @returns {node is BoxNode | ScrollNode}
  */
-function isFluid(node) {
-  return isBox(node) && (node.style?.flex_grow ?? 0) >= 1 && !node.style?.width;
+function isPane(node) {
+  return node.type === "box" || node.type === "scroll";
 }
 
 /**
  * @param {UiNode} node
+ * @returns {boolean}
+ */
+function isFluid(node) {
+  return isPane(node) && (node.style?.flex_grow ?? 0) >= 1 && !node.style?.width;
+}
+
+/**
+ * @param {UiNode} node
+ * @returns {node is BoxNode}
+ */
+function isFluidBox(node) {
+  return isBox(node) && isFluid(node);
+}
+
+/**
+ * @param {BoxNode} row
+ * @returns {boolean}
+ */
+function stretchesChildren(row) {
+  const style = row.style ?? {};
+  const fills = Boolean(style.full_height) || (style.flex_grow ?? 0) >= 1;
+  return fills && (!style.align || style.align === "stretch");
+}
+
+/**
+ * @param {UiNode} node
+ * @param {boolean} [stretched]
  * @returns {number}
  */
-export function sidePanelWidth(node) {
-  if (!isBox(node)) return 0;
+export function sidePanelWidth(node, stretched = false) {
+  if (!isPane(node)) return 0;
   const style = node.style ?? {};
-  if (style.width) return style.full_height ? style.width : 0;
-  if (style.axis !== "horizontal" || style.flex_grow) return 0;
+  if (style.width) return style.full_height || (stretched && !style.height) ? style.width : 0;
+  if (!isBox(node) || style.axis !== "horizontal" || style.flex_grow) return 0;
   const children = node.children ?? [];
   if (children.length === 0) return 0;
   let total = 0;
@@ -80,7 +118,7 @@ function findHorizontalRow(node, depth) {
   if (!isBox(node) || depth > 4) return null;
   if (node.style?.axis === "horizontal") return node;
   const children = node.children ?? [];
-  const next = children.length === 1 ? children[0] : children.find(isFluid);
+  const next = children.length === 1 ? children[0] : children.find(isFluidBox);
   return next ? findHorizontalRow(next, depth + 1) : null;
 }
 
@@ -89,7 +127,8 @@ function findHorizontalRow(node, depth) {
  * @returns {number}
  */
 function rowFixedWidth(row) {
-  return (row.children ?? []).reduce((sum, child) => (isFluid(child) ? sum : sum + sidePanelWidth(child)), 0);
+  const stretched = stretchesChildren(row);
+  return (row.children ?? []).reduce((sum, child) => (isFluid(child) ? sum : sum + sidePanelWidth(child, stretched)), 0);
 }
 
 /**
@@ -101,8 +140,11 @@ function splitRow(row, width) {
   const children = row.children ?? [];
   const stageIndex = children.findIndex(isFluid);
   if (stageIndex < 0) return null;
-  const left = children.slice(0, stageIndex).filter((child) => sidePanelWidth(child) >= SIDE_PANEL_MIN);
-  const right = children.slice(stageIndex + 1).filter((child) => sidePanelWidth(child) >= SIDE_PANEL_MIN);
+  const stretched = stretchesChildren(row);
+  /** @param {UiNode} child */
+  const isPanel = (child) => sidePanelWidth(child, stretched) >= SIDE_PANEL_MIN;
+  const left = children.slice(0, stageIndex).filter(isPanel);
+  const right = children.slice(stageIndex + 1).filter(isPanel);
   if (left.length + right.length === 0 || width - rowFixedWidth(row) >= STAGE_MIN) return null;
   return { stage: children[stageIndex], left, right };
 }
@@ -137,6 +179,7 @@ export function planLayout(root, width) {
   const outerStage = outer ? (outer.children ?? []).find(isFluid) ?? null : null;
   const outerSplit = outer ? splitRow(outer, width) : null;
   let hasLeft = false;
+  let hasInner = false;
   let hasRight = false;
   if (outer && outerSplit) {
     roles.set(outer, "row");
@@ -150,16 +193,20 @@ export function planLayout(root, width) {
   const inner = !hasRight && isBox(searchFrom) ? findInnerRow(searchFrom) : null;
   const innerWidth = outer && !outerSplit ? width - rowFixedWidth(outer) : width;
   const innerSplit = inner && inner !== outer ? splitRow(inner, innerWidth) : null;
-  if (inner && innerSplit && innerSplit.right.length > 0) {
+  if (inner && innerSplit) {
     roles.set(inner, "row");
     if (!outerSplit) roles.set(innerSplit.stage, "stage");
+    const leftRole = hasLeft ? "drawer-inner" : "drawer-left";
+    for (const panel of innerSplit.left) roles.set(panel, leftRole);
     for (const panel of innerSplit.right) roles.set(panel, "drawer-right");
-    hasRight = true;
+    hasInner = hasLeft && innerSplit.left.length > 0;
+    hasLeft = hasLeft || innerSplit.left.length > 0;
+    hasRight = innerSplit.right.length > 0;
   }
   if (!hasLeft && !hasRight) return EMPTY_PLAN;
   const topbar = findTopbar(outerStage ?? innerSplit?.stage ?? root);
   if (topbar) roles.set(topbar, "topbar");
-  return { roles, left: hasLeft, right: hasRight, topbar: topbar !== null };
+  return { roles, left: hasLeft, inner: hasInner, right: hasRight, topbar: topbar !== null };
 }
 
 /**
@@ -171,12 +218,17 @@ function findInnerRow(stage) {
   let node = stage;
   for (let depth = 0; depth < 5; depth += 1) {
     if (!isBox(node)) return null;
+    const vertical = node.style?.axis !== "horizontal";
     /** @type {UiNode[]} */
     const children = node.children ?? [];
-    const row = children.find((child) => isBox(child) && child.style?.axis === "horizontal" && child.style.full_height && (child.children ?? []).some(isFluid));
+    const row = children.find((child) => {
+      if (!isBox(child) || child.style?.axis !== "horizontal") return false;
+      const fills = child.style.full_height || (vertical && (child.style.flex_grow ?? 0) >= 1);
+      return fills && (child.children ?? []).some(isFluid);
+    });
     if (row && isBox(row)) return row;
     /** @type {UiNode | undefined} */
-    const next = children.find(isFluid);
+    const next = children.find(isFluidBox);
     if (!next) return null;
     node = next;
   }
@@ -498,44 +550,43 @@ function dragAndDrop(style, surfaceId, ctx) {
 }
 
 /**
- * @param {"left" | "right"} side
+ * @param {DrawerSlot} slot
  * @param {RenderCtx} ctx
- * @returns {VElement}
+ * @returns {VElement | null}
  */
-function drawerToggle(side, ctx) {
-  const label = side === "left" ? "Open sidebar" : "Open side panel";
+function drawerToggle(slot, ctx) {
+  if (!ctx.layout[slot]) return null;
+  const { label, icon: glyph } = DRAWER_TOGGLES[slot];
   return h(
     "button",
     {
       type: "button",
-      class: `n-drawer-toggle n-drawer-toggle-${side}`,
+      class: `n-drawer-toggle n-drawer-toggle-${slot}`,
       "aria-label": label,
       title: label,
-      "aria-expanded": String(ctx.state.drawers[side]),
+      "aria-expanded": String(ctx.state.drawer === slot),
       on: {
         click: (/** @type {MouseEvent} */ event) => {
           event.stopPropagation();
-          ctx.state.drawers = { left: side === "left", right: side === "right" };
+          ctx.state.drawer = slot;
           ctx.requestRender();
         },
       },
     },
-    icon(side === "left" ? "panel-left" : "panel-right", 18),
+    icon(glyph, 18),
   );
 }
 
 /**
- * @param {"left" | "right"} side
+ * @param {DrawerSlot} slot
  * @param {UiNode[]} panels
  * @param {RenderCtx} ctx
- * @returns {VElement}
+ * @returns {VElement | null}
  */
-function drawer(side, panels, ctx) {
-  const open = ctx.state.drawers[side];
-  const close = () => {
-    ctx.state.drawers = { left: false, right: false };
-    ctx.requestRender();
-  };
+function drawer(slot, panels, ctx) {
+  if (panels.length === 0) return null;
+  const open = ctx.state.drawer === slot;
+  const side = slot === "right" ? "right" : "left";
   const previous = ctx.inDrawer;
   ctx.inDrawer = true;
   const children = renderChildren(panels, ctx);
@@ -543,13 +594,13 @@ function drawer(side, panels, ctx) {
   return h(
     "div",
     {
-      key: `drawer-${side}`,
+      key: `drawer-${slot}`,
       class: cx("n-drawer", `n-drawer-${side}`, open && "is-open"),
       role: "dialog",
       "aria-modal": open ? "true" : undefined,
       "aria-hidden": open ? undefined : "true",
       inert: open ? undefined : true,
-      on: swipeHandlers(side === "left" ? "left" : "right", close),
+      on: swipeHandlers(side, ctx.closeDrawers),
     },
     children,
   );
@@ -561,32 +612,35 @@ function drawer(side, panels, ctx) {
  * @returns {VChild[]}
  */
 function promotedRowChildren(node, ctx) {
-  /** @type {UiNode[]} */
-  const left = [];
-  /** @type {UiNode[]} */
-  const right = [];
+  /** @type {Record<DrawerSlot, UiNode[]>} */
+  const panels = { left: [], inner: [], right: [] };
   /** @type {VChild[]} */
   const middle = [];
+  let holdsStage = false;
   for (const child of node.children ?? []) {
     const role = ctx.layout.roles.get(child);
-    if (role === "drawer-left") left.push(child);
-    else if (role === "drawer-right") right.push(child);
-    else middle.push(renderNode(child, ctx));
+    const slot = role ? DRAWER_ROLES[role] : undefined;
+    if (slot) {
+      panels[slot].push(child);
+      continue;
+    }
+    if (role === "stage") holdsStage = true;
+    middle.push(renderNode(child, ctx));
   }
-  const anyOpen = (ctx.state.drawers.left && left.length > 0) || (ctx.state.drawers.right && right.length > 0);
+  const open = ctx.state.drawer;
+  const fab = holdsStage && !ctx.layout.topbar
+    ? h("div", { key: "drawer-fab", class: "n-drawer-fab" }, [drawerToggle("left", ctx), drawerToggle("inner", ctx), drawerToggle("right", ctx)])
+    : null;
   return [
-    left.length > 0 ? drawer("left", left, ctx) : null,
+    drawer("left", panels.left, ctx),
+    drawer("inner", panels.inner, ctx),
+    fab,
     ...middle,
-    right.length > 0 ? drawer("right", right, ctx) : null,
+    drawer("right", panels.right, ctx),
     h("div", {
       key: "drawer-backdrop",
-      class: cx("n-drawer-backdrop", anyOpen && "is-open"),
-      on: {
-        click: () => {
-          ctx.state.drawers = { left: false, right: false };
-          ctx.requestRender();
-        },
-      },
+      class: cx("n-drawer-backdrop", open !== null && panels[open].length > 0 && "is-open"),
+      on: { click: ctx.closeDrawers },
     }),
   ].filter((child) => child !== null);
 }
@@ -627,18 +681,11 @@ function renderBox(node, ctx) {
   } else {
     rendered = renderChildren(children, ctx);
   }
-  if (role === "stage") {
-    styled.classes.push("n-stage");
-    if (!ctx.layout.topbar) {
-      rendered = [
-        h("div", { key: "drawer-fab", class: "n-drawer-fab" }, [ctx.layout.left ? drawerToggle("left", ctx) : null, ctx.layout.right ? drawerToggle("right", ctx) : null]),
-        ...rendered,
-      ];
-    }
-  }
+  if (role === "stage") styled.classes.push("n-stage");
   if (role === "topbar") {
     styled.classes.push("n-topbar");
-    rendered = [ctx.layout.left ? drawerToggle("left", ctx) : null, ...rendered, ctx.layout.right ? drawerToggle("right", ctx) : null].filter((child) => child !== null);
+    if (style.justify === "between") styled.classes.push("n-topbar-split");
+    rendered = [drawerToggle("left", ctx), drawerToggle("inner", ctx), ...rendered, drawerToggle("right", ctx)].filter((child) => child !== null);
   }
   const dnd = dragAndDrop(style, "", ctx);
   return h(
