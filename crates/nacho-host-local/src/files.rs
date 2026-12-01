@@ -88,11 +88,11 @@ async fn get_file(
     };
     let (mut file, total_len) = match open_file_nofollow(Path::new(&resolved.host_path)) {
         Ok(pair) => pair,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let (content_len, range) = match resolve_range(&headers, total_len, &mut file).await {
         Ok(spec) => spec,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let spec = FileResponseSpec {
         resolved: &resolved,
@@ -125,7 +125,7 @@ async fn upload_file(
     let mime_type = extract_mime_type(&headers);
     let staged = match stage_upload_body(&state.file_staging_dir, body).await {
         Ok(staged) => staged,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let req = PutFileReq {
         scope_id,
@@ -188,33 +188,36 @@ fn extract_file_name(headers: &HeaderMap) -> Result<String, &'static str> {
     Ok(sanitize_file_name(&decoded))
 }
 
-async fn stage_upload_body(staging_dir: &Path, body: Body) -> Result<StagedUpload, Response> {
+async fn stage_upload_body(staging_dir: &Path, body: Body) -> Result<StagedUpload, Box<Response>> {
     ensure_private_dir(staging_dir)
-        .map_err(|err| json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()))?;
+        .map_err(|err| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())))?;
     let name = generate_staging_name()
-        .map_err(|_| json_error(StatusCode::INTERNAL_SERVER_ERROR, "staging_name_failed"))?;
+        .map_err(|_| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, "staging_name_failed")))?;
     let path = staging_dir.join(&name);
     let std_file = create_private_file(&path)
-        .map_err(|err| json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()))?;
+        .map_err(|err| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())))?;
     let guard = StagedFileGuard { path };
     let mut file = tokio::fs::File::from_std(std_file);
     let mut stream = body.into_data_stream();
     let mut total: u64 = 0;
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res
-            .map_err(|_| json_error(StatusCode::BAD_REQUEST, "invalid_upload_stream"))?;
+            .map_err(|_| Box::new(json_error(StatusCode::BAD_REQUEST, "invalid_upload_stream")))?;
         total = total.saturating_add(chunk.len() as u64);
         if total > MAX_FILE_BYTES {
             drop(file);
-            return Err(json_error(StatusCode::PAYLOAD_TOO_LARGE, "file_too_large"));
+            return Err(Box::new(json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+            )));
         }
         file.write_all(&chunk)
             .await
-            .map_err(|err| json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()))?;
+            .map_err(|err| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())))?;
     }
     file.flush()
         .await
-        .map_err(|err| json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()))?;
+        .map_err(|err| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())))?;
     drop(file);
     Ok(StagedUpload {
         name,
@@ -259,7 +262,7 @@ fn generate_staging_name() -> Result<String, getrandom::Error> {
     Ok(format!("stage_{hex}.tmp"))
 }
 
-fn open_file_nofollow(path: &Path) -> Result<(tokio::fs::File, u64), Response> {
+fn open_file_nofollow(path: &Path) -> Result<(tokio::fs::File, u64), Box<Response>> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -267,12 +270,15 @@ fn open_file_nofollow(path: &Path) -> Result<(tokio::fs::File, u64), Response> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = opts.open(path).map_err(map_open_error)?;
+    let file = opts.open(path).map_err(|err| Box::new(map_open_error(err)))?;
     let meta = file
         .metadata()
-        .map_err(|err| json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()))?;
+        .map_err(|err| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())))?;
     if !meta.is_file() {
-        return Err(json_error(StatusCode::FORBIDDEN, "not_a_regular_file"));
+        return Err(Box::new(json_error(
+            StatusCode::FORBIDDEN,
+            "not_a_regular_file",
+        )));
     }
     Ok((tokio::fs::File::from_std(file), meta.len()))
 }
@@ -292,18 +298,18 @@ async fn resolve_range(
     headers: &HeaderMap,
     total_len: u64,
     file: &mut tokio::fs::File,
-) -> Result<(u64, Option<(u64, u64)>), Response> {
+) -> Result<(u64, Option<(u64, u64)>), Box<Response>> {
     let Some(raw) = headers.get(header::RANGE) else {
         return Ok((total_len, None));
     };
     let text = raw
         .to_str()
-        .map_err(|_| range_not_satisfiable(total_len))?;
+        .map_err(|_| Box::new(range_not_satisfiable(total_len)))?;
     let (start, end) = parse_byte_range(text, total_len)
-        .ok_or_else(|| range_not_satisfiable(total_len))?;
+        .ok_or_else(|| Box::new(range_not_satisfiable(total_len)))?;
     file.seek(SeekFrom::Start(start))
         .await
-        .map_err(|err| json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()))?;
+        .map_err(|err| Box::new(json_error(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string())))?;
     Ok((end - start + 1, Some((start, end))))
 }
 
