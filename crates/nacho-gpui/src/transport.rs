@@ -4,10 +4,11 @@ use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use nacho_contracts::file_store::{AttachmentRef, ImportPathReq, PutFileReq};
+use nacho_contracts::file_store::{AttachmentRef, MAX_FILE_BYTES, PutFileReq};
 use nacho_contracts::services;
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSnapshot};
 use nacho_kernel::{Kernel, Payload};
+use tokio::io::AsyncReadExt;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
@@ -137,40 +138,14 @@ impl UiTransport {
         name: &str,
         mime_type: &str,
     ) -> Result<AttachmentRef, ClientError> {
-        match self {
-            Self::InProcess { kernel } => {
-                let req = ImportPathReq {
-                    session_id: scope_id.to_owned(),
-                    scope_id: scope_id.to_owned(),
-                    path: path.to_string_lossy().into_owned(),
-                };
-                let input =
-                    Payload::json(&req).map_err(|err| ClientError::Decode(err.to_string()))?;
-                let payload = kernel
-                    .call_service(services::FILE_STORE, "import_path", input)
-                    .await
-                    .map_err(|err| ClientError::Kernel(err.to_string()))?;
-                payload
-                    .parse_json::<AttachmentRef>()
-                    .map_err(|err| ClientError::Decode(err.to_string()))
-            }
-            Self::Remote { client, endpoint } => {
-                let bytes = tokio::fs::read(path)
-                    .await
-                    .map_err(|err| ClientError::Network(err.to_string()))?;
-                client
-                    .upload_file(
-                        endpoint,
-                        FileUpload {
-                            scope_id,
-                            name,
-                            mime_type,
-                            bytes,
-                        },
-                    )
-                    .await
-            }
-        }
+        let bytes = read_file_bounded(path).await?;
+        self.upload_file_bytes(FileUpload {
+            scope_id,
+            name,
+            mime_type,
+            bytes,
+        })
+        .await
     }
 
     pub async fn upload_file_bytes(
@@ -199,6 +174,21 @@ impl UiTransport {
             Self::Remote { client, endpoint } => client.upload_file(endpoint, file).await,
         }
     }
+}
+
+async fn read_file_bounded(path: &Path) -> Result<Vec<u8>, ClientError> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|err| ClientError::Network(err.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|err| ClientError::Network(err.to_string()))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(ClientError::Network("file exceeds maximum size".to_owned()));
+    }
+    Ok(bytes)
 }
 
 pub async fn boot_in_process(
@@ -276,5 +266,28 @@ mod tests {
             let snapshot = transport.get_ui_snapshot().await;
             assert!(snapshot.is_ok());
         }
+    }
+
+    fn temp_file(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("nacho-gpui-{label}-{}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn read_file_bounded_reads_small_files() {
+        let path = temp_file("small");
+        std::fs::write(&path, b"hello").unwrap();
+        let bytes = read_file_bounded(&path).await.unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(bytes, b"hello");
+    }
+
+    #[tokio::test]
+    async fn read_file_bounded_rejects_files_over_the_limit() {
+        let path = temp_file("huge");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+        let result = read_file_bounded(&path).await;
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(result, Err(ClientError::Network(_))));
     }
 }

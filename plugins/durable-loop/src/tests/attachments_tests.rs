@@ -26,8 +26,28 @@ fn seed_file(host: &FakeHost, file: &AttachmentRef, b64: Option<&str>) {
     host.file_store_resolved.lock().unwrap().insert(
         file.id.clone(),
         ResolveForSessionRes {
-            session_path: format!("/files/{}", file.name),
-            host_path: format!("/host/{}", file.name),
+            session_path: Some(format!("/files/{}", file.name)),
+            name: file.name.clone(),
+            mime_type: file.mime_type.clone(),
+            size_bytes: file.size_bytes,
+        },
+    );
+    if let Some(encoded) = b64 {
+        host.file_store_bytes.lock().unwrap().insert(
+            file.id.clone(),
+            ReadBytesRes {
+                bytes_base64: encoded.to_owned(),
+                size_bytes: file.size_bytes,
+            },
+        );
+    }
+}
+
+fn seed_remote_file(host: &FakeHost, file: &AttachmentRef, b64: Option<&str>) {
+    host.file_store_resolved.lock().unwrap().insert(
+        file.id.clone(),
+        ResolveForSessionRes {
+            session_path: None,
             name: file.name.clone(),
             mime_type: file.mime_type.clone(),
             size_bytes: file.size_bytes,
@@ -71,14 +91,15 @@ fn format_file_size_mime_and_suffix_helpers() {
 #[test]
 fn pure_resolve_turn_attachments_applies_caps_and_unresolved_fallback() {
     let small = ResolveForSessionRes {
-        session_path: "/files/a.png".to_owned(),
-        host_path: "/files/a.png".to_owned(),
+        session_path: Some("/files/a.png".to_owned()),
         name: "a.png".to_owned(),
         mime_type: "image/png".to_owned(),
         size_bytes: 10,
     };
-    assert!(!needs_inline_image_bytes(&small, false, 0));
-    assert!(!needs_inline_image_bytes(&small, true, MAX_INLINE_IMAGES));
+    let small_ref = att("att_1", "a.png", "image/png", 10);
+    assert!(needs_inline_image_bytes(&small_ref, true, 0));
+    assert!(!needs_inline_image_bytes(&small_ref, false, 0));
+    assert!(!needs_inline_image_bytes(&small_ref, true, MAX_INLINE_IMAGES));
 
     let items = vec![
         ResolvedAttachmentInput {
@@ -99,7 +120,7 @@ fn pure_resolve_turn_attachments_applies_caps_and_unresolved_fallback() {
     assert!(images.is_empty());
     assert_eq!(
         suffix,
-        "[Attachments: /files/a.png (10 B, image/png), missing.txt (42 B, text/plain, not readable here)]"
+        "[Attachments: /files/a.png (10 B, image/png), missing.txt (id: att_2, 42 B, text/plain)]"
     );
 }
 
@@ -136,10 +157,49 @@ fn run_turn_inlines_vision_image_and_formats_non_image_and_missing_files() {
     assert_eq!(sent.images[0].data_base64, "iVBORw==");
     assert_eq!(
         sent.content,
-        "hello\n\n[Attachments: /files/report.pdf (2 KB, application/pdf), gone.txt (42 B, text/plain, not readable here)]"
+        "hello\n\n[Attachments: /files/report.pdf (2 KB, application/pdf), gone.txt (id: att_missing, 42 B, text/plain)]"
     );
     let calls = host.file_store_calls.lock().unwrap();
     assert!(!calls.iter().any(|(m, id)| m == "read_bytes" && id == "att_pdf"));
+}
+
+#[test]
+fn run_turn_inlines_vision_image_for_store_without_session_path() {
+    let host = FakeHost::default();
+    let img = att("att_img", "shot.png", "image/png", 8);
+    let doc = att("att_doc", "notes.txt", "text/plain", 12);
+    seed_remote_file(&host, &doc, None);
+    host.file_store_bytes.lock().unwrap().insert(
+        img.id.clone(),
+        ReadBytesRes {
+            bytes_base64: "iVBORw==".to_owned(),
+            size_bytes: 8,
+        },
+    );
+    host.completions
+        .lock()
+        .unwrap()
+        .push_back(response("done", Vec::new()));
+
+    let mut req = request(4, None);
+    req.supports_vision = Some(true);
+    req.attachments = vec![img, doc];
+    block_on(driver::run_turn(&host, req)).unwrap();
+
+    let sent = requests(&host)[0]
+        .messages
+        .iter()
+        .find(|m| m.role == "user")
+        .unwrap()
+        .clone();
+    assert_eq!(sent.images.len(), 1);
+    assert_eq!(sent.images[0].id, "att_img");
+    assert_eq!(
+        sent.content,
+        "hello\n\n[Attachments: notes.txt (id: att_doc, 12 B, text/plain)]"
+    );
+    let calls = host.file_store_calls.lock().unwrap();
+    assert!(!calls.iter().any(|(m, id)| m == "resolve_for_session" && id == "att_img"));
 }
 
 #[test]
