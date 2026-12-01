@@ -7,6 +7,7 @@ members = [
     "crates/nacho-sdk",
     "crates/nacho-host-local",
     "crates/nacho-tui",
+    "plugins/file-store-local",
 ]
 exclude = [
     "plugins/runtime-cloudflare/worker",
