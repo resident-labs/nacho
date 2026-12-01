@@ -7,6 +7,9 @@ use nacho_contracts::agent::{
     SystemPromptPayload, SystemPromptSection, TurnRes,
 };
 use nacho_contracts::exec::{CodeModeRunRes, ExecBackendHint};
+use nacho_contracts::file_store::{
+    ReadBytesReq, ReadBytesRes, ResolveForSessionReq, ResolveForSessionRes,
+};
 use nacho_contracts::llm::{
     CompleteReq, CompleteRes, ImageAttachment, ModelConfig, ToolCall, ToolDef,
 };
@@ -19,6 +22,7 @@ use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, TurnSta
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
+mod attachments_tests;
 mod auto_compact_tests;
 mod clear_tests;
 mod command_tests;
@@ -52,6 +56,7 @@ fn request(max_steps: u32, step_budget: Option<u32>) -> RunTurnReq {
         session_id: "session".to_owned(),
         prompt: "hello".to_owned(),
         images: Vec::new(),
+        attachments: Vec::new(),
         model_config: model_config(),
         max_steps,
         step_budget,
@@ -242,6 +247,9 @@ struct FakeHost {
     cancel_in_complete: Mutex<bool>,
     prompt_fails: Mutex<bool>,
     prompt_garbage: Mutex<bool>,
+    file_store_resolved: Mutex<std::collections::HashMap<String, ResolveForSessionRes>>,
+    file_store_bytes: Mutex<std::collections::HashMap<String, ReadBytesRes>>,
+    file_store_calls: Mutex<Vec<(String, String)>>,
 }
 
 impl FakeHost {
@@ -259,8 +267,45 @@ impl FakeHost {
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::COMMANDS, _) => self.record_command(method, input),
+            (services::FILE_STORE, "resolve_for_session") => self.file_resolve(input),
+            (services::FILE_STORE, "read_bytes") => self.file_read_bytes(input),
             _ => Err(HostError::new("unknown", "unknown method")),
         }
+    }
+
+    fn file_resolve(&self, input: Value) -> Result<Value, HostError> {
+        let req: ResolveForSessionReq = decode(input)?;
+        self.file_store_calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(("resolve_for_session".to_owned(), req.id.clone()));
+        let resolved = self
+            .file_store_resolved
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&req.id)
+            .cloned()
+            .ok_or_else(|| HostError::new("not_found", "unknown file"))?;
+        encode(&resolved)
+    }
+
+    fn file_read_bytes(&self, input: Value) -> Result<Value, HostError> {
+        let req: ReadBytesReq = decode(input)?;
+        self.file_store_calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(("read_bytes".to_owned(), req.id.clone()));
+        let bytes = self
+            .file_store_bytes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&req.id)
+            .cloned()
+            .ok_or_else(|| HostError::new("not_found", "unknown file"))?;
+        if bytes.size_bytes > req.max_bytes {
+            return Err(HostError::new("payload_too_large", "file exceeds max_bytes"));
+        }
+        encode(&bytes)
     }
 
     fn record_command(&self, method: &str, input: Value) -> Result<Value, HostError> {
@@ -1068,6 +1113,7 @@ fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
         .push_back(vec![PreModelMessage {
             content: "internal note".to_owned(),
             images: Vec::new(),
+            attachments: Vec::new(),
             visible: false,
         }]);
     host.pre_model_inject
@@ -1076,6 +1122,7 @@ fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
         .push_back(vec![PreModelMessage {
             content: "one more thing".to_owned(),
             images: Vec::new(),
+            attachments: Vec::new(),
             visible: true,
         }]);
     host.completions

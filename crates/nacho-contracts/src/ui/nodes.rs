@@ -354,6 +354,8 @@ pub enum UiNode {
         #[serde(default)]
         supports_attachments: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment_scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         attachment_hint: Option<String>,
         #[serde(default)]
         bottom_left: Vec<UiNode>,

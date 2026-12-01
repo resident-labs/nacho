@@ -5,6 +5,7 @@ use nacho_contracts::llm::ChatMessage;
 use nacho_contracts::topics;
 use serde_json::json;
 
+use crate::attachments;
 use crate::host::{Host, HostError, encode};
 use crate::store;
 
@@ -86,7 +87,9 @@ pub(crate) async fn collect_pre_model<H: Host>(
     Ok(resolved
         .messages
         .into_iter()
-        .filter(|msg| !msg.content.trim().is_empty() || !msg.images.is_empty())
+        .filter(|msg| {
+            !msg.content.trim().is_empty() || !msg.images.is_empty() || !msg.attachments.is_empty()
+        })
         .collect())
 }
 
@@ -108,7 +111,20 @@ pub(crate) async fn commit_pre_model<H: Host>(
     if messages.is_empty() {
         return Ok(());
     }
-    for msg in messages {
+    for mut msg in messages {
+        if !msg.attachments.is_empty() {
+            let taken = std::mem::take(&mut msg.attachments);
+            let (suffix, extra_images) = attachments::resolve(
+                host,
+                &checkpoint.session_id,
+                taken,
+                checkpoint.supports_vision.unwrap_or(true),
+                msg.images.len(),
+            )
+            .await;
+            attachments::append(&mut msg.content, &suffix);
+            msg.images.extend(extra_images);
+        }
         let kind = if msg.visible {
             "user_message"
         } else {

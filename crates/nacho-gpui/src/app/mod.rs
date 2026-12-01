@@ -19,7 +19,7 @@ use nacho_contracts::ui::{DropdownItem, SuggestGroup, UiNode, UiSnapshot};
 use tokio::sync::{mpsc, watch};
 
 use crate::client::{DEFAULT_LOCAL_RPC_URL, EndpointKind, NachoClient};
-use crate::media::{self, LightboxState, PendingImage};
+use crate::media::{self, LightboxState, PendingFile, PendingImage};
 use crate::render_chat_list::VirtualScrollEntry;
 use crate::render_content::{build_markdown_style, escape_plain_html};
 use crate::suggest::SuggestPopup;
@@ -124,7 +124,9 @@ pub struct NachoApp {
     pub masked_text_inputs: HashSet<String>,
     pub composers: HashMap<String, Entity<TextareaState>>,
     pub composer_attachments: HashMap<String, Vec<PendingImage>>,
+    pub composer_files: HashMap<String, Vec<PendingFile>>,
     pub composer_supports_attachments: HashMap<String, bool>,
+    pub composer_scopes: HashMap<String, String>,
     pub composer_submits: HashSet<(String, String)>,
     pub composer_suggest: HashMap<String, Vec<SuggestGroup>>,
     pub suggest_popup: Option<SuggestPopup>,
@@ -162,13 +164,26 @@ impl NachoApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let (notify_tx, notify_rx) = mpsc::unbounded_channel();
+        let mut app = Self::build_initial(runtime, &launch_mode, &notify_tx, window, cx);
+        app.spawn_refresh_loop(notify_rx, cx);
+        app.begin_initial_sync(launch_mode, cx);
+        app
+    }
+
+    fn build_initial(
+        runtime: Arc<tokio::runtime::Runtime>,
+        launch_mode: &LaunchMode,
+        notify_tx: &mpsc::UnboundedSender<RefreshSignal>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (logo_image, spinner_image) = load_brand_images();
         let (transport, fallback_endpoint_input, ws_target_tx) =
-            setup_mode_transport(&runtime, &launch_mode, &notify_tx, window, cx);
+            setup_mode_transport(&runtime, launch_mode, notify_tx, window, cx);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let palette = NachoPalette::for_mode(NachoThemeMode::Dark);
-        let mut app = Self {
+        Self {
             runtime,
             launch_mode: launch_mode.clone(),
             transport,
@@ -187,7 +202,9 @@ impl NachoApp {
             masked_text_inputs: HashSet::new(),
             composers: HashMap::new(),
             composer_attachments: HashMap::new(),
+            composer_files: HashMap::new(),
             composer_supports_attachments: HashMap::new(),
+            composer_scopes: HashMap::new(),
             composer_submits: HashSet::new(),
             composer_suggest: HashMap::new(),
             suggest_popup: None,
@@ -211,14 +228,11 @@ impl NachoApp {
             focus_handle,
             fallback_endpoint_input,
             ws_target_tx,
-            notify_tx,
+            notify_tx: notify_tx.clone(),
             snapshot_gen: Arc::new(AtomicU64::new(0)),
             applied_gen: 0,
             action_in_flight: Arc::new(AtomicU64::new(0)),
-        };
-        app.spawn_refresh_loop(notify_rx, cx);
-        app.begin_initial_sync(launch_mode, cx);
-        app
+        }
     }
 }
 

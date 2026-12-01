@@ -80,29 +80,15 @@ pub(super) struct ComposerData<'a> {
     pub(super) projects: &'a ProjectsView,
     pub(super) suggest: &'a [SuggestGroup],
     pub(super) running: bool,
-}
-
-impl<'a> ComposerData<'a> {
-    pub(super) fn new(
-        runtimes: &'a RuntimeView,
-        providers: &'a ProvidersView,
-        projects: &'a ProjectsView,
-        suggest: &'a [SuggestGroup],
-        running: bool,
-    ) -> Self {
-        Self {
-            runtimes,
-            providers,
-            projects,
-            suggest,
-            running,
-        }
-    }
+    pub(super) attachment_scope: Option<&'a str>,
 }
 
 pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
     let supports_attachments = data.providers.state.active_supports_vision;
-    let attachment_hint = if !data.providers.state.ready {
+    let attachment_scope = data.attachment_scope.map(str::to_owned);
+    let attachment_hint = if attachment_scope.is_some() {
+        Some("Attach files (or paste / drop)".to_owned())
+    } else if !data.providers.state.ready {
         Some("Connect a vision-capable model to attach images".to_owned())
     } else if supports_attachments {
         Some("Attach images (or paste / drop)".to_owned())
@@ -122,6 +108,7 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         plugin_id: ID.to_owned(),
         action_id: "send_prompt".to_owned(),
         supports_attachments,
+        attachment_scope,
         attachment_hint,
         bottom_left: composer_left(data.providers),
         bottom_right: composer_right(data.running),

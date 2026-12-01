@@ -250,6 +250,7 @@ async fn seed_remote_checkpoint(kernel: &Kernel, session_id: &str, model: &str) 
         session_id: session_id.to_owned(),
         prompt: "Bootstrap checkpoint".to_owned(),
         images: Vec::new(),
+        attachments: Vec::new(),
         model_config: nacho_contracts::llm::ModelConfig {
             provider: "mock".to_owned(),
             model: model.to_owned(),

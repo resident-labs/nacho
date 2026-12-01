@@ -1,5 +1,6 @@
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod api;
+pub mod attachments;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod clear;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]

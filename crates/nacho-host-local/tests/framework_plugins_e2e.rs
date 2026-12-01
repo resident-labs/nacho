@@ -154,6 +154,7 @@ impl PluginInstance for LoopHooksPlugin {
                 payload.messages.push(PreModelMessage {
                     content: "Runtime reminder.".to_owned(),
                     images: Vec::new(),
+                    attachments: Vec::new(),
                     visible: false,
                 });
                 return Ok(InterceptOutcome::Pass(Payload::json(&payload)?));
@@ -331,6 +332,7 @@ async fn durable_loop_hooks_and_steer_work_end_to_end() -> Result<(), Box<dyn Er
             session_id: "sess-hooks".to_owned(),
             content: "Focus on tests.".to_owned(),
             images: Vec::new(),
+            attachments: Vec::new(),
             visible: true,
         })?,
     )
@@ -368,6 +370,7 @@ fn test_turn_req(base_url: String) -> RunTurnReq {
         session_id: "sess-hooks".to_owned(),
         prompt: "hello".to_owned(),
         images: Vec::new(),
+        attachments: Vec::new(),
         model_config: ModelConfig {
             provider: "openai-compatible".to_owned(),
             model: "test-model".to_owned(),
