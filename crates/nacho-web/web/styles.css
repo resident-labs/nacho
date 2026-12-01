@@ -195,6 +195,20 @@ button {
   }
 }
 
+.n-h-between > :is(.n-row, .n-h):last-child:not(:first-child) {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+.n-h-between > :is(.n-row, .n-h):last-child:not(:first-child) > :is(.n-text, .n-rich) {
+  white-space: nowrap;
+}
+
+.n-h-between > .n-row:first-child:not(:last-child):has(> :is(.n-v, .n-column)) {
+  flex-wrap: nowrap;
+}
+
 .n-bd-all {
   border-width: 1px;
 }
@@ -1489,6 +1503,7 @@ button {
 
 .n-li-badge {
   flex-shrink: 0;
+  white-space: nowrap;
   padding: 1px 6px;
   border: 1px solid var(--nacho-border);
   border-radius: 5px;
@@ -1500,6 +1515,7 @@ button {
 
 .n-trailing {
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .n-diffstat {
