@@ -1,6 +1,6 @@
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq, CreateChildSessionReq,
-    CreateSessionReq, DeleteSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes,
+    CreateSessionReq, DeleteSessionReq, ForkSessionReq, GetEventsReq, GetEventsRes, GetSessionReq,
     ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
 };
 use nacho_contracts::topics;
@@ -19,6 +19,7 @@ pub async fn handle<S: Store + Sync>(
     match method {
         "create_session" => create_session(store, codec::decode(body)?).await,
         "create_child_session" => create_child_session(store, codec::decode(body)?).await,
+        "get_session" => get_session(store, codec::decode(body)?).await,
         "delete_session" => delete_session(store, codec::decode(body)?).await,
         "append_event" => append_event(store, codec::decode(body)?).await,
         "get_events" => get_events(store, codec::decode(body)?).await,
@@ -60,6 +61,17 @@ async fn create_child_session<S: Store + Sync>(
         kind: SessionKind::Subagent,
     };
     save_meta(store, &meta).await?;
+    codec::encode(&meta)
+}
+
+async fn get_session<S: Store + Sync>(
+    store: &S,
+    request: GetSessionReq,
+) -> Result<Value, Fault> {
+    let value = store.kv_get(SESSIONS, &request.id).await?.ok_or_else(|| {
+        Fault::new("not_found", format!("session '{}' not found", request.id))
+    })?;
+    let meta: SessionMeta = serde_json::from_value(value)?;
     codec::encode(&meta)
 }
 

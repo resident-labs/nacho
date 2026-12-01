@@ -10,8 +10,8 @@ use nacho_contracts::orchestration::{
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{
-    CreateChildSessionReq, CreateSessionReq, GetEventsReq, GetEventsRes, ListSessionsRes,
-    SessionEvent, SessionKind, SessionMeta,
+    CreateChildSessionReq, CreateSessionReq, GetEventsReq, GetEventsRes, GetSessionReq,
+    ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
 };
 use nacho_contracts::storage::{KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, TurnStatusRes};
@@ -95,6 +95,19 @@ impl FakeHost {
                     kind: SessionKind::Subagent,
                 };
                 self.sessions.lock().unwrap().insert(req.id, meta.clone());
+                Ok(serde_json::to_value(meta).unwrap())
+            }
+            "get_session" => {
+                let req: GetSessionReq = serde_json::from_value(input).unwrap();
+                let meta = self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&req.id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        HostError::new("not_found", format!("session '{}' not found", req.id))
+                    })?;
                 Ok(serde_json::to_value(meta).unwrap())
             }
             "list_sessions" => {

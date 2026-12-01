@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use nacho_contracts::session::{GetEventsRes, ListSessionsRes, SessionMeta};
+use nacho_contracts::session::{GetEventsRes, ListSessionsRes, SessionKind, SessionMeta};
 use nacho_contracts::storage::{KvEntry, LogEntry};
 use serde_json::{Value, json};
 
@@ -220,6 +220,34 @@ fn deletes_session_and_checkpoint() {
     assert_eq!(listed.sessions[0].id, "s2");
     let cp = call(&store, "get_checkpoint", &json!({ "session_id": "s1" }));
     assert!(cp["checkpoint"].is_null());
+}
+
+#[test]
+fn gets_session_meta_and_rejects_missing() {
+    let store = FakeStore::default();
+    call(&store, "create_session", &session("root", "Root"));
+    call(
+        &store,
+        "create_child_session",
+        &json!({ "id": "child", "title": "Child", "parent_session_id": "root" }),
+    );
+    let root: SessionMeta =
+        serde_json::from_value(call(&store, "get_session", &json!({ "id": "root" })))
+            .expect("root meta");
+    assert_eq!(root.id, "root");
+    assert_eq!(root.title, "Root");
+    assert_eq!(root.kind, SessionKind::Thread);
+    assert_eq!(root.parent_session_id, None);
+    let child: SessionMeta =
+        serde_json::from_value(call(&store, "get_session", &json!({ "id": "child" })))
+            .expect("child meta");
+    assert_eq!(child.id, "child");
+    assert_eq!(child.title, "Child");
+    assert_eq!(child.kind, SessionKind::Subagent);
+    assert_eq!(child.parent_session_id.as_deref(), Some("root"));
+    let bytes = serde_json::to_vec(&json!({ "id": "missing" })).expect("encode");
+    let error = block_on(api::handle(&store, "get_session", &bytes)).expect_err("must fail");
+    assert_eq!(error.code, "not_found");
 }
 
 #[test]
