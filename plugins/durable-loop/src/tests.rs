@@ -30,6 +30,7 @@ use crate::machine;
 use crate::store;
 
 mod healing;
+mod midstream_stop;
 mod pairing;
 mod resume;
 
@@ -222,7 +223,7 @@ fn terminal_phases() {
 #[derive(Default)]
 struct FakeHost {
     checkpoint: Mutex<Option<LoopCheckpoint>>,
-    events: Mutex<Vec<String>>,
+    events: Mutex<Vec<(String, Value)>>,
     emitted: Mutex<Vec<String>>,
     completions: Mutex<VecDeque<CompleteRes>>,
     complete_errors: Mutex<VecDeque<HostError>>,
@@ -236,6 +237,7 @@ struct FakeHost {
     pre_model_inject: Mutex<VecDeque<Vec<PreModelMessage>>>,
     command_calls: Mutex<Vec<(String, Value)>>,
     commands_fail: bool,
+    cancel_in_complete: Mutex<bool>,
 }
 
 impl FakeHost {
@@ -298,7 +300,7 @@ impl FakeHost {
         self.events
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .push(request.kind);
+            .push((request.kind, request.payload));
         Ok(Value::Null)
     }
 
@@ -308,6 +310,19 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(request);
+        if *self
+            .cancel_in_complete
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+        {
+            self.storage
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(
+                    ("loop_cancel".to_owned(), "session".to_owned()),
+                    Value::Bool(true),
+                );
+        }
         if let Some(error) = self
             .complete_errors
             .lock()
@@ -516,7 +531,9 @@ fn event_kinds(host: &FakeHost) -> Vec<String> {
     host.events
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .clone()
+        .iter()
+        .map(|(kind, _)| kind.clone())
+        .collect()
 }
 
 fn emitted_topics(host: &FakeHost) -> Vec<String> {
