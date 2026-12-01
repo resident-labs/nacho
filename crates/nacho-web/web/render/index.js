@@ -24,7 +24,6 @@ import { renderComposer } from "./composer.js";
  *   state: ClientState,
  *   viewport: Viewport,
  *   layout: LayoutPlan,
- *   hoverGroups: Set<string>,
  *   overlays: UiActionReq[],
  *   version: number,
  *   inDrawer: boolean,
