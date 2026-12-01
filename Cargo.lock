@@ -2091,6 +2091,7 @@ dependencies = [
  "nacho-ui-sidebar",
  "nacho-ui-theme-obsidian",
  "nacho-ui-workbench",
+ "nacho-web",
  "reqwest",
  "rpc-acp",
  "rusqlite",
@@ -2414,6 +2415,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "nacho-web"
+version = "0.1.0"
 
 [[package]]
 name = "nacho-wit"
