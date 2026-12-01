@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::SERVICE;
 use crate::preset;
+use crate::session;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     register(host, preset::preset()).await
@@ -50,6 +51,8 @@ async fn complete<H: Host>(host: &H, mut request: CompleteReq) -> Result<Value, 
     let (protocol, endpoint) = route_model(&request.config.model, request.config.base_url.as_deref());
     request.config.provider = protocol.to_owned();
     request.config.base_url = Some(endpoint);
+    let session = session::id(&request);
+    request.headers.insert(session::HEADER.to_owned(), session);
     let value = host
         .call(services::LLM, "complete", encode(&request)?)
         .await?;
