@@ -1,6 +1,8 @@
 mod buttons;
 mod dropdown;
 mod dropdown_list;
+#[cfg(test)]
+mod dropdown_list_tests;
 mod inputs;
 
 use gpui::{
