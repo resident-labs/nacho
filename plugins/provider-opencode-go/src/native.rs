@@ -129,8 +129,11 @@ fn response_json(payload: &Payload) -> Result<Value, HostError> {
     payload.parse_json().map_err(host_error)
 }
 
-fn host_error(error: KernelError) -> HostError {
-    HostError::new("kernel", error.to_string())
+pub(crate) fn host_error(error: KernelError) -> HostError {
+    match error {
+        KernelError::Plugin { code, message } => HostError::new(code, message),
+        other => HostError::new("kernel", other.to_string()),
+    }
 }
 
 fn kernel_error(error: HostError) -> KernelError {

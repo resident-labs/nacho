@@ -8,6 +8,8 @@ mod host;
 mod manifest;
 #[cfg(feature = "native")]
 mod native;
+#[cfg(all(test, feature = "native"))]
+mod native_tests;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod preset;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
