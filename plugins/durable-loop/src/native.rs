@@ -54,7 +54,7 @@ impl DurableLoopNativePlugin {
         let lock = self.session_lock(session_id);
         match method {
             "run_turn" | "resume" => Ok(Some(lock.lock_owned().await)),
-            "compact" | "run_command" => lock
+            "compact" | "clear" | "run_command" => lock
                 .try_lock_owned()
                 .map(Some)
                 .map_err(|_| kernel_error(compact::busy(session_id))),

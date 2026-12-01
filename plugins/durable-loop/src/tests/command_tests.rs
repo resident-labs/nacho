@@ -32,18 +32,19 @@ fn command_calls(host: &FakeHost) -> Vec<(String, Value)> {
 }
 
 #[test]
-fn mount_registers_compact_and_unmount_unregisters() {
+fn mount_registers_compact_and_clear_and_unmount_unregisters() {
     let host = FakeHost::default();
     block_on(api::mount(&host)).unwrap();
     block_on(api::unmount(&host)).unwrap();
     let calls = command_calls(&host);
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     assert_eq!(calls[0].0, "register_command");
     assert_eq!(calls[0].1["plugin_id"], "nacho.durable-loop");
     assert_eq!(calls[0].1["service"], "service.loop");
     assert_eq!(calls[0].1["def"]["name"], "compact");
-    assert_eq!(calls[1].0, "unregister_plugin");
-    assert_eq!(calls[1].1["plugin_id"], "nacho.durable-loop");
+    assert_eq!(calls[1].1["def"]["name"], "clear");
+    assert_eq!(calls[2].0, "unregister_plugin");
+    assert_eq!(calls[2].1["plugin_id"], "nacho.durable-loop");
 }
 
 #[test]
@@ -54,7 +55,7 @@ fn a_registry_failure_at_mount_and_unmount_is_ignored() {
     };
     assert!(block_on(api::mount(&host)).is_ok());
     assert!(block_on(api::unmount(&host)).is_ok());
-    assert_eq!(command_calls(&host).len(), 2);
+    assert_eq!(command_calls(&host).len(), 3);
 }
 
 #[test]

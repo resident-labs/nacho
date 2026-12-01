@@ -111,7 +111,7 @@ pub(crate) async fn clear_stream<H: Host>(host: &H, session_id: &str) {
     let _ = call_void(host, services::STORAGE, "kv_delete", &request).await;
 }
 
-async fn clear_cancel<H: Host>(host: &H, session_id: &str) {
+pub(crate) async fn clear_cancel<H: Host>(host: &H, session_id: &str) {
     let request = KvDeleteReq {
         namespace: CANCEL_NS.to_owned(),
         key: session_id.to_owned(),

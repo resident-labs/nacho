@@ -1,6 +1,8 @@
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod api;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod clear;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod commands;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod compact;
