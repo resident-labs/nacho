@@ -18,6 +18,7 @@ use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 
 use crate::WasmtimeLoader;
+use crate::auth::WsTicketStore;
 use crate::capabilities::{
     KernelControlPlugin, LocalBrowserAuthPlugin, LocalEnvPlugin, LocalHttpPlugin, LocalTimerPlugin,
     LocalWasmExecPlugin, LocalWorkspacePlugin, SqliteStoragePlugin,
@@ -33,6 +34,7 @@ pub(crate) struct AppState {
     pub(crate) kernel: Kernel,
     pub(crate) rpc: Arc<RpcAcpPlugin>,
     pub(crate) token: Option<Arc<String>>,
+    pub(crate) ws_tickets: Arc<WsTicketStore>,
 }
 
 pub async fn boot_full_kernel(
@@ -142,15 +144,21 @@ pub fn build_router_with_token(
     let token = token
         .filter(|value| !value.trim().is_empty())
         .map(Arc::new);
-    let state = AppState { kernel, rpc, token };
+    let state = AppState {
+        kernel,
+        rpc,
+        token,
+        ws_tickets: Arc::new(WsTicketStore::new()),
+    };
     Router::new()
         .route("/status", get(status))
         .route("/rpc", post(rpc_dispatch))
         .route("/ws", get(upgrade))
+        .route("/auth/ws-ticket", post(crate::auth::issue_ws_ticket))
         .merge(crate::remote_http::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            crate::remote_http::require_auth,
+            crate::auth::require_auth,
         ))
         .with_state(state)
 }

@@ -1,4 +1,5 @@
 pub mod acp_stdio;
+mod auth;
 pub mod capabilities;
 pub mod remote_http;
 pub mod server;
