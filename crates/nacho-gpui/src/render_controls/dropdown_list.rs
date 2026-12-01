@@ -20,6 +20,7 @@ pub(super) struct DropdownMainCol<'a> {
     pub(super) path: &'a str,
     pub(super) filtered: &'a [&'a DropdownItem],
     pub(super) footer_items: &'a [&'a DropdownItem],
+    pub(super) custom_option: Option<&'a (String, UiActionReq)>,
     pub(super) empty_hint: &'a str,
 }
 
@@ -35,13 +36,7 @@ pub(super) fn render_dropdown_main_col(
             rctx.palette,
         ));
     }
-    main_col = main_col.child(render_dropdown_list(
-        rctx,
-        data.id,
-        data.path,
-        data.filtered,
-        data.empty_hint,
-    ));
+    main_col = main_col.child(render_dropdown_list(rctx, &data));
     if !data.footer_items.is_empty() {
         main_col = main_col.child(render_dropdown_footer(rctx, data.footer_items, data.path));
     }
@@ -69,7 +64,11 @@ pub(super) fn dropdown_menu_width(
     } else if searchable {
         Some(
             if matches!(variant, ButtonVariant::Secondary) {
-                440.
+                if has_side {
+                    440.
+                } else {
+                    trigger_width.max(440.)
+                }
             } else {
                 360.
             } + extra,
@@ -299,24 +298,21 @@ fn render_dropdown_search(
 
 fn render_dropdown_list(
     rctx: &mut RenderCtx<'_, '_>,
-    id: &str,
-    path: &str,
-    filtered: &[&DropdownItem],
-    empty_hint: &str,
+    data: &DropdownMainCol<'_>,
 ) -> AnyElement {
     let palette = rctx.palette;
-    if filtered.is_empty() {
+    if data.filtered.is_empty() && data.custom_option.is_none() {
         return div()
             .px_3()
             .py_4()
             .text_xs()
             .text_color(palette.muted)
-            .child(empty_hint.to_owned())
+            .child(data.empty_hint.to_owned())
             .into_any_element();
     }
-    let mut rows = build_dropdown_rows(rctx, path, filtered);
-    if filtered.len() > DROPDOWN_VISIBLE_LIMIT {
-        let remaining = filtered.len() - DROPDOWN_VISIBLE_LIMIT;
+    let mut rows = build_dropdown_rows(rctx, data.path, data.filtered);
+    if data.filtered.len() > DROPDOWN_VISIBLE_LIMIT {
+        let remaining = data.filtered.len() - DROPDOWN_VISIBLE_LIMIT;
         rows.push(
             div()
                 .px_2p5()
@@ -327,13 +323,15 @@ fn render_dropdown_list(
                 .into_any_element(),
         );
     }
-    if filtered.len() <= DROPDOWN_SEARCH_THRESHOLD {
-        return v_flex()
-            .w_full()
-            .p_1p5()
-            .gap_0p5()
-            .children(rows)
-            .into_any_element();
+    if let Some((value, req)) = data.custom_option {
+        if !rows.is_empty() {
+            rows.push(dropdown_divider(palette));
+        }
+        rows.push(render_dropdown_custom_item(rctx, data.id, data.path, value, req.clone()));
+    }
+    let total_items = data.filtered.len() + usize::from(data.custom_option.is_some());
+    if total_items <= DROPDOWN_SEARCH_THRESHOLD {
+        return v_flex().w_full().p_1p5().gap_0p5().children(rows).into_any_element();
     }
     div()
         .w_full()
@@ -344,9 +342,57 @@ fn render_dropdown_list(
                 .p_1p5()
                 .gap_0p5()
                 .overflow_y_scrollbar()
-                .id(SharedString::from(format!("dd-scroll-{id}-{path}")))
+                .id(SharedString::from(format!("dd-scroll-{}-{}", data.id, data.path)))
                 .children(rows),
         )
+        .into_any_element()
+}
+
+fn render_dropdown_custom_item(
+    rctx: &mut RenderCtx<'_, '_>,
+    id: &str,
+    path: &str,
+    value: &str,
+    req: UiActionReq,
+) -> AnyElement {
+    let palette = rctx.palette;
+    h_flex()
+        .id(SharedString::from(format!("dd-custom-{id}-{path}")))
+        .w_full()
+        .min_w_0()
+        .items_center()
+        .gap_2()
+        .px_2p5()
+        .py_1p5()
+        .rounded(px(7.))
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.hover))
+        .active(move |s| s.bg(palette.pressed))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text)
+                        .truncate()
+                        .child(value.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .truncate()
+                        .child("not in the list"),
+                ),
+        )
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            this.close_dropdown(cx);
+            this.dispatch_ui_action(req.clone(), cx);
+        }))
         .into_any_element()
 }
 
@@ -422,58 +468,6 @@ fn render_dropdown_group_header(
             .child(label.to_owned()),
     )
     .into_any_element()
-}
-
-pub(super) fn filter_dropdown_items<'a>(
-    items: &[&'a DropdownItem],
-    query: &str,
-    selected_group: Option<&str>,
-    has_pinnable: bool,
-) -> Vec<&'a DropdownItem> {
-    let tokens: Vec<&str> = query.split_whitespace().collect();
-    items
-        .iter()
-        .copied()
-        .filter(|item| {
-            if let Some(wanted) = selected_group
-                && item.group.as_deref() != Some(wanted)
-            {
-                return false;
-            }
-            if tokens.is_empty() {
-                if selected_group.is_none() && has_pinnable {
-                    return item.pin.as_ref().is_some_and(|pin| pin.pinned);
-                }
-                return true;
-            }
-            item_matches_tokens(item, &tokens)
-        })
-        .collect()
-}
-
-fn item_matches_tokens(item: &DropdownItem, tokens: &[&str]) -> bool {
-    let label = item.label.to_ascii_lowercase();
-    let sub = item
-        .subtitle
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let badge = item
-        .badge
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let group = item
-        .group
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    tokens.iter().all(|tok| {
-        label.contains(tok)
-            || sub.contains(tok)
-            || badge.contains(tok)
-            || group.contains(tok)
-    })
 }
 
 pub(super) fn dropdown_item_colors(item: &DropdownItem, palette: NachoPalette) -> (Hsla, Hsla, Hsla, Hsla) {

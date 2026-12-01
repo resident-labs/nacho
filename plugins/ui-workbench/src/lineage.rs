@@ -376,6 +376,7 @@ fn copy_id_item(session_id: &str) -> DropdownItem {
     DropdownItem {
         id: format!("ctx-lineage-copy-{session_id}"),
         label: "Copy thread ID".to_owned(),
+        value: None,
         subtitle: Some(session_id.to_owned()),
         icon: Some("copy".to_owned()),
         badge: None,

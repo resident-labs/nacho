@@ -8,8 +8,8 @@ use gpui::{
 };
 use gpui_component::{Icon, h_flex, v_flex};
 use nacho_contracts::ui::{
-    ButtonVariant, DropdownItem, DropdownSidePanel, DropdownTriggerStyle, MenuPlacement, UiNode,
-    UiTone,
+    ButtonVariant, DropdownItem, DropdownSidePanel, DropdownTriggerStyle, MenuPlacement,
+    UiActionReq, UiActionTarget, UiNode, UiTone,
 };
 
 use crate::app::NachoApp;
@@ -19,10 +19,13 @@ use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, tone_dot_color};
 
 use super::buttons::hover_icon_path;
+use super::dropdown_fuzzy::{
+    CustomDropdownSpec, custom_dropdown_option, filter_dropdown_items, is_dropdown_searchable,
+};
 use super::dropdown_list::{
     DropdownMainCol, DropdownRailData, apply_dropdown_menu_width, collect_dropdown_groups,
-    dropdown_item_colors, dropdown_item_req, dropdown_menu_width, filter_dropdown_items,
-    render_dropdown_group_rail, render_dropdown_main_col, split_footer_items,
+    dropdown_item_colors, dropdown_item_req, dropdown_menu_width, render_dropdown_group_rail,
+    render_dropdown_main_col, split_footer_items,
 };
 
 pub(super) const DROPDOWN_SEARCH_THRESHOLD: usize = 8;
@@ -35,6 +38,8 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
         items,
         placement,
         trigger_style,
+        search,
+        custom_action,
         ..
     } = node
     else {
@@ -42,7 +47,7 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
     };
     let full_width_profile =
         matches!(trigger_style, DropdownTriggerStyle::Profile) && !label.trim().is_empty();
-    let searchable = items.len() > DROPDOWN_SEARCH_THRESHOLD;
+    let searchable = is_dropdown_searchable(*search, custom_action.is_some(), items.len());
     let is_open = rctx.app.open_dropdown.as_deref() == Some(id.as_str());
     let trigger_bounds = rctx
         .window
@@ -420,6 +425,7 @@ struct DropdownMenuSpec<'a> {
     path: &'a str,
     items: &'a [DropdownItem],
     side_panel: Option<&'a DropdownSidePanel>,
+    custom_action: Option<&'a UiActionTarget>,
     searchable: bool,
 }
 
@@ -434,6 +440,7 @@ fn render_dropdown_menu(
         id,
         variant,
         menu_animation,
+        custom_action,
         items,
         side_panel,
         ..
@@ -451,6 +458,7 @@ fn render_dropdown_menu(
             path,
             items,
             side_panel: side_panel.as_ref().filter(|panel| !panel.items.is_empty()),
+            custom_action: custom_action.as_ref(),
             searchable,
         },
     );
@@ -504,6 +512,13 @@ fn render_dropdown_menu_body(
     let query = rctx.app.dropdown_query(spec.id, rctx.cx);
     let filtered =
         filter_dropdown_items(&body_items, &query, selected_group.as_deref(), has_pinnable);
+    let custom_option = custom_dropdown_option(CustomDropdownSpec {
+        id: spec.id,
+        query: &query,
+        custom_action: spec.custom_action,
+        items: spec.items,
+    });
+    rctx.app.dropdown_enter_action = resolve_enter_action(&filtered, custom_option.as_ref());
     let empty_hint = if query.is_empty() && has_pinnable && selected_group.is_none() {
         "Click the star on any item to pin it here."
     } else {
@@ -516,6 +531,7 @@ fn render_dropdown_menu_body(
             path: spec.path,
             filtered: &filtered,
             footer_items: &footer_items,
+            custom_option: custom_option.as_ref(),
             empty_hint,
         },
     );
@@ -540,6 +556,17 @@ fn render_dropdown_menu_body(
         split = split.child(render_dropdown_side_panel(rctx, panel, spec.path));
     }
     (split.into_any_element(), has_rail)
+}
+
+fn resolve_enter_action(
+    filtered: &[&DropdownItem],
+    custom_option: Option<&(String, UiActionReq)>,
+) -> Option<UiActionReq> {
+    filtered
+        .iter()
+        .find(|item| !item.disabled)
+        .map(|item| dropdown_item_req(item))
+        .or_else(|| custom_option.map(|(_, req)| req.clone()))
 }
 
 fn render_dropdown_side_panel(

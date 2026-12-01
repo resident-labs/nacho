@@ -23,7 +23,7 @@ macro_rules! embed {
     };
 }
 
-const FILES: [(&str, &str, &[u8]); 21] = [
+const FILES: [(&str, &str, &[u8]); 22] = [
     embed!("index.html", HTML),
     embed!("styles.css", CSS),
     embed!("app.js", JS),
@@ -40,6 +40,7 @@ const FILES: [(&str, &str, &[u8]); 21] = [
     embed!("render/content.js", JS),
     embed!("render/controls.js", JS),
     embed!("render/dropdown.js", JS),
+    embed!("render/dropdown-fuzzy.js", JS),
     embed!("render/composer.js", JS),
     embed!("render/suggest.js", JS),
     embed!("render/overlays.js", JS),
