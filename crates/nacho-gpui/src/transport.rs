@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use nacho_contracts::services;
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSnapshot};
@@ -11,8 +12,8 @@ use crate::client::{ClientError, EndpointKind, NachoClient};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshSignal {
-    Event,
-    ActionFinished,
+    Event(Instant),
+    ActionFinished { snapshot_started: Instant },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,7 +142,10 @@ pub async fn boot_in_process(
         loop {
             match notifications.recv().await {
                 Ok(_) => {
-                    if notify_tx.send(RefreshSignal::Event).is_err() {
+                    if notify_tx
+                        .send(RefreshSignal::Event(Instant::now()))
+                        .is_err()
+                    {
                         break;
                     }
                 }

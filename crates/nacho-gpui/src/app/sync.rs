@@ -159,13 +159,14 @@ impl NachoApp {
             let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
             let result = run_on_tokio(&runtime, async move {
                 let res = transport.dispatch_ui_action(&req).await;
+                let snapshot_started = Instant::now();
                 let snap = match res {
                     Ok(_) => transport.get_ui_snapshot().await,
                     Err(err) => Err(err),
                 };
                 if suppresses_burst {
                     action_in_flight.fetch_sub(1, Ordering::SeqCst);
-                    let _ = notify_tx.send(RefreshSignal::ActionFinished);
+                    let _ = notify_tx.send(RefreshSignal::ActionFinished { snapshot_started });
                 }
                 snap
             })
@@ -191,7 +192,7 @@ impl NachoApp {
         cx.spawn(async move |this, cx| {
             let min_gap = Duration::from_millis(24);
             let mut last_fetch: Option<Instant> = None;
-            let mut missed_event = false;
+            let mut gate = RefreshGate::default();
             while let Some(first) = notify_rx.recv().await {
                 let mut signals = vec![first];
                 if let Some(prev) = last_fetch {
@@ -204,7 +205,7 @@ impl NachoApp {
                     signals.push(sig);
                 }
                 let in_flight = action_in_flight.load(Ordering::SeqCst) > 0;
-                if !wants_snapshot(&signals, in_flight, &mut missed_event) {
+                if !gate.wants_snapshot(&signals, in_flight) {
                     continue;
                 }
                 let Ok(transport) = this.read_with(cx, |this, _| this.transport.clone()) else {
@@ -214,6 +215,7 @@ impl NachoApp {
                     continue;
                 };
                 last_fetch = Some(Instant::now());
+                gate.covered_until = last_fetch;
                 let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
                 let result =
                     run_on_tokio(&runtime, async move { transport.get_ui_snapshot().await }).await;
@@ -397,7 +399,7 @@ async fn listen_ws_until_change(
             conn = tokio_tungstenite::connect_async(ws_url) => {
                 if let Ok((mut stream, _)) = conn {
                     backoff_ms = 500;
-                    let _ = notify_tx.send(RefreshSignal::Event);
+                    let _ = notify_tx.send(RefreshSignal::Event(Instant::now()));
                     if !read_ws_frames(&mut stream, target_rx, notify_tx).await {
                         return false;
                     }
@@ -433,7 +435,7 @@ where
                 match frame {
                     Some(Ok(Message::Text(text))) => {
                         if is_session_update(text.as_str()) {
-                            let _ = notify_tx.send(RefreshSignal::Event);
+                            let _ = notify_tx.send(RefreshSignal::Event(Instant::now()));
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return true,
@@ -452,7 +454,7 @@ async fn poll_until_change(
         tokio::select! {
             changed = target_rx.changed() => return changed.is_ok(),
             _ = tokio::time::sleep(Duration::from_secs(3)) => {
-                let _ = notify_tx.send(RefreshSignal::Event);
+                let _ = notify_tx.send(RefreshSignal::Event(Instant::now()));
             }
         }
     }
@@ -478,60 +480,70 @@ async fn run_on_tokio<T: Send + 'static>(
         .unwrap_or_else(|_| Err(ClientError::Network("background task dropped".to_owned())))
 }
 
-fn wants_snapshot(signals: &[RefreshSignal], in_flight: bool, missed_event: &mut bool) -> bool {
-    let saw_event = signals.contains(&RefreshSignal::Event);
-    if in_flight {
-        *missed_event |= saw_event;
-        return false;
+#[derive(Default)]
+struct RefreshGate {
+    last_event: Option<Instant>,
+    covered_until: Option<Instant>,
+}
+
+impl RefreshGate {
+    fn wants_snapshot(&mut self, signals: &[RefreshSignal], in_flight: bool) -> bool {
+        for signal in signals {
+            match *signal {
+                RefreshSignal::Event(at) => self.last_event = self.last_event.max(Some(at)),
+                RefreshSignal::ActionFinished { snapshot_started } => {
+                    self.covered_until = self.covered_until.max(Some(snapshot_started));
+                }
+            }
+        }
+        !in_flight && self.last_event > self.covered_until
     }
-    let finished = signals.contains(&RefreshSignal::ActionFinished);
-    let fetch = saw_event || (finished && *missed_event);
-    if fetch {
-        *missed_event = false;
-    }
-    fetch
 }
 
 #[cfg(test)]
 mod refresh_tests {
-    use super::wants_snapshot;
+    use std::time::{Duration, Instant};
+
+    use super::RefreshGate;
     use crate::transport::RefreshSignal::{ActionFinished, Event};
 
-    #[test]
-    fn an_event_outside_an_action_fetches() {
-        let mut missed = false;
-        assert!(wants_snapshot(&[Event], false, &mut missed));
-        assert!(!missed);
+    fn moments() -> (Instant, Instant, Instant) {
+        let start = Instant::now();
+        (
+            start,
+            start + Duration::from_millis(5),
+            start + Duration::from_millis(10),
+        )
     }
 
     #[test]
-    fn an_event_during_an_action_fetches_once_the_action_finishes() {
-        let mut missed = false;
-        assert!(!wants_snapshot(&[Event], true, &mut missed));
-        assert!(missed);
-        assert!(wants_snapshot(&[ActionFinished], false, &mut missed));
-        assert!(!missed);
-        assert!(!wants_snapshot(&[ActionFinished], false, &mut missed));
+    fn an_event_outside_an_action_fetches_once() {
+        let mut gate = RefreshGate::default();
+        let (at, fetched, _) = moments();
+        assert!(gate.wants_snapshot(&[Event(at)], false));
+        gate.covered_until = Some(fetched);
+        assert!(!gate.wants_snapshot(&[], false));
     }
 
     #[test]
-    fn an_event_queued_before_the_finish_is_not_dropped() {
-        let mut missed = false;
-        assert!(wants_snapshot(&[Event, ActionFinished], false, &mut missed));
+    fn an_event_before_the_action_snapshot_started_is_covered_by_it() {
+        let mut gate = RefreshGate::default();
+        let (event, started, _) = moments();
+        assert!(!gate.wants_snapshot(&[Event(event)], true));
+        let finished = ActionFinished {
+            snapshot_started: started,
+        };
+        assert!(!gate.wants_snapshot(&[finished], false));
     }
 
     #[test]
-    fn an_action_without_events_fetches_nothing_more() {
-        let mut missed = false;
-        assert!(!wants_snapshot(&[ActionFinished], false, &mut missed));
-    }
-
-    #[test]
-    fn a_missed_event_waits_for_the_last_action_in_flight() {
-        let mut missed = false;
-        assert!(!wants_snapshot(&[Event], true, &mut missed));
-        assert!(!wants_snapshot(&[ActionFinished], true, &mut missed));
-        assert!(missed);
-        assert!(wants_snapshot(&[ActionFinished], false, &mut missed));
+    fn an_event_after_the_action_snapshot_started_fetches_when_it_finishes() {
+        let mut gate = RefreshGate::default();
+        let (_, started, event) = moments();
+        assert!(!gate.wants_snapshot(&[Event(event)], true));
+        let finished = ActionFinished {
+            snapshot_started: started,
+        };
+        assert!(gate.wants_snapshot(&[finished], false));
     }
 }
