@@ -39,6 +39,7 @@ struct FakeHost {
     calls: Mutex<Vec<String>>,
     running: Mutex<bool>,
     steers: Mutex<Vec<Value>>,
+    runtime_steers: Mutex<Vec<Value>>,
     remote_running: Mutex<Vec<String>>,
     command_reply: Mutex<Option<Result<Value, HostError>>>,
     command_requests: Mutex<Vec<Value>>,
@@ -81,6 +82,14 @@ impl FakeHost {
             (services::RUNTIMES, "set_thread_runtime") => self.set_thread_runtime(input),
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "run_turn") => self.run_turn(input),
+            (services::RUNTIMES, "steer") if self.remote_mounted() => {
+                let mut steers = self
+                    .runtime_steers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                steers.push(input);
+                Ok(json!({ "queued": steers.len() }))
+            }
             (services::RUNTIMES, "cancel_turn") => Ok(Value::Null),
             (services::RUNTIMES, "turn_status") if self.remote_mounted() => {
                 let running = self
@@ -1168,4 +1177,38 @@ fn running_turn_renders_stop_and_send_and_routes_prompt_to_steer() {
     assert_eq!(steers.len(), 1);
     assert_eq!(steers[0]["session_id"], "sess-run");
     assert_eq!(steers[0]["content"], "also check tests");
+}
+
+#[test]
+fn running_remote_turn_routes_steer_through_runtimes() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.remote_running
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push("sess-remote".to_owned());
+    host.seed_studio(json!({ "selected_session_id": "sess-remote" }));
+    host.events
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            "sess-remote".to_owned(),
+            vec![tool_event(1, "user_message", json!({ "content": "start" }))],
+        );
+
+    let res = action(
+        &host,
+        "send_prompt",
+        json!({ "fields": { "prompt": "check remote" } }),
+    );
+    assert!(res.ok);
+    assert!(host.steers.lock().expect("loop steers").is_empty());
+    let steers = host.runtime_steers.lock().expect("runtime steers");
+    assert_eq!(steers.len(), 1);
+    assert_eq!(steers[0]["session_id"], "sess-remote");
+    assert_eq!(steers[0]["content"], "check remote");
 }
