@@ -227,8 +227,7 @@ impl NachoApp {
             );
             self.spawn_path_upload(
                 transport.clone(),
-                field_id.to_owned(),
-                local_id,
+                (field_id.to_owned(), local_id),
                 (path.clone(), scope_id.to_owned(), name, mime_type),
                 cx,
             );
@@ -272,8 +271,7 @@ impl NachoApp {
         );
         self.spawn_bytes_upload(
             transport,
-            field_id.to_owned(),
-            local_id,
+            (field_id.to_owned(), local_id),
             (scope_id.to_owned(), name, mime.to_owned(), bytes),
             cx,
         );
@@ -291,12 +289,12 @@ impl NachoApp {
     fn spawn_path_upload(
         &self,
         transport: Arc<crate::transport::UiTransport>,
-        field_id: String,
-        local_id: String,
+        slot: (String, String),
         target: (PathBuf, String, String, String),
         cx: &mut Context<Self>,
     ) {
         let runtime = self.runtime.clone();
+        let (field_id, local_id) = slot;
         let (path, scope_id, name, mime_type) = target;
         let handle = runtime.spawn(async move {
             transport
@@ -315,12 +313,12 @@ impl NachoApp {
     fn spawn_bytes_upload(
         &self,
         transport: Arc<crate::transport::UiTransport>,
-        field_id: String,
-        local_id: String,
+        slot: (String, String),
         target: (String, String, String, Vec<u8>),
         cx: &mut Context<Self>,
     ) {
         let runtime = self.runtime.clone();
+        let (field_id, local_id) = slot;
         let (scope_id, name, mime_type, bytes) = target;
         let handle = runtime.spawn(async move {
             transport

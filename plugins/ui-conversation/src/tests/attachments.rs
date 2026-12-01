@@ -79,8 +79,10 @@ fn send_prompt_appends_attachment_paths_and_loads_vision_images() {
     let temp = std::env::temp_dir().join("nacho-ui-conv-att-test.png");
     std::fs::write(&temp, b"\x89PNG\r\n\x1a\n").expect("write png");
 
+    let mut providers = provider_state(true);
+    providers["active_supports_vision"] = json!(true);
     let host = FakeHost {
-        providers: Mutex::new(provider_state(true)),
+        providers: Mutex::new(providers),
         runtimes: Mutex::new(runtimes(true)),
         projects: Mutex::new(projects()),
         ..FakeHost::default()

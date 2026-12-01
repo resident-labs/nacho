@@ -57,9 +57,10 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
     left_nodes.extend(render_children(rctx, bottom_left, path, "cl"));
     let right_nodes = render_children(rctx, bottom_right, path, "cr");
 
+    let shell = composer_shell(focused, field_id, palette, rctx.cx);
     let mut box_el = attach_composer_tray(
         rctx,
-        composer_shell(focused, field_id, palette, rctx.cx),
+        shell,
         field_id,
         scope.is_some(),
         (*supports_attachments, attachment_hint.as_deref(), &pending),
