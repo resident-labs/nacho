@@ -1725,6 +1725,7 @@ button {
 }
 
 .n-composer {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -1751,6 +1752,87 @@ button {
 .n-composer.is-drop {
   border-color: var(--nacho-accent);
   box-shadow: inset 0 0 0 999px var(--nacho-accent-soft);
+}
+
+.n-suggest {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: -1px;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: max-content;
+  min-width: min(232px, calc(100% + 2px));
+  max-width: min(440px, calc(100% + 2px));
+  max-height: min(360px, calc(var(--n-vvh, 100dvh) * 0.5));
+  padding: 6px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--nacho-border);
+  border-radius: 12px;
+  background: var(--nacho-panel);
+  box-shadow: var(--n-shadow-lg);
+  animation: n-menu-in 0.14s var(--n-ease) both;
+  transform-origin: bottom left;
+}
+
+.n-suggest-row {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 16px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 0.1s ease;
+}
+
+.n-suggest-row.is-selected {
+  background: var(--nacho-hover);
+}
+
+@media (hover: hover) {
+  .n-suggest-row:hover {
+    background: var(--nacho-hover);
+  }
+}
+
+.n-suggest-row:active {
+  background: var(--nacho-pressed);
+}
+
+.n-suggest-label {
+  flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--nacho-text);
+}
+
+.n-suggest-detail {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--nacho-muted);
+}
+
+@media (pointer: coarse) {
+  .n-suggest-row {
+    min-height: 44px;
+    font-size: 13px;
+    line-height: 18px;
+  }
 }
 
 .n-composer-input {
