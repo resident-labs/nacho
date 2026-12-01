@@ -2,7 +2,16 @@ import { cx, h } from "./h.js";
 import { renderChildren } from "./index.js";
 import { icon } from "../icons.js";
 import { toneFg } from "../theme.js";
-import { clearComposerFields, clearMaskedFields, collectFields, collectImages, composersAcceptImages, fieldState } from "../state.js";
+import {
+  clearComposerFields,
+  clearMaskedFields,
+  collectFields,
+  collectFiles,
+  collectImages,
+  composersAcceptImages,
+  fieldState,
+  hasUploadingFiles,
+} from "../state.js";
 
 /**
  * @typedef {import("./h.js").VNode} VNode
@@ -74,10 +83,16 @@ function renderActionButton(node, ctx) {
     if (node.disabled) return;
     let payload = node.payload ?? null;
     if (fieldIds.length > 0) {
+      if (hasUploadingFiles(ctx.state, fieldIds)) {
+        ctx.toast("Wait for uploads to finish.");
+        return;
+      }
       const merged = objectPayload(payload);
       merged.fields = collectFields(ctx.state, fieldIds);
       const images = collectImages(ctx.state, fieldIds);
       if (images.length > 0) merged.images = images;
+      const attachments = collectFiles(ctx.state, fieldIds);
+      if (attachments.length > 0) merged.attachments = attachments;
       payload = merged;
       if (circle) {
         if (images.length === 0 || composersAcceptImages(ctx.state, fieldIds)) clearComposerFields(ctx.state, fieldIds);

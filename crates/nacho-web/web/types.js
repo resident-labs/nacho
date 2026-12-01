@@ -50,6 +50,7 @@
  * @typedef {{ title: string, subtitle?: string | null, items?: DropdownItem[] }} DropdownSidePanel
  * @typedef {{ service: string, plugin_id?: string, action_id: string, payload?: unknown }} UiActionTarget
  * @typedef {{ id: string, name: string, mime_type: string, size_bytes: number, data_base64: string }} ImageAttachment
+ * @typedef {{ id: string, name: string, mime_type: string, size_bytes: number }} AttachmentRef
  *
  * @typedef {{ type: "box", style?: NodeStyle, children?: UiNode[] }} BoxNode
  * @typedef {{ type: "clickable", id: string, style?: NodeStyle, active?: boolean, service?: string, plugin_id?: string, action_id: string, payload?: unknown, children?: UiNode[], context_menu?: DropdownItem[] }} ClickableNode
@@ -82,7 +83,7 @@
  * @typedef {{ type: "text_input", field_id: string, placeholder?: string, value?: string, icon?: string | null, shortcut_hint?: string | null, masked?: boolean, service?: string, plugin_id?: string, submit_action?: string | null }} TextInputNode
  * @typedef {{ label: string, detail?: string | null, insert: string }} Suggestion
  * @typedef {{ trigger: string, items?: Suggestion[] }} SuggestGroup
- * @typedef {{ type: "composer", field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, supports_attachments?: boolean, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[], suggest?: SuggestGroup[] }} ComposerNode
+ * @typedef {{ type: "composer", field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, supports_attachments?: boolean, attachment_scope?: string | null, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[], suggest?: SuggestGroup[] }} ComposerNode
  * @typedef {{ type: "image_gallery", id: string, images?: ImageAttachment[], thumb_size?: number | null }} ImageGalleryNode
  * @typedef {{ type: "key_value", key: string, value: string }} KeyValueNode
  * @typedef {{ type: "progress", value: number, max: number, label?: string | null }} ProgressNode
