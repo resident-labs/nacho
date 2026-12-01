@@ -27,6 +27,16 @@ pub(crate) async fn dispatch_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
+    if store::disabled_builtins(host)
+        .await
+        .contains(&request.tool_name)
+        && store::list_tools(host)
+            .await
+            .iter()
+            .any(|tool| tool.def.name == request.tool_name)
+    {
+        return external_tool(host, request).await;
+    }
     match request.tool_name.as_str() {
         READ_FILE => read_file_tool(host, request).await,
         WRITE_FILE => write_file_tool(host, request).await,

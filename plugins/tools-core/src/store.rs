@@ -1,11 +1,13 @@
 use nacho_contracts::llm::ToolDef;
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvDeleteReq, KvListReq, KvListRes, KvPutReq};
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
 use serde::{Deserialize, Serialize};
 
 use crate::host::{Host, HostError, call_json, call_void, encode};
 
 pub(crate) const TOOLS_NS: &str = "tools_ext";
+const CONFIG_NS: &str = "tools_config";
+const DISABLED_KEY: &str = "disabled_builtins";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StoredTool {
@@ -63,4 +65,30 @@ async fn delete_key<H: Host>(host: &H, key: &str) -> Result<(), HostError> {
 
 fn tool_key(plugin_id: &str, name: &str) -> String {
     format!("{plugin_id}::{name}")
+}
+
+pub(crate) async fn disabled_builtins<H: Host>(host: &H) -> Vec<String> {
+    let request = KvGetReq {
+        namespace: CONFIG_NS.to_owned(),
+        key: DISABLED_KEY.to_owned(),
+    };
+    let response: Option<KvGetRes> = call_json(host, services::STORAGE, "kv_get", &request)
+        .await
+        .ok();
+    response
+        .and_then(|response| response.value)
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) async fn set_disabled_builtins<H: Host>(
+    host: &H,
+    names: &[String],
+) -> Result<(), HostError> {
+    let request = KvPutReq {
+        namespace: CONFIG_NS.to_owned(),
+        key: DISABLED_KEY.to_owned(),
+        value: encode(&names)?,
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await
 }

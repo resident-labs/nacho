@@ -24,6 +24,7 @@ pub(crate) async fn dispatch<H: Host>(
         "list_defs" => list_defs(host).await,
         "register_tool" => register_tool(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
+        "set_disabled_builtins" => set_disabled_builtins(host, decode(input)?).await,
         "invoke" => invoke(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
@@ -34,8 +35,13 @@ async fn list_defs<H: Host>(host: &H) -> Result<Value, HostError> {
     if !has_shell_service(host).await {
         tools.retain(|tool| tool.name != builtin::RUN_COMMAND);
     }
+    let registered = store::list_tools(host).await;
+    let disabled = store::disabled_builtins(host).await;
+    tools.retain(|tool| {
+        !(disabled.contains(&tool.name) && registered.iter().any(|r| r.def.name == tool.name))
+    });
     let mut names: BTreeSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
-    for stored in store::list_tools(host).await {
+    for stored in registered {
         if names.insert(stored.def.name.clone()) {
             tools.push(stored.def);
         }
@@ -73,6 +79,30 @@ async fn register_tool<H: Host>(host: &H, request: RegisterToolReq) -> Result<Va
     };
     store::put_tool(host, &stored).await?;
     emit_ui(host, "register_tool", Some(&request.plugin_id)).await;
+    Ok(Value::Null)
+}
+
+#[derive(Debug, Deserialize)]
+struct DisabledBuiltinsReq {
+    names: Vec<String>,
+}
+
+async fn set_disabled_builtins<H: Host>(
+    host: &H,
+    request: DisabledBuiltinsReq,
+) -> Result<Value, HostError> {
+    let known = builtin::definitions();
+    if let Some(unknown) = request
+        .names
+        .iter()
+        .find(|name| !known.iter().any(|tool| &tool.name == *name))
+    {
+        return Err(HostError::new(
+            "invalid_input",
+            format!("'{unknown}' is not a built-in tool"),
+        ));
+    }
+    store::set_disabled_builtins(host, &request.names).await?;
     Ok(Value::Null)
 }
 
