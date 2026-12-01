@@ -3,8 +3,8 @@ use std::hash::{Hash, Hasher};
 
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant, DropdownItem,
-    DropdownSidePanel, DropdownTriggerStyle, Justify, MenuPlacement, NodeStyle, SurfaceBg,
-    TextSize, UiNode, UiTone,
+    DropdownSearch, DropdownSidePanel, DropdownTriggerStyle, Justify, MenuPlacement, NodeStyle,
+    SurfaceBg, TextSize, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
@@ -284,6 +284,9 @@ impl Dropdown {
             trigger_style: DropdownTriggerStyle::Default,
             placement: self.placement,
             menu_animation: Some(menu_slide_down()),
+            search: DropdownSearch::Auto,
+            allow_custom: false,
+            custom_action: None,
             items: self.items,
             side_panel: self.side_panel,
         }

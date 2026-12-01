@@ -579,6 +579,7 @@ fn model_item(
     DropdownItem {
         id: format!("settings-model-{}-{model}", provider.id),
         label: label.to_owned(),
+        value: Some(model.to_owned()),
         subtitle: None,
         icon: provider.icon.clone(),
         badge: vendor.map(str::to_owned),

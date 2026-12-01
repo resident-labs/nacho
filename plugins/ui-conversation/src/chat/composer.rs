@@ -260,6 +260,7 @@ fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
         .map(|target| DropdownItem {
             id: format!("composer-runtime-{}", target.id),
             label: target.label.clone(),
+            value: None,
             subtitle: Some(target.description.clone()),
             icon: Some(runtime::icon(target).to_owned()),
             badge: None,
@@ -285,6 +286,7 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
         .map(|project| DropdownItem {
             id: format!("composer-project-{}", project.id),
             label: project.name.clone(),
+            value: None,
             subtitle: Some(project.root_path.clone()),
             icon: Some("folder".to_owned()),
             badge: project.git_branch.clone(),
@@ -304,6 +306,7 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
     items.push(DropdownItem {
         id: "composer-project-manage".to_owned(),
         label: "Manage workspaces...".to_owned(),
+        value: None,
         subtitle: None,
         icon: Some("sliders-horizontal".to_owned()),
         badge: None,
@@ -339,6 +342,7 @@ pub(crate) fn model_choice_items(providers: &ProvidersView, prefix: &str) -> Vec
             DropdownItem {
                 id: format!("{prefix}-{}-{}", choice.provider_id, choice.model),
                 label: short.to_owned(),
+                value: Some(choice.model.clone()),
                 subtitle: None,
                 icon: icon.clone(),
                 badge: vendor.map(str::to_owned),
@@ -368,6 +372,7 @@ fn model_items(providers: &ProvidersView) -> Vec<DropdownItem> {
     items.push(DropdownItem {
         id: "composer-model-configure".to_owned(),
         label: "Configure models...".to_owned(),
+        value: None,
         subtitle: None,
         icon: Some("sliders-horizontal".to_owned()),
         badge: None,
@@ -423,6 +428,7 @@ fn reasoning_item(
     DropdownItem {
         id: format!("reasoning-level-{key}"),
         label: providers::reasoning_label(effort).to_owned(),
+        value: None,
         subtitle: None,
         icon: None,
         badge: None,

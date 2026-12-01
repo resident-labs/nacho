@@ -22,6 +22,7 @@
  * @typedef {"standard" | "virtualized_top" | "virtualized_tail"} ScrollMode
  * @typedef {"bottom" | "top"} MenuPlacement
  * @typedef {"default" | "profile"} DropdownTriggerStyle
+ * @typedef {"auto" | "always"} DropdownSearch
  * @typedef {"context" | "add" | "remove"} DiffLineKind
  * @typedef {{ kind?: DiffLineKind, line_no?: number | null, text: string }} DiffLine
  *
@@ -40,7 +41,7 @@
  * @typedef {{ pinned?: boolean, action_id?: string, payload?: unknown }} DropdownPin
  *
  * @typedef {{
- *   id: string, label: string, subtitle?: string | null, icon?: string | null,
+ *   id: string, label: string, value?: string | null, subtitle?: string | null, icon?: string | null,
  *   badge?: string | null, group?: string | null, group_icon?: string | null,
  *   divider?: "none" | "before", active?: boolean, disabled?: boolean, tone?: UiTone,
  *   service?: string, plugin_id?: string, action_id?: string, payload?: unknown,
@@ -61,7 +62,7 @@
  * @typedef {{ type: "row", gap?: number, children?: UiNode[] }} RowNode
  * @typedef {{ type: "grid", columns: number, gap?: number, children?: UiNode[] }} GridNode
  * @typedef {{ type: "spinner", label?: string | null, size?: number | null }} SpinnerNode
- * @typedef {{ type: "dropdown", id: string, label: string, subtitle?: string | null, icon?: string | null, avatar?: string | null, status_tone?: UiTone | null, variant?: ButtonVariant, trigger_style?: DropdownTriggerStyle, placement?: MenuPlacement, menu_animation?: AnimationSpec | null, items?: DropdownItem[], side_panel?: DropdownSidePanel | null }} DropdownNode
+ * @typedef {{ type: "dropdown", id: string, label: string, subtitle?: string | null, icon?: string | null, avatar?: string | null, status_tone?: UiTone | null, variant?: ButtonVariant, trigger_style?: DropdownTriggerStyle, placement?: MenuPlacement, menu_animation?: AnimationSpec | null, search?: DropdownSearch, allow_custom?: boolean, custom_action?: UiActionTarget | null, items?: DropdownItem[], side_panel?: DropdownSidePanel | null }} DropdownNode
  * @typedef {{ type: "card", title?: string | null, tone?: UiTone, children?: UiNode[] }} CardNode
  * @typedef {{ type: "text", value: string, tone?: UiTone, bold?: boolean }} TextNode
  * @typedef {{ type: "selectable_text", id: string, value: string, size?: TextSize, tone?: UiTone }} SelectableTextNode
