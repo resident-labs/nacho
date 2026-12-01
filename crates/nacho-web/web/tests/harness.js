@@ -21,6 +21,13 @@ export function fakeTransport(snapshot) {
       actions.push(req);
       return { ok: true };
     },
+    fetchFile: async () => new Response(new Uint8Array(), { status: 200 }),
+    uploadFile: async (file, _scopeId) => ({
+      id: `att_fake_${file.name || "file"}`,
+      name: file.name || "file",
+      mime_type: file.type || "application/octet-stream",
+      size_bytes: file.size,
+    }),
     subscribe: (onEvent, onStatus) => {
       hooks.onEvent = onEvent;
       hooks.onStatus = onStatus;
