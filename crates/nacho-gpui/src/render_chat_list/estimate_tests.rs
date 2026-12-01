@@ -66,3 +66,25 @@ fn appended_rows_count_with_the_measured_estimate() {
         10.0 * UNMEASURED_ROW_PX + 200.0
     );
 }
+
+#[test]
+fn rows_whose_heights_were_dropped_are_refilled_on_the_next_render() {
+    let mut entries = HashMap::new();
+    sync_virtual_scrolls(
+        &mut entries,
+        HashMap::from([("chat".to_owned(), message_list(10))]),
+    );
+    entries["chat"].state.reset(10);
+    assert_eq!(content_height(&entries["chat"]), 0.0);
+    let style = NodeStyle::default();
+    let args = VirtualScrollRenderArgs {
+        id: "chat",
+        style: &style,
+        mode: ScrollMode::VirtualizedTail,
+        on_near_start: None,
+        on_near_end: None,
+        children: &[],
+    };
+    let entry = ensure_virtual_entry(&mut entries, &args);
+    assert_eq!(content_height(entry), 10.0 * UNMEASURED_ROW_PX);
+}
