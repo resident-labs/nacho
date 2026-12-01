@@ -227,6 +227,18 @@ button {
   box-shadow: var(--n-shadow-lg);
 }
 
+.n-pad-x {
+  padding-left: var(--n-px);
+  padding-right: var(--n-px);
+}
+
+@media (max-width: 767.98px) {
+  .n-pad-x {
+    padding-left: min(var(--n-px), 16px);
+    padding-right: min(var(--n-px), 16px);
+  }
+}
+
 .n-click {
   width: 100%;
   cursor: pointer;
@@ -334,6 +346,10 @@ button {
   flex-wrap: wrap;
   align-items: center;
   min-width: 0;
+}
+
+.n-h-between > .n-row:first-child:not(:last-child):has(> :is(.n-v, .n-column)) {
+  flex: 1 1 0%;
 }
 
 .n-grid {
@@ -622,7 +638,7 @@ button {
   font-size: 12px;
   line-height: 16px;
   white-space: pre-line;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .is-bold {
@@ -632,7 +648,7 @@ button {
 .n-selectable {
   min-width: 0;
   white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   user-select: text;
   cursor: text;
 }
@@ -640,7 +656,7 @@ button {
 .n-rich {
   min-width: 0;
   white-space: pre-line;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .n-rich.is-mono {
@@ -654,7 +670,7 @@ button {
   font-size: 13.5px;
   line-height: 20.5px;
   color: var(--nacho-text);
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   user-select: text;
 }
 
@@ -707,7 +723,7 @@ button {
   text-decoration: underline;
   text-decoration-color: color-mix(in srgb, var(--nacho-accent) 38%, transparent);
   text-underline-offset: 2px;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 @media (hover: hover) {

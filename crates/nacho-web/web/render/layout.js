@@ -288,8 +288,13 @@ export function boxStyle(input, ctx, options) {
     css["min-height"] = "0";
   }
   if (style.padding_x !== null && style.padding_x !== undefined) {
-    css["padding-left"] = px(style.padding_x);
-    css["padding-right"] = px(style.padding_x);
+    if (style.padding_x > 16) {
+      css["--n-px"] = px(style.padding_x);
+      classes.push("n-pad-x");
+    } else {
+      css["padding-left"] = px(style.padding_x);
+      css["padding-right"] = px(style.padding_x);
+    }
   }
   if (style.padding_y !== null && style.padding_y !== undefined) {
     css["padding-top"] = px(style.padding_y);
@@ -314,6 +319,7 @@ export function boxStyle(input, ctx, options) {
   if (style.justify) {
     css["justify-content"] = { start: "flex-start", center: "center", end: "flex-end", between: "space-between" }[style.justify];
     if (style.justify === "center" && style.axis === "horizontal" && !style.full_height) classes.push("n-h-center");
+    if (style.justify === "between" && style.axis === "horizontal") classes.push("n-h-between");
   }
   if (style.center_x) {
     css["margin-left"] = "auto";
