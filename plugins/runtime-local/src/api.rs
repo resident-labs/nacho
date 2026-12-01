@@ -33,6 +33,7 @@ pub(crate) async fn dispatch<H: Host>(
     match method {
         "run_turn" => forward(host, "run_turn", input).await,
         "resume" => forward(host, "resume", input).await,
+        "steer" => forward(host, "steer", input).await,
         "cancel_turn" => forward(host, "cancel_turn", input).await,
         "turn_status" => forward(host, "turn_status", input).await,
         _ => Err(unknown(service, method)),

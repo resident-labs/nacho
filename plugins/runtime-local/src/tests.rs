@@ -30,6 +30,7 @@ impl FakeHost {
                 Ok(Value::Null)
             }
             (services::LOOP, "run_turn" | "resume") => Ok(turn_response(input)),
+            (services::LOOP, "steer") => Ok(json!({ "queued": 1 })),
             (services::LOOP, "cancel_turn") => Ok(Value::Null),
             (services::LOOP, "turn_status") => Ok(json!({
                 "session_id": input["session_id"],
@@ -141,6 +142,19 @@ fn resume_forwards_to_loop_service() {
     let response: TurnRes = decode(call(&host, "resume", input).expect("turn")).expect("turn");
     assert_eq!(response.session_id, "s2");
     assert_eq!(host.calls(), vec!["service.loop.resume".to_owned()]);
+}
+
+#[test]
+fn steer_forwards_to_loop_service() {
+    let host = FakeHost::default();
+    let res = call(
+        &host,
+        "steer",
+        json!({ "session_id": "s2", "content": "focus" }),
+    )
+    .expect("steer");
+    assert_eq!(res["queued"], json!(1));
+    assert_eq!(host.calls(), vec!["service.loop.steer".to_owned()]);
 }
 
 #[test]
