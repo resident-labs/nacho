@@ -1,10 +1,12 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, FollowMode, IntoElement, ListAlignment, ListState, ParentElement as _,
-    Styled as _, Window, div, list, px,
+    Pixels, Styled as _, Window, div, list, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use nacho_contracts::ui::{Axis, NodeStyle, ScrollMode, UiActionReq, UiActionTarget, UiNode};
@@ -15,6 +17,8 @@ use crate::ui_renderer::{RenderCtx, render_node};
 
 const BOUNDARY_TRIGGER_PX: f32 = 240.0;
 const BOUNDARY_REARM_PX: f32 = 400.0;
+const UNMEASURED_ROW_PX: f32 = 64.0;
+const ROW_SAMPLE_LIMIT: u32 = 512;
 
 #[derive(Clone, PartialEq)]
 pub struct VirtualListRow {
@@ -42,6 +46,39 @@ pub struct VirtualScrollEntry {
     pub state: ListState,
     pub near_start_fired: bool,
     pub near_end_fired: bool,
+    pub row_heights: Rc<Cell<RowHeights>>,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct RowHeights {
+    total: f32,
+    count: u32,
+}
+
+impl RowHeights {
+    fn record(self, height: f32) -> Self {
+        let (total, count) = if self.count >= ROW_SAMPLE_LIMIT {
+            (self.total / 2.0, self.count / 2)
+        } else {
+            (self.total, self.count)
+        };
+        Self {
+            total: total + height,
+            count: count + 1,
+        }
+    }
+
+    fn estimate(self) -> Pixels {
+        if self.count == 0 {
+            px(UNMEASURED_ROW_PX)
+        } else {
+            px(self.total / self.count as f32)
+        }
+    }
+}
+
+fn fill_unmeasured_rows(state: &ListState, heights: RowHeights) {
+    state.clone().with_uniform_item_height(heights.estimate());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -131,12 +168,13 @@ pub fn sync_virtual_scrolls(
                     entry.near_start_fired = false;
                     entry.near_end_fired = false;
                 }
+                fill_unmeasured_rows(&entry.state, entry.row_heights.get());
                 entry.data = next_data;
                 outcome = merge_outcome(outcome, item_outcome);
             }
         } else {
             let state = new_list_state(next_data.metrics.mode);
-            state.reset(next_data.rows.len());
+            state.reset_with_uniform_height(next_data.rows.len(), px(UNMEASURED_ROW_PX));
             if next_data.metrics.mode == ScrollMode::VirtualizedTail {
                 state.scroll_to_end();
             }
@@ -147,6 +185,7 @@ pub fn sync_virtual_scrolls(
                     state,
                     near_start_fired: false,
                     near_end_fired: false,
+                    row_heights: Rc::default(),
                 },
             );
             outcome = VirtualSyncOutcome::Reset;
@@ -296,7 +335,7 @@ fn ensure_virtual_entry<'a>(
     let entry = entries.entry(args.id.to_owned()).or_insert_with(|| {
         let data = build_virtual_list_data(args.style, args.mode, args.children);
         let state = new_list_state(args.mode);
-        state.reset(data.rows.len());
+        state.reset_with_uniform_height(data.rows.len(), px(UNMEASURED_ROW_PX));
         if args.mode == ScrollMode::VirtualizedTail {
             state.scroll_to_end();
         }
@@ -305,11 +344,14 @@ fn ensure_virtual_entry<'a>(
             state,
             near_start_fired: false,
             near_end_fired: false,
+            row_heights: Rc::default(),
         }
     });
     let total = entry.data.rows.len();
     if entry.state.item_count() != total {
-        entry.state.reset(total);
+        entry
+            .state
+            .reset_with_uniform_height(total, entry.row_heights.get().estimate());
         apply_follow_mode(&entry.state, args.mode);
         if args.mode == ScrollMode::VirtualizedTail {
             entry.state.scroll_to_end();
@@ -324,6 +366,7 @@ pub fn render_virtual_scroll(
 ) -> AnyElement {
     let entry = ensure_virtual_entry(&mut rctx.app.virtual_scrolls, args);
     let list_state = entry.state.clone();
+    let heights = Rc::clone(&entry.row_heights);
     let rows = Arc::clone(&entry.data.rows);
     let metrics = entry.data.metrics;
     let total = rows.len();
@@ -346,7 +389,8 @@ pub fn render_virtual_scroll(
             metrics,
             palette,
         };
-        view.update(cx, |this, cx| render_virtual_row(this, &spec, window, cx))
+        let row = view.update(cx, |this, cx| render_virtual_row(this, &spec, window, cx));
+        record_row_height(row, Rc::clone(&heights))
     })
     .size_full();
 
@@ -361,6 +405,18 @@ pub fn render_virtual_scroll(
         .overflow_hidden()
         .child(list_el)
         .vertical_scrollbar(&list_state)
+        .into_any_element()
+}
+
+fn record_row_height(row: AnyElement, heights: Rc<Cell<RowHeights>>) -> AnyElement {
+    div()
+        .w_full()
+        .on_children_prepainted(move |bounds, _, _| {
+            if let Some(row) = bounds.first() {
+                heights.set(heights.get().record(f32::from(row.size.height)));
+            }
+        })
+        .child(row)
         .into_any_element()
 }
 
@@ -566,6 +622,9 @@ fn collect_virtual_scrolls_mut(node: &mut UiNode, out: &mut HashMap<String, Virt
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod estimate_tests;
 
 #[cfg(test)]
 mod sync_tests;
