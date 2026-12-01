@@ -353,6 +353,7 @@ async fn token_by_token_sse_streaming_emits_live_deltas_and_clears_draft()
         session_id: "s-sse".to_owned(),
         prompt: "say hello".to_owned(),
         images: Vec::new(),
+        attachments: Vec::new(),
         model_config: ModelConfig {
             provider: "openai-compatible".to_owned(),
             model: "test-stream-model".to_owned(),

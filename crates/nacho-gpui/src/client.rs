@@ -1,6 +1,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use nacho_contracts::file_store::AttachmentRef;
 use nacho_contracts::protocol::{RpcRequest, RpcResponse};
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSnapshot};
 use serde::Serialize;
@@ -107,6 +108,13 @@ impl Default for NachoClient {
     }
 }
 
+pub struct FileUpload<'a> {
+    pub scope_id: &'a str,
+    pub name: &'a str,
+    pub mime_type: &'a str,
+    pub bytes: Vec<u8>,
+}
+
 impl NachoClient {
     pub fn new() -> Self {
         Self {
@@ -147,6 +155,31 @@ impl NachoClient {
                 self.post_json(&url, req).await
             }
         }
+    }
+
+    pub async fn upload_file(
+        &self,
+        endpoint: &EndpointKind,
+        file: FileUpload<'_>,
+    ) -> Result<AttachmentRef, ClientError> {
+        let url = files_upload_url(endpoint)?;
+        let encoded_name = percent_encode_header(file.name);
+        let content_type = if file.mime_type.trim().is_empty() {
+            "application/octet-stream"
+        } else {
+            file.mime_type
+        };
+        let response = self
+            .http
+            .post(url)
+            .header("X-File-Name", encoded_name)
+            .header("X-Scope-Id", file.scope_id)
+            .header("Content-Type", content_type)
+            .body(file.bytes)
+            .send()
+            .await
+            .map_err(|e| ClientError::Network(e.to_string()))?;
+        decode_http_json(response).await
     }
 
     async fn rpc_call<P: Serialize, R: DeserializeOwned>(
@@ -231,6 +264,40 @@ pub fn remote_url(base_url: &str, session_id: &str, suffix: &str) -> String {
     format!("{trimmed}/sessions/{session_id}/{tail}")
 }
 
+pub fn files_upload_url(endpoint: &EndpointKind) -> Result<String, ClientError> {
+    match endpoint {
+        EndpointKind::Local(url) => {
+            let trimmed = url.trim().trim_end_matches('/');
+            let base = trimmed.strip_suffix("/rpc").unwrap_or(trimmed);
+            let base = base.strip_suffix("/ws").unwrap_or(base);
+            if base.is_empty() {
+                return Err(ClientError::Network("invalid local endpoint".to_owned()));
+            }
+            Ok(format!("{base}/files"))
+        }
+        EndpointKind::RemoteHttp { base_url, .. } => {
+            let trimmed = base_url.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                return Err(ClientError::Network("invalid remote endpoint".to_owned()));
+            }
+            Ok(format!("{trimmed}/files"))
+        }
+    }
+}
+
+fn percent_encode_header(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +318,23 @@ mod tests {
             Some("ws://127.0.0.1:7420/ws")
         );
         assert_eq!(ws_url_for_local("invalid-url"), None);
+    }
+
+    #[test]
+    fn derives_files_upload_url_and_encodes_headers() {
+        assert_eq!(
+            files_upload_url(&EndpointKind::Local("http://127.0.0.1:7420/rpc".to_owned())).ok(),
+            Some("http://127.0.0.1:7420/files".to_owned())
+        );
+        assert_eq!(
+            files_upload_url(&EndpointKind::RemoteHttp {
+                base_url: "https://nacho.example/".to_owned(),
+                session_id: "s1".to_owned(),
+            })
+            .ok(),
+            Some("https://nacho.example/files".to_owned())
+        );
+        assert_eq!(percent_encode_header("hello world.md"), "hello%20world.md");
     }
 
     #[test]

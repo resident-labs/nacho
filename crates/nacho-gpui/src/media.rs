@@ -11,6 +11,7 @@ use gpui::{
 };
 use gpui_component::input::{InlineToken, InlineTokenContext, InputContent, TextareaState};
 use gpui_component::{Icon, h_flex, v_flex};
+use nacho_contracts::file_store::AttachmentRef;
 use nacho_contracts::llm::ImageAttachment;
 
 use crate::app::NachoApp;
@@ -25,6 +26,17 @@ pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
 pub struct PendingImage {
     pub attachment: ImageAttachment,
     pub image: Arc<Image>,
+}
+
+#[derive(Clone)]
+pub struct PendingFile {
+    pub local_id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub uploading: bool,
+    pub attachment: Option<AttachmentRef>,
+    pub preview: Option<Arc<Image>>,
 }
 
 #[derive(Clone)]
@@ -88,6 +100,68 @@ fn extension_for_format(format: ImageFormat) -> Option<(&'static str, &'static s
         ImageFormat::Gif => Some(("gif", "image/gif")),
         _ => None,
     }
+}
+
+pub fn file_extension_badge(name: &str) -> String {
+    let Some(dot) = name.rfind('.') else {
+        return "FILE".to_owned();
+    };
+    if dot == 0 || dot + 1 >= name.len() {
+        return "FILE".to_owned();
+    }
+    let ext: String = name[dot + 1..]
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(4)
+        .map(|ch| ch.to_ascii_uppercase())
+        .collect();
+    if ext.is_empty() {
+        "FILE".to_owned()
+    } else {
+        ext
+    }
+}
+
+pub fn mime_from_path(path: &Path) -> &'static str {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return "application/octet-stream";
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "md" | "markdown" => "text/markdown",
+        "txt" | "log" => "text/plain",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn preview_image_from_path(path: &Path) -> Option<Arc<Image>> {
+    let (format, _) = image_format_from_path(path)?;
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+pub fn clipboard_image_parts(source: &Image) -> Option<(String, &'static str, Vec<u8>)> {
+    let (ext, mime) = extension_for_format(source.format())?;
+    let bytes = source.bytes();
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    Some((format!("image.{ext}"), mime, bytes.to_vec()))
 }
 
 pub fn from_clipboard_image(source: &Image, id: String) -> Option<PendingImage> {
@@ -337,6 +411,220 @@ fn render_composer_thumb(
         .into_any_element()
 }
 
+pub fn render_composer_file_tray(
+    rctx: &mut RenderCtx<'_, '_>,
+    field_id: &str,
+    items: &[PendingFile],
+) -> AnyElement {
+    let lightbox_entries: Vec<LightboxEntry> = items
+        .iter()
+        .filter_map(|item| {
+            item.preview.as_ref().map(|image| LightboxEntry {
+                name: item.name.clone(),
+                size_bytes: item.size_bytes,
+                image: image.clone(),
+            })
+        })
+        .collect();
+    let mut children = Vec::with_capacity(items.len());
+    let mut image_idx = 0usize;
+    for item in items {
+        if let Some(preview) = item.preview.as_ref() {
+            let idx = image_idx;
+            image_idx += 1;
+            children.push(render_file_thumb(
+                rctx,
+                field_id,
+                item,
+                preview,
+                (&lightbox_entries, idx),
+            ));
+        } else {
+            children.push(render_file_chip(rctx, field_id, item));
+        }
+    }
+    h_flex()
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .children(children)
+        .into_any_element()
+}
+
+fn render_file_thumb(
+    rctx: &mut RenderCtx<'_, '_>,
+    field_id: &str,
+    item: &PendingFile,
+    preview: &Arc<Image>,
+    lightbox: (&[LightboxEntry], usize),
+) -> AnyElement {
+    let palette = rctx.palette;
+    let local_id = item.local_id.clone();
+    let fid = field_id.to_owned();
+    let all_entries = lightbox.0.to_vec();
+    let index = lightbox.1;
+    let uploading = item.uploading;
+    let remove_btn = file_thumb_remove_btn(rctx, &fid, &local_id);
+    let mut card = div()
+        .id(SharedString::from(format!("fthumb-{}", item.local_id)))
+        .relative()
+        .size(px(58.))
+        .rounded(px(10.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.panel)
+        .child(
+            img(preview.clone())
+                .size_full()
+                .object_fit(ObjectFit::Cover),
+        )
+        .child(remove_btn);
+    if uploading {
+        card = card.opacity(0.6);
+    } else {
+        card = card
+            .cursor_pointer()
+            .hover(move |s| s.border_color(palette.border_strong))
+            .on_click(rctx.cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_lightbox(all_entries.clone(), index, cx);
+            }));
+    }
+    card.into_any_element()
+}
+
+fn file_thumb_remove_btn(
+    rctx: &mut RenderCtx<'_, '_>,
+    field_id: &str,
+    local_id: &str,
+) -> AnyElement {
+    let fid = field_id.to_owned();
+    let lid = local_id.to_owned();
+    div()
+        .id(SharedString::from(format!("rm-file-{local_id}")))
+        .absolute()
+        .top(px(3.))
+        .right(px(3.))
+        .size(px(20.))
+        .rounded(px(6.))
+        .bg(rgba(0x000000BC))
+        .border_1()
+        .border_color(rgba(0xFFFFFF38))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(0x000000E8)).border_color(rgba(0xFFFFFF70)))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.remove_composer_file(&fid, &lid, cx);
+        }))
+        .child(
+            Icon::empty()
+                .path(resolve_icon_path("x"))
+                .size(px(11.))
+                .text_color(gpui::white()),
+        )
+        .into_any_element()
+}
+
+fn render_file_chip(
+    rctx: &mut RenderCtx<'_, '_>,
+    field_id: &str,
+    item: &PendingFile,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let size_text = if item.uploading {
+        "Uploading...".to_owned()
+    } else {
+        format_bytes(item.size_bytes)
+    };
+    let badge = div()
+        .px_1p5()
+        .py_1()
+        .rounded(px(6.))
+        .bg(palette.accent_soft)
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(palette.accent)
+        .child(file_extension_badge(&item.name));
+    let meta = v_flex()
+        .min_w_0()
+        .max_w(px(150.))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text)
+                .truncate()
+                .child(item.name.clone()),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(palette.muted)
+                .child(size_text),
+        );
+    let remove = file_chip_remove_btn(rctx, field_id, &item.local_id);
+    let mut chip = h_flex()
+        .id(SharedString::from(format!("fchip-{}", item.local_id)))
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1p5()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(palette.border)
+        .bg(palette.panel)
+        .child(badge)
+        .child(meta)
+        .child(remove);
+    if item.uploading {
+        chip = chip.opacity(0.72);
+    }
+    chip.into_any_element()
+}
+
+fn file_chip_remove_btn(
+    rctx: &mut RenderCtx<'_, '_>,
+    field_id: &str,
+    local_id: &str,
+) -> AnyElement {
+    let palette = rctx.palette;
+    let fid = field_id.to_owned();
+    let lid = local_id.to_owned();
+    div()
+        .id(SharedString::from(format!("rm-chip-{local_id}")))
+        .size(px(20.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.hover))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .on_click(rctx.cx.listener(move |this, _, _, cx| {
+            cx.stop_propagation();
+            this.remove_composer_file(&fid, &lid, cx);
+        }))
+        .child(
+            Icon::empty()
+                .path(resolve_icon_path("x"))
+                .size(px(12.))
+                .text_color(palette.muted),
+        )
+        .into_any_element()
+}
+
 pub fn render_image_gallery(
     rctx: &mut RenderCtx<'_, '_>,
     id: &str,
@@ -539,6 +827,14 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(23_000), "23 KB");
         assert_eq!(format_bytes(1_572_864), "1.5 MB");
+        assert_eq!(file_extension_badge("notes.md"), "MD");
+        assert_eq!(file_extension_badge("deck.pptx"), "PPTX");
+        assert_eq!(file_extension_badge("README"), "FILE");
+        assert_eq!(mime_from_path(Path::new("doc.pdf")), "application/pdf");
+        assert_eq!(
+            mime_from_path(Path::new("blob.unknown")),
+            "application/octet-stream"
+        );
     }
 
     #[test]

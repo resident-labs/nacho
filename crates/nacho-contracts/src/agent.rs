@@ -50,6 +50,8 @@ pub struct RunTurnReq {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::llm::ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::file_store::AttachmentRef>,
     pub model_config: ModelConfig,
     #[serde(default = "default_max_steps")]
     pub max_steps: u32,
@@ -90,6 +92,8 @@ pub struct PreModelMessage {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::llm::ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::file_store::AttachmentRef>,
     #[serde(default = "default_true")]
     pub visible: bool,
 }
@@ -109,6 +113,8 @@ pub struct SteerReq {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<crate::llm::ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<crate::file_store::AttachmentRef>,
     #[serde(default = "default_true")]
     pub visible: bool,
 }

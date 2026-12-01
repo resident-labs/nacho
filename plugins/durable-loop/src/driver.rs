@@ -7,6 +7,7 @@ use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
+use crate::attachments;
 use crate::compact;
 use crate::hooks;
 use crate::host::{Host, HostError, call_json};
@@ -16,7 +17,23 @@ use crate::store;
 const CODE_EXEC: &str = "code_exec";
 const MOCK_PROVIDER: &str = "mock";
 
-pub(crate) async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<TurnRes, HostError> {
+pub(crate) async fn run_turn<H: Host>(
+    host: &H,
+    mut request: RunTurnReq,
+) -> Result<TurnRes, HostError> {
+    if !request.attachments.is_empty() {
+        let taken = std::mem::take(&mut request.attachments);
+        let (suffix, extra_images) = attachments::resolve(
+            host,
+            &request.session_id,
+            taken,
+            request.supports_vision.unwrap_or(true),
+            request.images.len(),
+        )
+        .await;
+        attachments::append(&mut request.prompt, &suffix);
+        request.images.extend(extra_images);
+    }
     let previous = store::load(host, &request.session_id).await?;
     let fresh = previous
         .as_ref()

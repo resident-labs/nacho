@@ -219,6 +219,7 @@ pub(crate) async fn enqueue_steer<H: Host>(
     items.push(PreModelMessage {
         content: request.content.clone(),
         images: request.images.clone(),
+        attachments: request.attachments.clone(),
         visible: request.visible,
     });
     let count = items.len();

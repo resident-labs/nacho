@@ -535,6 +535,7 @@ fn kernel() -> Value {
     })
 }
 
+mod attachments;
 mod commands;
 mod suggest;
 

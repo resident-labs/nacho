@@ -172,6 +172,7 @@ fn composer_typing_and_enter_dispatches_fields_and_clears() {
             plugin_id: "demo.chat".to_owned(),
             action_id: "send_prompt".to_owned(),
             supports_attachments: false,
+            attachment_scope: None,
             attachment_hint: None,
             bottom_left: Vec::new(),
             bottom_right: vec![UiNode::ActionButton {

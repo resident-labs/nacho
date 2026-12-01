@@ -263,6 +263,7 @@ pub(crate) async fn run_session_turn<H: Host>(
         session_id: session_id.to_owned(),
         prompt,
         images: Vec::new(),
+        attachments: Vec::new(),
         model_config,
         max_steps: DEFAULT_MAX_STEPS,
         step_budget: None,

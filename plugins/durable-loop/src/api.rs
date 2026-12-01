@@ -59,7 +59,10 @@ async fn compact_session<H: Host>(host: &H, request: CompactReq) -> Result<Value
 }
 
 async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError> {
-    if request.content.trim().is_empty() && request.images.is_empty() {
+    if request.content.trim().is_empty()
+        && request.images.is_empty()
+        && request.attachments.is_empty()
+    {
         return Err(HostError::new("empty_steer", "steer message is empty"));
     }
     let queued = store::enqueue_steer(host, &request).await?;
