@@ -129,9 +129,13 @@ async fn is_turn_running<H: Host>(host: &H, session_id: &str) -> bool {
     let req = TurnStatusReq {
         session_id: session_id.to_owned(),
     };
-    call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &req)
-        .await
-        .is_ok_and(|status| status.running)
+    let status = match call_json::<_, _, TurnStatusRes>(host, services::RUNTIMES, "turn_status", &req).await {
+        Err(error) if runtime::unavailable(&error) => {
+            call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &req).await
+        }
+        other => other,
+    };
+    status.is_ok_and(|status| status.running)
 }
 
 async fn steer_running_turn<H: Host>(
@@ -147,7 +151,13 @@ async fn steer_running_turn<H: Host>(
         images,
         visible: true,
     };
-    let response = match call_json::<_, _, SteerRes>(host, services::LOOP, "steer", &req).await {
+    let result = match call_json::<_, _, SteerRes>(host, services::RUNTIMES, "steer", &req).await {
+        Err(error) if runtime::unavailable(&error) => {
+            call_json::<_, _, SteerRes>(host, services::LOOP, "steer", &req).await
+        }
+        other => other,
+    };
+    let response = match result {
         Ok(res) => done(json!({ "session_id": session_id, "queued": res.queued })),
         Err(error) => failure(error),
     };

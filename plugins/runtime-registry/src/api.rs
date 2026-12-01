@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use nacho_contracts::agent::{ResumeReq, RunTurnReq};
+use nacho_contracts::agent::{ResumeReq, RunTurnReq, SteerReq};
 use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use nacho_contracts::runtime::{
     ComputeSessionReq, ComputeStatus, GetThreadRuntimeReq, ListRuntimesRes, ListThreadRuntimesRes,
@@ -48,6 +48,7 @@ async fn dispatch_compute<H: Host>(
     match method {
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
+        "steer" => steer(host, decode(input)?).await,
         "cancel_turn" => cancel_turn(host, decode(input)?).await,
         "turn_status" => turn_status(host, decode(input)?).await,
         "compute_status" => compute_status(host, decode(input)?).await,
@@ -134,6 +135,10 @@ async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostE
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let target = target_for_thread(host, &request.session_id).await?;
     forward(host, &target.service, "resume", &request).await
+}
+
+async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError> {
+    forward_turn_call(host, &request.session_id, "steer", &request).await
 }
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
