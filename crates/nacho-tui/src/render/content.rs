@@ -124,6 +124,12 @@ fn render_media_or_dot(ctx: &RenderCtx<'_>, node: &UiNode, area: Rect, buf: &mut
                 .style(Style::default().fg(ctx.palette.muted).bg(ctx.parent_bg))
                 .render(area, buf);
         }
+        UiNode::FilePreview { name, .. } => {
+            let text = format!("[file: {name}]");
+            Paragraph::new(text)
+                .style(Style::default().fg(ctx.palette.muted).bg(ctx.parent_bg))
+                .render(area, buf);
+        }
         _ => {}
     }
 }

@@ -61,6 +61,7 @@ pub fn render_content_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode) -> AnyEl
             images,
             thumb_size,
         } => crate::media::render_image_gallery(rctx, id, images, *thumb_size),
+        UiNode::FilePreview { .. } => crate::file_preview::render_file_preview(rctx, node),
         _ => div().into_any_element(),
     }
 }
@@ -183,7 +184,7 @@ pub fn build_markdown_style(palette: NachoPalette) -> TextViewStyle {
     .inline_code(inline_code)
 }
 
-fn render_markdown(
+pub(crate) fn render_markdown(
     rctx: &mut RenderCtx<'_, '_>,
     id: &str,
     content: &str,
@@ -270,7 +271,7 @@ fn render_badge(label: &str, tone: UiTone, palette: NachoPalette) -> AnyElement 
     el.child(label.to_owned()).into_any_element()
 }
 
-fn render_code(value: &str, language: Option<&str>, palette: NachoPalette) -> AnyElement {
+pub(crate) fn render_code(value: &str, language: Option<&str>, palette: NachoPalette) -> AnyElement {
     let mut box_el = v_flex()
         .w_full()
         .min_w_0()
