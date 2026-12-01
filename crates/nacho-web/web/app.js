@@ -1,6 +1,6 @@
 import { h } from "./render/h.js";
 import { deepEqual, patchChildren, renderNode } from "./render/index.js";
-import { EMPTY_PLAN, planLayout } from "./render/layout.js";
+import { EMPTY_PLAN, collectHoverGroups, planLayout } from "./render/layout.js";
 import { renderOverlayLayer } from "./render/overlays.js";
 import { handleDropdownKey } from "./render/dropdown.js";
 import { spinner } from "./render/content.js";
@@ -108,7 +108,6 @@ export function boot(transport, options = {}) {
     state,
     viewport: readViewport(win),
     layout: EMPTY_PLAN,
-    hoverGroups: new Set(),
     overlays: [],
     version: 0,
     inDrawer: false,
@@ -257,7 +256,6 @@ export function boot(transport, options = {}) {
     if (ctx.layout.right && !hadRightDrawer && lastFromAction) state.drawer = "right";
     hadRightDrawer = ctx.layout.right;
     lastFromAction = false;
-    ctx.hoverGroups = new Set();
     ctx.overlays = [];
     ctx.portalDropdown = null;
     ctx.inDrawer = false;
@@ -265,7 +263,7 @@ export function boot(transport, options = {}) {
     patchChildren(appEl, [root ? renderNode(root, ctx) : statusView()]);
     if (state.dropdown && ctx.portalDropdown === null) state.dropdown = null;
     patchChildren(overlayEl, renderOverlayLayer(ctx, mode === "ready" ? status : null));
-    const css = Array.from(ctx.hoverGroups, (name) => {
+    const css = Array.from(collectHoverGroups(root), (name) => {
       const id = CSS.escape(name);
       return `[data-hg=${id}]:hover [data-reveal=${id}],[data-hg=${id}]:focus-within [data-reveal=${id}]{opacity:1}`;
     }).join("\n");

@@ -308,12 +308,35 @@ const EASINGS = /** @type {Record<string, string>} */ ({
  */
 
 /**
+ * @param {UiNode | null | undefined} node
+ * @param {Set<string>} [out]
+ * @returns {Set<string>}
+ */
+export function collectHoverGroups(node, out = new Set()) {
+  if (!node) return out;
+  if ("style" in node && node.style) {
+    if (node.style.hover_group) out.add(node.style.hover_group);
+    if (node.style.reveal_on_hover_group) out.add(node.style.reveal_on_hover_group);
+  }
+  if ("children" in node && node.children) {
+    for (const child of node.children) collectHoverGroups(child, out);
+  }
+  if (node.type === "split_pane") {
+    collectHoverGroups(node.first, out);
+    collectHoverGroups(node.second, out);
+  } else if (node.type === "composer") {
+    if (node.bottom_left) for (const child of node.bottom_left) collectHoverGroups(child, out);
+    if (node.bottom_right) for (const child of node.bottom_right) collectHoverGroups(child, out);
+  }
+  return out;
+}
+
+/**
  * @param {NodeStyle | undefined} input
- * @param {RenderCtx} ctx
  * @param {{ clipWhenSized: boolean }} options
  * @returns {StyledBox}
  */
-export function boxStyle(input, ctx, options) {
+export function boxStyle(input, options) {
   const style = input ?? {};
   /** @type {string[]} */
   const classes = [style.axis === "horizontal" ? "n-h" : "n-v"];
@@ -391,12 +414,10 @@ export function boxStyle(input, ctx, options) {
   }
   if (style.hover_group) {
     attrs["data-hg"] = style.hover_group;
-    ctx.hoverGroups.add(style.hover_group);
   }
   if (style.reveal_on_hover_group) {
     attrs["data-reveal"] = style.reveal_on_hover_group;
     classes.push("n-reveal");
-    ctx.hoverGroups.add(style.reveal_on_hover_group);
   }
   return { classes, style: css, attrs };
 }
@@ -630,11 +651,23 @@ function promotedRowChildren(node, ctx) {
  */
 function renderBox(node, ctx) {
   const style = node.style ?? {};
-  const styled = boxStyle(style, ctx, { clipWhenSized: true });
+  const styled = boxStyle(style, { clipWhenSized: true });
   const role = ctx.layout.roles.get(node);
   const children = node.children ?? [];
   if (!style.width && !style.flex_grow && style.justify === "between") styled.style.width = "100%";
-  if (style.overflow === "scroll_x" || style.overflow === "scroll_y") styled.classes.push("n-scrollbar");
+  const scrollable = style.overflow === "scroll_x" || style.overflow === "scroll_y";
+  if (scrollable) styled.classes.push("n-scrollbar");
+  if (
+    style.position?.kind === "absolute" &&
+    !style.drag &&
+    !style.drop &&
+    !scrollable &&
+    !parseHexColor(style.colors?.hover_bg) &&
+    !parseHexColor(style.colors?.hover_border) &&
+    !parseHexColor(style.colors?.hover_text)
+  ) {
+    styled.classes.push("n-abs-passthrough");
+  }
   /** @type {VChild[]} */
   let rendered;
   if (role === "row") {
@@ -680,7 +713,7 @@ export function openContextMenu(items, id, x, y, ctx) {
  */
 function renderClickable(node, ctx) {
   const style = node.style ?? {};
-  const styled = boxStyle(style, ctx, { clipWhenSized: true });
+  const styled = boxStyle(style, { clipWhenSized: true });
   const hasBg = Boolean(style.bg) || Boolean(parseHexColor(style.colors?.bg));
   const hasBorder = Boolean(style.border) || Boolean(parseHexColor(style.colors?.border));
   const inDrawer = ctx.inDrawer;
@@ -781,7 +814,7 @@ function renderScroll(node, ctx) {
     state.nearStartFired = false;
     state.nearEndFired = false;
   }
-  const styled = boxStyle(style, ctx, { clipWhenSized: false });
+  const styled = boxStyle(style, { clipWhenSized: false });
   const autoHeight = !style.flex_grow && !style.height && !style.full_height;
   styled.style["padding-bottom"] = px(autoHeight ? style.padding_y ?? 10 : Math.max(style.padding_y ?? 0, 20));
   if (virtual && (style.gap === null || style.gap === undefined)) styled.style.gap = px(12);
