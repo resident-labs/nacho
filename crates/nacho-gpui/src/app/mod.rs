@@ -1,3 +1,4 @@
+mod refresh_gate;
 mod state;
 mod sync;
 

@@ -20,6 +20,7 @@ use crate::render_content::build_markdown_style;
 use crate::theme::{NachoPalette, apply_gpui_theme_with_patch};
 use crate::transport::{LaunchMode, RefreshSignal, UiTransport, boot_in_process};
 
+use super::refresh_gate::RefreshGate;
 use super::{ConnectionStatus, NachoApp, WsTarget, resolve_theme_mode};
 
 impl NachoApp {
@@ -478,72 +479,4 @@ async fn run_on_tokio<T: Send + 'static>(
     });
     rx.await
         .unwrap_or_else(|_| Err(ClientError::Network("background task dropped".to_owned())))
-}
-
-#[derive(Default)]
-struct RefreshGate {
-    last_event: Option<Instant>,
-    covered_until: Option<Instant>,
-}
-
-impl RefreshGate {
-    fn wants_snapshot(&mut self, signals: &[RefreshSignal], in_flight: bool) -> bool {
-        for signal in signals {
-            match *signal {
-                RefreshSignal::Event(at) => self.last_event = self.last_event.max(Some(at)),
-                RefreshSignal::ActionFinished { snapshot_started } => {
-                    self.covered_until = self.covered_until.max(Some(snapshot_started));
-                }
-            }
-        }
-        !in_flight && self.last_event > self.covered_until
-    }
-}
-
-#[cfg(test)]
-mod refresh_tests {
-    use std::time::{Duration, Instant};
-
-    use super::RefreshGate;
-    use crate::transport::RefreshSignal::{ActionFinished, Event};
-
-    fn moments() -> (Instant, Instant, Instant) {
-        let start = Instant::now();
-        (
-            start,
-            start + Duration::from_millis(5),
-            start + Duration::from_millis(10),
-        )
-    }
-
-    #[test]
-    fn an_event_outside_an_action_fetches_once() {
-        let mut gate = RefreshGate::default();
-        let (at, fetched, _) = moments();
-        assert!(gate.wants_snapshot(&[Event(at)], false));
-        gate.covered_until = Some(fetched);
-        assert!(!gate.wants_snapshot(&[], false));
-    }
-
-    #[test]
-    fn an_event_before_the_action_snapshot_started_is_covered_by_it() {
-        let mut gate = RefreshGate::default();
-        let (event, started, _) = moments();
-        assert!(!gate.wants_snapshot(&[Event(event)], true));
-        let finished = ActionFinished {
-            snapshot_started: started,
-        };
-        assert!(!gate.wants_snapshot(&[finished], false));
-    }
-
-    #[test]
-    fn an_event_after_the_action_snapshot_started_fetches_when_it_finishes() {
-        let mut gate = RefreshGate::default();
-        let (_, started, event) = moments();
-        assert!(!gate.wants_snapshot(&[Event(event)], true));
-        let finished = ActionFinished {
-            snapshot_started: started,
-        };
-        assert!(gate.wants_snapshot(&[finished], false));
-    }
 }
