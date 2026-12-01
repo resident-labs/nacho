@@ -345,6 +345,7 @@ fn render_virtual_row(
         cx,
         palette: spec.palette,
         suppress_animations: !spec.row.animate,
+        overlays: None,
     };
     let row_path = format!("vscroll-{}-row-{}", spec.list_id, spec.ix);
     let content = render_node(&mut rctx, &spec.row.node, &row_path);
