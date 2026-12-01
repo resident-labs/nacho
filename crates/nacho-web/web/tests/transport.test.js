@@ -164,3 +164,65 @@ test("direct transport surfaces host error text", async () => {
   });
   await assert.rejects(transport.fetchSnapshot(), (error) => error instanceof TransportError && error.message === "plugin crashed" && error.status === 503);
 });
+
+test("direct transport fetchFile and uploadFile send auth and file headers", async () => {
+  /** @type {{ url: string, init: any }[]} */
+  const calls = [];
+  const storage = memoryStorage({ "nacho.token": "tok123" });
+  const uploadedRef = { id: "att_abc", name: "hello world.md", mime_type: "text/markdown", size_bytes: 5 };
+  let nextStatus = 200;
+  const transport = new DirectTransport({
+    base: new URL("http://host:7420/"),
+    storage,
+    fetchImpl: /** @type {any} */ (async (url, init) => {
+      calls.push({ url: String(url), init });
+      if (nextStatus === 401) return jsonResponse(401, "unauthorized");
+      if (init?.method === "POST") return jsonResponse(nextStatus, uploadedRef);
+      return new Response("hello", { status: nextStatus });
+    }),
+    WebSocketImpl: /** @type {any} */ (class {}),
+  });
+
+  const fetched = await transport.fetchFile("/files/att_abc", { headers: { Range: "bytes=0-3" } });
+  assert.equal(fetched.status, 200);
+  assert.equal(calls[0].url, "http://host:7420/files/att_abc");
+  assert.equal(calls[0].init.headers.get("authorization"), "Bearer tok123");
+  assert.equal(calls[0].init.headers.get("range"), "bytes=0-3");
+
+  const file = new File(["hello"], "hello world.md", { type: "" });
+  const ref = await transport.uploadFile(file, "scope_1");
+  assert.deepEqual(ref, uploadedRef);
+  assert.equal(calls[1].url, "http://host:7420/files");
+  assert.equal(calls[1].init.method, "POST");
+  assert.equal(calls[1].init.headers.authorization, "Bearer tok123");
+  assert.equal(calls[1].init.headers["x-file-name"], "hello%20world.md");
+  assert.equal(calls[1].init.headers["x-scope-id"], "scope_1");
+  assert.equal(calls[1].init.headers["content-type"], "application/octet-stream");
+  assert.equal(calls[1].init.body, file);
+
+  nextStatus = 401;
+  await assert.rejects(transport.fetchFile("/files/att_abc"), (error) => error instanceof TransportError && error.status === 401);
+  assert.equal(transport.authState(), "unauthenticated");
+});
+
+test("direct transport fetchFile rejects schemes and protocol-relative URLs without leaking auth", async () => {
+  let called = 0;
+  const transport = new DirectTransport({
+    base: new URL("http://host:7420/"),
+    storage: memoryStorage({ "nacho.token": "secret" }),
+    fetchImpl: /** @type {any} */ (async () => {
+      called += 1;
+      return new Response("nope", { status: 200 });
+    }),
+    WebSocketImpl: /** @type {any} */ (class {}),
+  });
+  await assert.rejects(
+    transport.fetchFile("https://evil.example/x"),
+    (error) => error instanceof TransportError && error.status === 400,
+  );
+  await assert.rejects(
+    transport.fetchFile("//evil.example/x"),
+    (error) => error instanceof TransportError && error.status === 400,
+  );
+  assert.equal(called, 0);
+});

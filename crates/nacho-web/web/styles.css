@@ -2024,6 +2024,107 @@ button {
   }
 }
 
+.n-tray-thumb.is-uploading img {
+  opacity: 0.45;
+}
+
+.n-tray-uploading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.32);
+  color: #ffffff;
+  pointer-events: none;
+}
+
+.n-tray-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 240px;
+  height: 44px;
+  padding: 0 8px 0 6px;
+  border: 1px solid var(--nacho-border);
+  border-radius: 10px;
+  background: var(--nacho-panel);
+  animation: n-scale-in 0.16s var(--n-ease) both;
+  transition: border-color 0.12s ease;
+}
+
+@media (any-hover: hover), not all and (pointer: coarse) {
+  .n-tray-file:hover {
+    border-color: var(--nacho-border-strong);
+  }
+}
+
+.n-tray-file.is-uploading {
+  opacity: 0.72;
+}
+
+.n-tray-ext {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 32px;
+  height: 28px;
+  padding: 0 5px;
+  border-radius: 6px;
+  background: var(--nacho-accent-bg);
+  color: var(--nacho-accent);
+  font-family: var(--n-font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.n-tray-file-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.n-tray-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 15px;
+  color: var(--nacho-text);
+}
+
+.n-tray-file-size {
+  font-size: 10.5px;
+  line-height: 13px;
+  color: var(--nacho-muted);
+}
+
+.n-tray-file-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nacho-muted);
+  cursor: pointer;
+}
+
+@media (any-hover: hover), not all and (pointer: coarse) {
+  .n-tray-file-remove:hover {
+    background: var(--nacho-hover);
+    color: var(--nacho-text);
+  }
+}
+
 .n-vision-warning {
   display: flex;
   align-items: center;

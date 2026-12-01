@@ -1,10 +1,12 @@
 /**
  * @typedef {import("./types.js").DropdownItem} DropdownItem
  * @typedef {import("./types.js").ImageAttachment} ImageAttachment
+ * @typedef {import("./types.js").AttachmentRef} AttachmentRef
  *
  * @typedef {{ value: string, dirty: boolean }} FieldState
  * @typedef {{ pinned: boolean, tail: boolean, count: number, nearStartFired: boolean, nearEndFired: boolean }} ScrollState
  * @typedef {{ attachment: ImageAttachment, url: string }} PendingImage
+ * @typedef {{ localId: string, name: string, mime_type: string, size_bytes: number, uploading: boolean, ref?: AttachmentRef, previewUrl?: string }} PendingFile
  * @typedef {{ src: string, name: string, sizeBytes?: number }} LightboxEntry
  * @typedef {{ entries: LightboxEntry[], index: number }} LightboxState
  * @typedef {{ id: string, items: DropdownItem[], x: number, y: number }} ContextMenuState
@@ -30,7 +32,9 @@
  *   lightbox: LightboxState | null,
  *   drawer: DrawerSlot | null,
  *   attachments: Map<string, PendingImage[]>,
+ *   files: Map<string, PendingFile[]>,
  *   composerSupports: Map<string, boolean>,
+ *   composerScopes: Map<string, string>,
  *   pendingToggles: Map<string, boolean>,
  *   toasts: Toast[],
  *   drag: DragState | null,
@@ -56,7 +60,9 @@ export function createClientState() {
     lightbox: null,
     drawer: null,
     attachments: new Map(),
+    files: new Map(),
     composerSupports: new Map(),
+    composerScopes: new Map(),
     pendingToggles: new Map(),
     toasts: [],
     drag: null,
@@ -129,10 +135,28 @@ export function composersAcceptImages(state, fieldIds) {
 /**
  * @param {ClientState} state
  * @param {string[]} fieldIds
+ * @returns {AttachmentRef[]}
+ */
+export function collectFiles(state, fieldIds) {
+  return fieldIds.flatMap((id) => (state.files.get(id) ?? []).flatMap((item) => (item.ref ? [item.ref] : [])));
+}
+
+/**
+ * @param {ClientState} state
+ * @param {string[]} fieldIds
+ * @returns {boolean}
+ */
+export function hasUploadingFiles(state, fieldIds) {
+  return fieldIds.some((id) => (state.files.get(id) ?? []).some((item) => item.uploading));
+}
+
+/**
+ * @param {ClientState} state
+ * @param {string[]} fieldIds
  */
 export function clearComposerFields(state, fieldIds) {
   for (const id of fieldIds) {
-    if (!state.composerSupports.has(id)) continue;
+    if (!state.composerSupports.has(id) && !state.composerScopes.has(id)) continue;
     const entry = state.fields.get(id);
     if (entry) {
       entry.value = "";
@@ -140,6 +164,10 @@ export function clearComposerFields(state, fieldIds) {
     }
     for (const item of state.attachments.get(id) ?? []) URL.revokeObjectURL(item.url);
     state.attachments.delete(id);
+    for (const item of state.files.get(id) ?? []) {
+      if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+    }
+    state.files.delete(id);
   }
 }
 
