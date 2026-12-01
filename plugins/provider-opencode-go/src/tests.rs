@@ -11,7 +11,7 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, SERVICE};
 
 #[derive(Default)]
-struct FakeHost {
+pub(crate) struct FakeHost {
     calls: Mutex<Vec<(String, String, Value)>>,
 }
 
@@ -34,7 +34,7 @@ impl FakeHost {
         request.preset
     }
 
-    fn llm_requests(&self) -> Vec<CompleteReq> {
+    pub(crate) fn llm_requests(&self) -> Vec<CompleteReq> {
         self.calls()
             .into_iter()
             .filter(|(service, method, _)| service == services::LLM && method == "complete")
@@ -66,7 +66,7 @@ impl Host for FakeHost {
     }
 }
 
-fn block_on<F: Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     loop {
@@ -76,7 +76,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-fn request(model: &str, base_url: Option<&str>) -> CompleteReq {
+pub(crate) fn request(model: &str, base_url: Option<&str>) -> CompleteReq {
     CompleteReq {
         config: ModelConfig {
             provider: SERVICE.to_owned(),
@@ -95,6 +95,7 @@ fn request(model: &str, base_url: Option<&str>) -> CompleteReq {
         }],
         tools: Vec::new(),
         stream_session_id: None,
+        headers: Default::default(),
     }
 }
 

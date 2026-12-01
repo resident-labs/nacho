@@ -113,6 +113,7 @@ fn request() -> CompleteReq {
         }],
         tools: Vec::new(),
         stream_session_id: None,
+        headers: Default::default(),
     }
 }
 

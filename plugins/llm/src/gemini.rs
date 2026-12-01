@@ -124,6 +124,7 @@ fn headers(request: &CompleteReq) -> BTreeMap<String, String> {
     {
         headers.insert("x-goog-api-key".to_owned(), key.to_owned());
     }
+    headers.extend(request.headers.clone());
     headers
 }
 
@@ -469,6 +470,7 @@ mod tests {
                 parameters: json!({ "type": "object" }),
             }],
             stream_session_id: None,
+            headers: Default::default(),
         }
     }
 
