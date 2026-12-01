@@ -1,3 +1,4 @@
+use nacho_contracts::agent::SteerRes;
 use nacho_contracts::tools::TurnStatusRes;
 use serde_json::json;
 
@@ -86,6 +87,44 @@ fn cancel_turn_reaches_the_remote_target_of_the_thread() {
     );
 }
 
+fn steer(host: &FakeHost, session_id: &str, content: &str) -> SteerRes {
+    decode(ok(
+        host,
+        "steer",
+        json!({ "session_id": session_id, "content": content }),
+    ))
+    .expect("steer")
+}
+
+#[test]
+fn steer_reaches_the_remote_target_of_the_thread() {
+    let host = FakeHost::default();
+    register_pair(&host);
+    assign(&host, "remote-1", "remote");
+    assert_eq!(steer(&host, "remote-1", "focus").queued, 1);
+    assert!(
+        host.calls()
+            .contains(&"service.runtime.remote.steer".to_owned())
+    );
+    assert!(
+        !host
+            .calls()
+            .contains(&"service.runtime.local.steer".to_owned())
+    );
+}
+
+#[test]
+fn steer_reaches_the_local_target_of_the_thread() {
+    let host = FakeHost::default();
+    register_pair(&host);
+    assign(&host, "local-1", "local");
+    assert_eq!(steer(&host, "local-1", "focus").queued, 1);
+    assert!(
+        host.calls()
+            .contains(&"service.runtime.local.steer".to_owned())
+    );
+}
+
 #[test]
 fn runtime_without_lifecycle_methods_falls_back_to_the_loop() {
     let host = FakeHost::default();
@@ -101,10 +140,13 @@ fn runtime_without_lifecycle_methods_falls_back_to_the_loop() {
     );
     assign(&host, "bare-1", "bare");
     assert!(status(&host, "bare-1").running);
+    assert_eq!(steer(&host, "bare-1", "focus").queued, 2);
     ok(&host, "cancel_turn", json!({ "session_id": "bare-1" }));
     let calls = host.calls();
     assert!(calls.contains(&"service.runtime.bare.turn_status".to_owned()));
+    assert!(calls.contains(&"service.runtime.bare.steer".to_owned()));
     assert!(calls.contains(&"service.loop.turn_status".to_owned()));
+    assert!(calls.contains(&"service.loop.steer".to_owned()));
     assert!(calls.contains(&"service.loop.cancel_turn".to_owned()));
 }
 
@@ -112,8 +154,8 @@ fn runtime_without_lifecycle_methods_falls_back_to_the_loop() {
 fn lifecycle_calls_use_the_loop_before_any_runtime_registers() {
     let host = FakeHost::default();
     assert!(status(&host, "s1").running);
-    assert!(
-        host.calls()
-            .contains(&"service.loop.turn_status".to_owned())
-    );
+    assert_eq!(steer(&host, "s1", "focus").queued, 2);
+    let calls = host.calls();
+    assert!(calls.contains(&"service.loop.turn_status".to_owned()));
+    assert!(calls.contains(&"service.loop.steer".to_owned()));
 }
