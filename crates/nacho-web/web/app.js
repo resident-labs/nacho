@@ -129,7 +129,7 @@ export function boot(transport, options = {}) {
       schedule(true);
     },
     closeDrawers: () => {
-      state.drawers = { left: false, right: false };
+      state.drawer = null;
       schedule(true);
     },
     armTailFollow: () => {
@@ -253,9 +253,8 @@ export function boot(transport, options = {}) {
     renderQueued = false;
     const root = mode === "ready" ? snapshot?.root ?? null : null;
     ctx.layout = planLayout(root, ctx.viewport.width);
-    if (!ctx.layout.left) state.drawers.left = false;
-    if (!ctx.layout.right) state.drawers.right = false;
-    if (ctx.layout.right && !hadRightDrawer && lastFromAction) state.drawers = { left: false, right: true };
+    if (state.drawer && !ctx.layout[state.drawer]) state.drawer = null;
+    if (ctx.layout.right && !hadRightDrawer && lastFromAction) state.drawer = "right";
     hadRightDrawer = ctx.layout.right;
     lastFromAction = false;
     ctx.hoverGroups = new Set();
@@ -295,8 +294,8 @@ export function boot(transport, options = {}) {
       return;
     }
     if (state.dropdown && ctx.portalDropdown && handleDropdownKey(ctx.portalDropdown, ctx, event)) return;
-    if (event.key === "Escape" && (state.drawers.left || state.drawers.right)) {
-      state.drawers = { left: false, right: false };
+    if (event.key === "Escape" && state.drawer) {
+      state.drawer = null;
       event.preventDefault();
       schedule(true);
       return;

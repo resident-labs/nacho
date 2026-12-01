@@ -13,6 +13,7 @@
  * @typedef {{ channel: string, payload: unknown }} DragState
  * @typedef {{ trigger: string, start: number, query: string }} SuggestToken
  * @typedef {{ fieldId: string, token: SuggestToken, selected: number, dismissed: boolean, pressed: boolean }} SuggestPopup
+ * @typedef {"left" | "inner" | "right"} DrawerSlot
  *
  * @typedef {{
  *   fields: Map<string, FieldState>,
@@ -27,7 +28,7 @@
  *   contextMenu: ContextMenuState | null,
  *   suggest: SuggestPopup | null,
  *   lightbox: LightboxState | null,
- *   drawers: { left: boolean, right: boolean },
+ *   drawer: DrawerSlot | null,
  *   attachments: Map<string, PendingImage[]>,
  *   composerSupports: Map<string, boolean>,
  *   pendingToggles: Map<string, boolean>,
@@ -53,7 +54,7 @@ export function createClientState() {
     contextMenu: null,
     suggest: null,
     lightbox: null,
-    drawers: { left: false, right: false },
+    drawer: null,
     attachments: new Map(),
     composerSupports: new Map(),
     pendingToggles: new Map(),
