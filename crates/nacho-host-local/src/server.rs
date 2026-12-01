@@ -166,6 +166,7 @@ pub fn build_router_with_authorizer(
             state.clone(),
             crate::auth::require_auth,
         ))
+        .merge(crate::web::routes())
         .with_state(state)
 }
 

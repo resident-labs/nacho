@@ -11,7 +11,7 @@ Nacho separates cleanly into three layers so the out-of-the-box experience is gr
 1. **Core (`crates/*` — Linux / JavaScript):** Strictly minimal, vendor-free primitives:
    - `nacho-kernel` (Cordis microkernel: `Context`, `EffectScope`, LIFO disposables, reactive DI, event bus + waterfall interceptors, plugin lifecycle).
    - `nacho-contracts` (zero-logic JSON contracts & UI primitives — zero slot/shell opinions).
-   - `nacho-wit`, `nacho-sdk`, `nacho-host-local`, `nacho-gpui` (pure primitive GPU renderer), `nacho-tui` (pure primitive Ratatui terminal renderer).
+   - `nacho-wit`, `nacho-sdk`, `nacho-host-local`, `nacho-gpui` (pure primitive GPU renderer), `nacho-tui` (pure primitive Ratatui terminal renderer), `nacho-web` (pure primitive browser renderer served by `nacho-host-local` at `/`).
    - `service.ui` (`plugins/ui-registry`) is pure **replace**: the highest-priority active window-root provider renders the window, plus merged `ThemePatch`, `LayoutPatch` (OS window chrome), and `UiKeybinding`s.
 2. **Framework Plugins (`plugins/ui-shell`, `plugins/durable-loop` — Qt / React):** Ordinary, zero-privilege, 100% replaceable plugins that provide ergonomic extension hooks:
    - `plugins/ui-shell` (`service.ui.shell`) owns shell layout, named slots (`left_rail`, `center_stage`, `right_drawer`, `sidebar_top`, `sidebar_footer`, `header_extra`, `composer_top`, `status_bar`), custom views (`register_view`), custom settings sections (`register_settings_section`), and custom drawer tabs (`register_drawer_tab`). You can extend it, run multiple UI frameworks side-by-side inside a tab-host root plugin, or disable it completely and render directly on `service.ui`.
@@ -129,7 +129,8 @@ nacho/
 │   ├── nacho-sdk/            # Rust plugin author SDK & macros
 │   ├── nacho-host-local/     # Generic host: Tokio + Wasmtime + SQLite + FS/Git/Shell + WS/HTTP/SSE
 │   ├── nacho-gpui/           # Pure thin GPUI primitive renderer (zero hardcoded chrome/animations)
-│   └── nacho-tui/            # Pure thin Ratatui primitive terminal renderer (zero domain logic)
+│   ├── nacho-tui/            # Pure thin Ratatui primitive terminal renderer (zero domain logic)
+│   └── nacho-web/            # Pure thin browser renderer: plain JS/CSS embedded and served at / (zero domain logic)
 └── plugins/                  # Standard bundled dual-mode plugins (wasm32-wasip2 + native)
     ├── session-log/          # Append-only trajectory log, replay, forking
     ├── llm/                  # Protocol engines (Anthropic, Gemini, OpenAI-compatible, dynamic)
