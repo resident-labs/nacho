@@ -655,6 +655,7 @@ impl NachoApp {
             }
         })
         .detach();
+        self.watch_composer_suggest(spec.field_id, &state, window, cx);
         self.composers
             .insert(spec.field_id.to_owned(), state.clone());
         state

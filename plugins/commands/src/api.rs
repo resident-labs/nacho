@@ -1,4 +1,6 @@
-use nacho_contracts::commands::{CommandOutcome, RegisterCommandReq, RunCommandReq, RunCommandRes};
+use nacho_contracts::commands::{
+    CommandOutcome, ListCommandsRes, RegisterCommandReq, RunCommandReq, RunCommandRes,
+};
 use nacho_contracts::services;
 use nacho_contracts::topics;
 use serde::Deserialize;
@@ -20,6 +22,7 @@ pub(crate) async fn dispatch<H: Host>(
         "register_command" => register_command(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
         "run" => run(host, decode(input)?).await,
+        "list" => list(host).await,
         _ => Err(unknown(service, method)),
     }
 }
@@ -114,6 +117,17 @@ async fn run<H: Host>(host: &H, request: RunCommandReq) -> Result<Value, HostErr
         },
     };
     encode(&response)
+}
+
+async fn list<H: Host>(host: &H) -> Result<Value, HostError> {
+    let mut commands: Vec<_> = store::list_commands(host)
+        .await?
+        .into_iter()
+        .map(|stored| stored.def)
+        .collect();
+    commands.sort_by(|a, b| a.name.cmp(&b.name));
+    commands.dedup_by(|later, first| later.name == first.name);
+    encode(&ListCommandsRes { commands })
 }
 
 fn answered(value: Value, service: &str) -> RunCommandRes {
