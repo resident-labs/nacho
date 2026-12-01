@@ -134,6 +134,10 @@ pub enum UiNode {
         #[serde(default)]
         menu_animation: Option<AnimationSpec>,
         #[serde(default)]
+        search: DropdownSearch,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_action: Option<UiActionTarget>,
+        #[serde(default)]
         items: Vec<DropdownItem>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         side_panel: Option<DropdownSidePanel>,

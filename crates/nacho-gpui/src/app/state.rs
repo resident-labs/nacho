@@ -219,6 +219,8 @@ impl NachoApp {
             return;
         }
         self.open_dropdown = None;
+        self.dropdown_search = None;
+        self.dropdown_enter_action = None;
         self.open_context_menu = None;
         self.lightbox = Some(LightboxState {
             index: index.min(images.len() - 1),
@@ -475,11 +477,17 @@ impl NachoApp {
             return;
         }
         self.open_dropdown = Some(id.clone());
+        self.dropdown_enter_action = None;
         if searchable {
             let state = cx.new(|cx| InputState::new(window, cx).placeholder("Search..."));
             cx.subscribe_in(&state, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
+                } else if matches!(event, InputEvent::PressEnter { .. })
+                    && let Some(req) = this.dropdown_enter_action.take()
+                {
+                    this.close_dropdown(cx);
+                    this.dispatch_ui_action(req, cx);
                 } else if matches!(event, InputEvent::Blur) {
                     let _ = this;
                 }
@@ -496,6 +504,7 @@ impl NachoApp {
     pub fn close_dropdown(&mut self, cx: &mut Context<Self>) {
         let had = self.open_dropdown.take().is_some();
         self.dropdown_search = None;
+        self.dropdown_enter_action = None;
         if had {
             cx.notify();
         }
@@ -510,6 +519,7 @@ impl NachoApp {
     ) {
         self.open_dropdown = None;
         self.dropdown_search = None;
+        self.dropdown_enter_action = None;
         self.open_context_menu = Some(ContextMenuState {
             id,
             position,
@@ -533,7 +543,7 @@ impl NachoApp {
 
     pub fn dropdown_query(&self, id: &str, cx: &App) -> String {
         self.dropdown_search_entity(id)
-            .map(|entity| entity.read(cx).value().trim().to_ascii_lowercase())
+            .map(|entity| entity.read(cx).value().trim().to_owned())
             .unwrap_or_default()
     }
 

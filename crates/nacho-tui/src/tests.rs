@@ -225,9 +225,12 @@ fn sample_dropdown_snapshot() -> UiSnapshot {
             trigger_style: Default::default(),
             placement: MenuPlacement::Bottom,
             menu_animation: None,
+            search: Default::default(),
+            custom_action: None,
             items: vec![DropdownItem {
                 id: "m1".to_owned(),
                 label: "Model A".to_owned(),
+                value: None,
                 subtitle: None,
                 icon: None,
                 badge: None,
@@ -249,6 +252,7 @@ fn sample_dropdown_snapshot() -> UiSnapshot {
                 items: vec![DropdownItem {
                     id: "r-high".to_owned(),
                     label: "High".to_owned(),
+                    value: None,
                     subtitle: None,
                     icon: None,
                     badge: None,

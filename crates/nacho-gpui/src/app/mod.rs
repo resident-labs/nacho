@@ -15,7 +15,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState, TextareaState};
 use gpui_component::text::{TextViewState, TextViewStyle};
 use gpui_component::{Disableable as _, Sizable as _, Size, h_flex, v_flex};
-use nacho_contracts::ui::{DropdownItem, SuggestGroup, UiNode, UiSnapshot};
+use nacho_contracts::ui::{DropdownItem, SuggestGroup, UiActionReq, UiNode, UiSnapshot};
 use tokio::sync::{mpsc, watch};
 
 use crate::client::{DEFAULT_LOCAL_RPC_URL, EndpointKind, NachoClient};
@@ -137,6 +137,7 @@ pub struct NachoApp {
     pub collapsing_disclosures: HashMap<String, u64>,
     pub open_dropdown: Option<String>,
     pub dropdown_search: Option<(String, Entity<InputState>)>,
+    pub dropdown_enter_action: Option<UiActionReq>,
     pub dropdown_group: HashMap<String, Option<String>>,
     pub open_context_menu: Option<ContextMenuState>,
     stream_target: String,
@@ -200,6 +201,7 @@ impl NachoApp {
             collapsing_disclosures: HashMap::new(),
             open_dropdown: None,
             dropdown_search: None,
+            dropdown_enter_action: None,
             dropdown_group: HashMap::new(),
             open_context_menu: None,
             stream_target: String::new(),
