@@ -21,7 +21,7 @@ pub(crate) async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<T
     let fresh = previous.is_none();
     let mut checkpoint = machine::new_turn(previous, &request);
     if fresh && request.model_config.provider != MOCK_PROVIDER {
-        hooks::inject_system_prompt(host, &mut checkpoint).await;
+        hooks::inject_system_prompt(host, &mut checkpoint).await?;
     }
     store::save(host, &checkpoint).await?;
     store::start_turn(host, &checkpoint.session_id).await;

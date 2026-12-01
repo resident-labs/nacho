@@ -111,7 +111,7 @@ async fn compact_checkpoint<H: Host>(
     )
     .await?;
     let head = if head_end > 0 {
-        Some(hooks::build_system_prompt(host, &session_id).await)
+        Some(hooks::build_system_prompt(host, &session_id).await?)
     } else {
         None
     };

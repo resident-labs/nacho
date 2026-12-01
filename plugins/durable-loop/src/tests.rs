@@ -32,6 +32,7 @@ use crate::store;
 mod healing;
 mod midstream_stop;
 mod pairing;
+mod prompt_hook;
 mod resume;
 
 fn model_config() -> ModelConfig {
@@ -238,6 +239,8 @@ struct FakeHost {
     command_calls: Mutex<Vec<(String, Value)>>,
     commands_fail: bool,
     cancel_in_complete: Mutex<bool>,
+    prompt_fails: Mutex<bool>,
+    prompt_garbage: Mutex<bool>,
 }
 
 impl FakeHost {
@@ -437,6 +440,27 @@ impl Host for FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(topic.to_owned());
+        if topic == topics::AGENT_SYSTEM_PROMPT
+            && *self
+                .prompt_fails
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        {
+            return Box::pin(async {
+                Err(HostError::new(
+                    "prompt_hook",
+                    "a system prompt section failed",
+                ))
+            });
+        }
+        if topic == topics::AGENT_SYSTEM_PROMPT
+            && *self
+                .prompt_garbage
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        {
+            return Box::pin(async { Ok(json!("not a payload")) });
+        }
         let out = self.intercept_event(topic, data);
         Box::pin(async move { Ok(out) })
     }
