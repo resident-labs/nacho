@@ -12,18 +12,24 @@ const BASE_SYSTEM_PROMPT: &str = "You are Nacho, an autonomous coding agent. Ins
 before changing it, prefer edit_file for surgical changes, and use available tools to verify your \
 work.";
 
-pub(crate) async fn build_system_prompt<H: Host>(host: &H, session_id: &str) -> String {
+pub(crate) async fn build_system_prompt<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<String, HostError> {
     let initial = SystemPromptPayload {
         session_id: session_id.to_owned(),
         base: BASE_SYSTEM_PROMPT.to_owned(),
         sections: Vec::new(),
     };
-    let resolved = emit_system_prompt(host, initial).await;
-    compose_system_prompt(resolved)
+    let resolved = emit_system_prompt(host, initial).await?;
+    Ok(compose_system_prompt(resolved))
 }
 
-pub(crate) async fn inject_system_prompt<H: Host>(host: &H, checkpoint: &mut LoopCheckpoint) {
-    let content = build_system_prompt(host, &checkpoint.session_id).await;
+pub(crate) async fn inject_system_prompt<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+) -> Result<(), HostError> {
+    let content = build_system_prompt(host, &checkpoint.session_id).await?;
     checkpoint.messages.insert(
         0,
         ChatMessage {
@@ -34,18 +40,18 @@ pub(crate) async fn inject_system_prompt<H: Host>(host: &H, checkpoint: &mut Loo
             tool_call_id: None,
         },
     );
+    Ok(())
 }
 
 async fn emit_system_prompt<H: Host>(
     host: &H,
     initial: SystemPromptPayload,
-) -> SystemPromptPayload {
-    let Ok(payload) = encode(&initial) else {
-        return initial;
-    };
+) -> Result<SystemPromptPayload, HostError> {
+    let payload = encode(&initial)?;
     match host.emit(topics::AGENT_SYSTEM_PROMPT, payload).await {
-        Ok(value) => serde_json::from_value(value).unwrap_or(initial),
-        Err(_) => initial,
+        Ok(value) => serde_json::from_value(value)
+            .map_err(|error| HostError::new("deserialize", error.to_string())),
+        Err(error) => Err(error),
     }
 }
 
