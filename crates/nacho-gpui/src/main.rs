@@ -11,6 +11,7 @@ mod render_content;
 mod render_controls;
 mod render_dnd;
 mod render_layout;
+mod suggest;
 mod theme;
 mod transport;
 mod ui_renderer;

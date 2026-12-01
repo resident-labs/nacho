@@ -16,6 +16,8 @@ use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::manifest::{ID, PROVIDES, REQUIRES};
 use crate::native::CommandsNativePlugin;
 
+mod list;
+
 #[derive(Default)]
 struct FakeHost {
     storage: Mutex<BTreeMap<(String, String), Value>>,

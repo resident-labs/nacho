@@ -39,3 +39,9 @@ pub struct CommandOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub banner: Option<String>,
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListCommandsRes {
+    #[serde(default)]
+    pub commands: Vec<CommandDef>,
+}

@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::style::*;
+use super::suggest::SuggestGroup;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -358,6 +359,8 @@ pub enum UiNode {
         bottom_left: Vec<UiNode>,
         #[serde(default)]
         bottom_right: Vec<UiNode>,
+        #[serde(default)]
+        suggest: Vec<SuggestGroup>,
     },
     ImageGallery {
         id: String,
