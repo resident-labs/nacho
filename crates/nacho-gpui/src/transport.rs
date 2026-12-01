@@ -1,14 +1,17 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use nacho_contracts::file_store::{AttachmentRef, ImportPathReq, PutFileReq};
 use nacho_contracts::services;
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSnapshot};
 use nacho_kernel::{Kernel, Payload};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
-use crate::client::{ClientError, EndpointKind, NachoClient};
+use crate::client::{ClientError, EndpointKind, FileUpload, NachoClient};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefreshSignal {
@@ -124,6 +127,76 @@ impl UiTransport {
                     .map_err(|err| ClientError::Decode(err.to_string()))
             }
             Self::Remote { client, endpoint } => client.dispatch_ui_action(endpoint, req).await,
+        }
+    }
+
+    pub async fn upload_file_path(
+        &self,
+        path: &Path,
+        scope_id: &str,
+        name: &str,
+        mime_type: &str,
+    ) -> Result<AttachmentRef, ClientError> {
+        match self {
+            Self::InProcess { kernel } => {
+                let req = ImportPathReq {
+                    session_id: String::new(),
+                    scope_id: scope_id.to_owned(),
+                    path: path.to_string_lossy().into_owned(),
+                };
+                let input =
+                    Payload::json(&req).map_err(|err| ClientError::Decode(err.to_string()))?;
+                let payload = kernel
+                    .call_service(services::FILE_STORE, "import_path", input)
+                    .await
+                    .map_err(|err| ClientError::Kernel(err.to_string()))?;
+                payload
+                    .parse_json::<AttachmentRef>()
+                    .map_err(|err| ClientError::Decode(err.to_string()))
+            }
+            Self::Remote { client, endpoint } => {
+                let bytes = tokio::fs::read(path)
+                    .await
+                    .map_err(|err| ClientError::Network(err.to_string()))?;
+                client
+                    .upload_file(
+                        endpoint,
+                        FileUpload {
+                            scope_id,
+                            name,
+                            mime_type,
+                            bytes,
+                        },
+                    )
+                    .await
+            }
+        }
+    }
+
+    pub async fn upload_file_bytes(
+        &self,
+        file: FileUpload<'_>,
+    ) -> Result<AttachmentRef, ClientError> {
+        match self {
+            Self::InProcess { kernel } => {
+                let req = PutFileReq {
+                    scope_id: file.scope_id.to_owned(),
+                    name: file.name.to_owned(),
+                    mime_type: file.mime_type.to_owned(),
+                    bytes_base64: Some(BASE64.encode(&file.bytes)),
+                    staged_name: None,
+                };
+                let input =
+                    Payload::json(&req).map_err(|err| ClientError::Decode(err.to_string()))?;
+                let payload = kernel
+                    .call_service(services::FILE_STORE, "put", input)
+                    .await
+                    .map_err(|err| ClientError::Kernel(err.to_string()))?;
+                payload
+                    .parse_json::<AttachmentRef>()
+                    .map_err(|err| ClientError::Decode(err.to_string()))
+            }
+            Self::Remote { client, endpoint } => client.upload_file(endpoint, file).await,
         }
     }
 }

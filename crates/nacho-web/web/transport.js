@@ -6,6 +6,7 @@ import { icon } from "./icons.js";
  * @typedef {import("./types.js").UiSnapshot} UiSnapshot
  * @typedef {import("./types.js").UiActionReq} UiActionReq
  * @typedef {import("./types.js").UiActionRes} UiActionRes
+ * @typedef {import("./types.js").AttachmentRef} AttachmentRef
  *
  * @typedef {{
  *   routeLabel?: string,
@@ -19,6 +20,8 @@ import { icon } from "./icons.js";
  * @typedef {Object} HostTransport
  * @property {() => Promise<UiSnapshot>} fetchSnapshot
  * @property {(req: UiActionReq) => Promise<UiActionRes>} dispatchAction
+ * @property {(path: string, init?: RequestInit) => Promise<Response>} fetchFile
+ * @property {(file: File, scopeId: string) => Promise<AttachmentRef>} uploadFile
  * @property {(onEvent: () => void, onStatus: (s: RouteStatus) => void) => () => void} subscribe
  * @property {(path: string) => string} assetUrl
  * @property {() => AuthState} authState
@@ -262,6 +265,58 @@ export class DirectTransport {
    */
   async dispatchAction(req) {
     return /** @type {UiActionRes} */ (await this.#request("POST", "ui/action", req));
+  }
+
+  /**
+   * @param {string} path
+   * @param {RequestInit} [init]
+   * @returns {Promise<Response>}
+   */
+  async fetchFile(path, init = {}) {
+    const headers = new Headers(init.headers);
+    if (this.#token) headers.set("authorization", `Bearer ${this.#token}`);
+    const response = await this.#fetch(new URL(path.replace(/^\/+/, ""), this.#base), {
+      ...init,
+      headers,
+      cache: init.cache ?? "no-store",
+    });
+    if (response.status === 401) {
+      this.#rejected = this.#token !== "";
+      this.#auth = "unauthenticated";
+      this.#closeSocket();
+      throw new TransportError("This host needs an access token.", 401);
+    }
+    return response;
+  }
+
+  /**
+   * @param {File} file
+   * @param {string} scopeId
+   * @returns {Promise<AttachmentRef>}
+   */
+  async uploadFile(file, scopeId) {
+    const headers = this.#headers();
+    headers["x-file-name"] = encodeURIComponent(file.name || "file");
+    headers["x-scope-id"] = scopeId;
+    headers["content-type"] = file.type || "application/octet-stream";
+    const response = await this.#fetch(new URL("files", this.#base), {
+      method: "POST",
+      headers,
+      cache: "no-store",
+      body: file,
+    });
+    if (response.status === 401) {
+      this.#rejected = this.#token !== "";
+      this.#auth = "unauthenticated";
+      this.#closeSocket();
+      throw new TransportError("This host needs an access token.", 401);
+    }
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      throw new TransportError(detail.trim() || `The host answered ${response.status}.`, response.status);
+    }
+    this.#auth = "ready";
+    return /** @type {AttachmentRef} */ (await response.json());
   }
 
   /**

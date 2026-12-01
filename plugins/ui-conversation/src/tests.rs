@@ -44,6 +44,7 @@ struct FakeHost {
     command_reply: Mutex<Option<Result<Value, HostError>>>,
     command_requests: Mutex<Vec<Value>>,
     command_list: Mutex<Value>,
+    resolved_files: Mutex<BTreeMap<String, Value>>,
 }
 
 impl FakeHost {
@@ -102,8 +103,19 @@ impl FakeHost {
                 .clone()
                 .ok_or_else(|| HostError::new("service_not_found", "devtools missing")),
             (services::BROWSER_AUTH, "open_url") => Ok(json!({ "opened": true })),
+            (services::FILE_STORE, "resolve_for_session") => self.resolve_file(&input),
             _ => Err(HostError::new("unknown", format!("unknown call {service}.{method}"))),
         }
+    }
+
+    fn resolve_file(&self, input: &Value) -> Result<Value, HostError> {
+        let id = input.get("id").and_then(Value::as_str).unwrap_or_default();
+        self.resolved_files
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+            .ok_or_else(|| HostError::new("not_found", format!("missing file {id}")))
     }
 
     fn steer_runtime(&self, input: Value) -> Result<Value, HostError> {
@@ -535,6 +547,7 @@ fn kernel() -> Value {
     })
 }
 
+mod attachments;
 mod commands;
 mod suggest;
 

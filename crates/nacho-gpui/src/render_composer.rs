@@ -12,7 +12,10 @@ use nacho_contracts::ui::UiNode;
 
 use crate::app::{ComposerSpec, NachoApp};
 use crate::assets::resolve_icon_path;
-use crate::media::{PendingImage, TokenImageMeta, render_composer_tray, render_inline_token_chip};
+use crate::media::{
+    PendingImage, TokenImageMeta, render_composer_file_tray, render_composer_tray,
+    render_inline_token_chip,
+};
 use crate::theme::NachoPalette;
 use crate::ui_renderer::{RenderCtx, render_children};
 
@@ -24,6 +27,7 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
         plugin_id,
         action_id,
         supports_attachments,
+        attachment_scope,
         attachment_hint,
         bottom_left,
         bottom_right,
@@ -32,50 +36,91 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
     else {
         return div().into_any_element();
     };
-    let spec = ComposerSpec {
-        field_id,
-        placeholder,
-        service,
-        plugin_id,
-        action_id,
-    };
-    if rctx.app.composer_supports_attachments.get(field_id) != Some(supports_attachments) {
-        rctx.app
-            .composer_supports_attachments
-            .insert(field_id.clone(), *supports_attachments);
-    }
+    let spec = ComposerSpec { field_id, placeholder, service, plugin_id, action_id };
+    let scope = attachment_scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    sync_composer_modes(rctx.app, field_id, *supports_attachments, scope);
     rctx.app.sync_composer_suggest(field_id, suggest);
     let state = rctx.app.ensure_composer(&spec, rctx.window, rctx.cx);
     let focused = state.focus_handle(rctx.cx).is_focused(rctx.window);
     let palette = rctx.palette;
-    let pending = rctx
-        .app
-        .composer_attachments
-        .get(field_id)
-        .filter(|items| !items.is_empty())
-        .cloned()
-        .unwrap_or_default();
+    let pending = rctx.app.composer_attachments.get(field_id).cloned().unwrap_or_default();
     let mut left_nodes = vec![render_attach_button(
         rctx,
         field_id,
-        *supports_attachments,
+        scope.is_some() || *supports_attachments,
+        scope,
         attachment_hint.as_deref(),
     )];
     left_nodes.extend(render_children(rctx, bottom_left, path, "cl"));
     let right_nodes = render_children(rctx, bottom_right, path, "cr");
 
-    let mut box_el = composer_shell(focused, field_id, palette, rctx.cx);
-    if !pending.is_empty() {
-        box_el = box_el.child(render_composer_tray(rctx, field_id, &pending));
-        if !*supports_attachments {
-            box_el = box_el.child(render_vision_warning(attachment_hint.as_deref(), palette));
-        }
-    }
-    box_el = box_el.child(render_composer_textarea(rctx, &state, field_id, &pending));
+    let mut box_el = attach_composer_tray(
+        rctx,
+        composer_shell(focused, field_id, palette, rctx.cx),
+        field_id,
+        scope.is_some(),
+        (*supports_attachments, attachment_hint.as_deref(), &pending),
+    )
+    .child(render_composer_textarea(rctx, &state, field_id, &pending));
     if !left_nodes.is_empty() || !right_nodes.is_empty() {
         box_el = box_el.child(render_composer_footer(left_nodes, right_nodes));
     }
     crate::suggest::wrap_composer(rctx, field_id, box_el)
+}
+
+fn attach_composer_tray(
+    rctx: &mut RenderCtx<'_, '_>,
+    mut box_el: gpui::Div,
+    field_id: &str,
+    scoped: bool,
+    legacy: (bool, Option<&str>, &[PendingImage]),
+) -> gpui::Div {
+    if scoped {
+        let pending_files = rctx
+            .app
+            .composer_files
+            .get(field_id)
+            .cloned()
+            .unwrap_or_default();
+        if !pending_files.is_empty() {
+            box_el = box_el.child(render_composer_file_tray(rctx, field_id, &pending_files));
+        }
+        return box_el;
+    }
+    let (supports_attachments, attachment_hint, pending) = legacy;
+    if !pending.is_empty() {
+        box_el = box_el.child(render_composer_tray(rctx, field_id, pending));
+        if !supports_attachments {
+            box_el = box_el.child(render_vision_warning(attachment_hint, rctx.palette));
+        }
+    }
+    box_el
+}
+
+fn sync_composer_modes(
+    app: &mut NachoApp,
+    field_id: &str,
+    supports_attachments: bool,
+    scope: Option<&str>,
+) {
+    if app.composer_supports_attachments.get(field_id) != Some(&supports_attachments) {
+        app.composer_supports_attachments
+            .insert(field_id.to_owned(), supports_attachments);
+    }
+    match scope {
+        Some(scope_id) => {
+            if app.composer_scopes.get(field_id).map(String::as_str) != Some(scope_id) {
+                app.composer_scopes
+                    .insert(field_id.to_owned(), scope_id.to_owned());
+            }
+        }
+        None => {
+            app.composer_scopes.remove(field_id);
+        }
+    }
 }
 
 fn composer_shell(
@@ -108,7 +153,11 @@ fn composer_shell(
         .pb_2p5()
         .gap_3()
         .on_drop::<ExternalPaths>(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
-            this.attach_image_paths(&drop_fid, &paths.0, window, cx);
+            if let Some(scope_id) = this.composer_scopes.get(&drop_fid).cloned() {
+                this.attach_scoped_paths(&drop_fid, &scope_id, &paths.0, cx);
+            } else {
+                this.attach_image_paths(&drop_fid, &paths.0, window, cx);
+            }
         }))
 }
 
@@ -161,10 +210,12 @@ fn render_attach_button(
     rctx: &mut RenderCtx<'_, '_>,
     field_id: &str,
     enabled: bool,
+    scope: Option<&str>,
     hint: Option<&str>,
 ) -> AnyElement {
     let palette = rctx.palette;
     let fid = field_id.to_owned();
+    let scope_owned = scope.map(str::to_owned);
     let hover_group = SharedString::from(format!("attach-btn-{field_id}"));
     let icon = div()
         .flex()
@@ -183,7 +234,10 @@ fn render_attach_button(
         .justify_center()
         .flex_shrink_0()
         .child(icon);
-    if let Some(tip) = hint.filter(|t| !t.trim().is_empty()) {
+    let effective_tip = hint
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| scope.map(|_| "Attach files"));
+    if let Some(tip) = effective_tip {
         let tip_text = tip.to_owned();
         btn = btn.tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx));
     }
@@ -198,7 +252,11 @@ fn render_attach_button(
         })
         .on_click(rctx.cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
-            this.prompt_attach_images(fid.clone(), window, cx);
+            if let Some(scope_id) = scope_owned.clone() {
+                this.prompt_attach_files(fid.clone(), scope_id, window, cx);
+            } else {
+                this.prompt_attach_images(fid.clone(), window, cx);
+            }
         }))
         .into_any_element()
 }

@@ -151,10 +151,26 @@ fn is_drawer_open(drawer: &str) -> bool {
     !drawer.is_empty() && drawer != "closed"
 }
 
-pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
-    let studio = state::load(host).await?;
+struct StageInputs {
+    sessions: Vec<SessionMeta>,
+    runtimes: runtime::RuntimeView,
+    providers: providers::ProvidersView,
+    projects: ProjectsView,
+    slash: Vec<nacho_contracts::ui::SuggestGroup>,
+    loaded_events: LoadedEvents,
+    running: bool,
+    has_file_store: bool,
+}
+
+async fn load_stage_inputs<H: Host>(
+    host: &H,
+    studio: &StudioState,
+) -> Result<StageInputs, HostError> {
     let sid = studio.selected_session_id.as_deref();
-    let (((sessions, runtimes), (providers, (projects, slash))), (loaded_events, running)) = join2(
+    let (
+        ((sessions, runtimes), (providers, (projects, slash))),
+        ((loaded_events, running), has_file_store),
+    ) = join2(
         join2(
             join2(load_sessions(host), runtime::view(host, sid)),
             join2(
@@ -162,13 +178,31 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
                 join2(projects::load(host), suggest::command_suggestions(host)),
             ),
         ),
-        join2(load_events(host, &studio), turn_running(host, sid)),
+        join2(
+            join2(load_events(host, studio), turn_running(host, sid)),
+            file_store_active(host),
+        ),
     )
     .await;
-    let loaded_events = loaded_events?;
-    let (stream_draft, exec_draft) = load_live_drafts(host, &studio, running).await;
-    let has_messages = loaded_events.has_events() || stream_draft.is_some();
-    let (files, git) = load_thread_extras(host, &studio, &projects, has_messages).await?;
+    Ok(StageInputs {
+        sessions,
+        runtimes,
+        providers,
+        projects,
+        slash,
+        loaded_events: loaded_events?,
+        running,
+        has_file_store,
+    })
+}
+
+pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
+    let studio = state::load(host).await?;
+    let sid = studio.selected_session_id.as_deref();
+    let inputs = load_stage_inputs(host, &studio).await?;
+    let (stream_draft, exec_draft) = load_live_drafts(host, &studio, inputs.running).await;
+    let has_messages = inputs.loaded_events.has_events() || stream_draft.is_some();
+    let (files, git) = load_thread_extras(host, &studio, &inputs.projects, has_messages).await?;
     let (header_extra, composer_top) = join2(
         shell_slot(host, "header_extra"),
         shell_slot(host, "composer_top"),
@@ -179,9 +213,17 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     } else {
         Vec::new()
     };
-    let title = thread_title(&studio, &sessions);
-    let parent_link = subagent_parent(&studio, &sessions);
-    let composer = ComposerData::new(&runtimes, &providers, &projects, &slash, running);
+    let title = thread_title(&studio, &inputs.sessions);
+    let parent_link = subagent_parent(&studio, &inputs.sessions);
+    let attachment_scope = inputs.has_file_store.then(|| sid.unwrap_or("default"));
+    let composer = ComposerData {
+        runtimes: &inputs.runtimes,
+        providers: &inputs.providers,
+        projects: &inputs.projects,
+        suggest: &inputs.slash,
+        running: inputs.running,
+        attachment_scope,
+    };
     let mut main = Vec::new();
     if let Some(message) = &studio.status_banner {
         main.push(banner_row(message));
@@ -189,10 +231,10 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     if !has_messages {
         main.push(hero(composer));
     } else {
-        let event_nodes = loaded_events.into_nodes(&files);
+        let event_nodes = inputs.loaded_events.into_nodes(&files);
         main.push(stream(
             event_nodes,
-            running,
+            inputs.running,
             stream_draft.as_deref(),
             exec_draft.as_ref(),
         ));
@@ -201,8 +243,8 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let top = header(HeaderData {
         title: &title,
         parent: parent_link.as_ref(),
-        active: &runtimes.active,
-        project: projects.active.as_ref(),
+        active: &inputs.runtimes.active,
+        project: inputs.projects.active.as_ref(),
         git: &git,
         studio: &studio,
         has_messages,
@@ -264,6 +306,31 @@ fn stage_body(main: Vec<UiNode>, drawer_nodes: Vec<UiNode>) -> UiNode {
         },
         cols,
     )
+}
+
+async fn file_store_active<H: Host>(host: &H) -> bool {
+    let Ok(value) = host
+        .call(services::KERNEL_CONTROL, "status", Value::Null)
+        .await
+    else {
+        return false;
+    };
+    value
+        .get("plugins")
+        .and_then(Value::as_array)
+        .is_some_and(|plugins| {
+            plugins.iter().any(|plugin| {
+                plugin.get("state").and_then(Value::as_str) == Some("Active")
+                    && plugin
+                        .get("provides")
+                        .and_then(Value::as_array)
+                        .is_some_and(|provides| {
+                            provides
+                                .iter()
+                                .any(|svc| svc.as_str() == Some(services::FILE_STORE))
+                        })
+            })
+        })
 }
 
 async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {

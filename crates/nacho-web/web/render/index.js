@@ -14,6 +14,7 @@ import { renderComposer } from "./composer.js";
  * @typedef {import("../types.js").UiNode} UiNode
  * @typedef {import("../types.js").UiActionReq} UiActionReq
  * @typedef {import("../types.js").DropdownNode} DropdownNode
+ * @typedef {import("../types.js").AttachmentRef} AttachmentRef
  * @typedef {import("../state.js").ClientState} ClientState
  * @typedef {import("../state.js").LightboxEntry} LightboxEntry
  * @typedef {import("../mobile.js").Viewport} Viewport
@@ -30,6 +31,8 @@ import { renderComposer } from "./composer.js";
  *   inDrawer: boolean,
  *   portalDropdown: DropdownNode | null,
  *   dispatch: (req: UiActionReq) => Promise<void>,
+ *   fetchFile: (path: string, init?: RequestInit) => Promise<Response>,
+ *   uploadFile: (file: File, scopeId: string) => Promise<AttachmentRef>,
  *   assetUrl: (path: string) => string,
  *   requestRender: () => void,
  *   copyText: (text: string) => void,

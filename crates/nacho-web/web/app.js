@@ -114,6 +114,8 @@ export function boot(transport, options = {}) {
     inDrawer: false,
     portalDropdown: null,
     dispatch: (req) => dispatch(req),
+    fetchFile: (path, init) => transport.fetchFile(path, init),
+    uploadFile: (file, scopeId) => transport.uploadFile(file, scopeId),
     assetUrl: (path) => transport.assetUrl(path),
     requestRender: () => schedule(true),
     copyText: (text) => {

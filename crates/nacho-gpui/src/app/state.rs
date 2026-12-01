@@ -8,11 +8,15 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::text::TextViewState;
+use nacho_contracts::file_store::{AttachmentRef, MAX_FILE_BYTES};
 use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::ui::{DropdownItem, UiActionReq};
 use serde_json::{Map, Value, json};
 
-use crate::media::{self, LightboxEntry, LightboxState, MAX_ATTACHMENTS_PER_MESSAGE, PendingImage};
+use crate::client::FileUpload;
+use crate::media::{
+    self, LightboxEntry, LightboxState, MAX_ATTACHMENTS_PER_MESSAGE, PendingFile, PendingImage,
+};
 
 use super::{
     CachedTextView, ComposerSpec, ContextMenuState, NachoApp, TextInputSpec,
@@ -47,6 +51,7 @@ impl NachoApp {
                 });
             }
             self.composer_attachments.remove(field_id);
+            self.composer_files.remove(field_id);
         }
     }
 
@@ -58,6 +63,24 @@ impl NachoApp {
             }
         }
         out
+    }
+
+    pub fn collect_composer_files(&self, field_ids: &[String]) -> Vec<AttachmentRef> {
+        let mut out = Vec::new();
+        for field_id in field_ids {
+            if let Some(items) = self.composer_files.get(field_id) {
+                out.extend(items.iter().filter_map(|item| item.attachment.clone()));
+            }
+        }
+        out
+    }
+
+    pub fn composer_has_uploading_files(&self, field_ids: &[String]) -> bool {
+        field_ids.iter().any(|field_id| {
+            self.composer_files
+                .get(field_id)
+                .is_some_and(|items| items.iter().any(|item| item.uploading))
+        })
     }
 
     pub fn composer_allows_images(&self, field_ids: &[String]) -> bool {
@@ -105,6 +128,9 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(scope_id) = self.composer_scopes.get(field_id).cloned() {
+            return self.handle_scoped_paste(field_id, &scope_id, clipboard, cx);
+        }
         let mut consumed = false;
         for entry in clipboard.entries() {
             match entry {
@@ -124,6 +150,253 @@ impl NachoApp {
             }
         }
         consumed
+    }
+
+    fn handle_scoped_paste(
+        &mut self,
+        field_id: &str,
+        scope_id: &str,
+        clipboard: &ClipboardItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut consumed = false;
+        for entry in clipboard.entries() {
+            match entry {
+                ClipboardEntry::Image(source) => {
+                    if self.attach_scoped_clipboard_image(field_id, scope_id, source, cx) {
+                        consumed = true;
+                    }
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    if self.attach_scoped_paths(field_id, scope_id, &paths.0, cx) > 0 {
+                        consumed = true;
+                    }
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        consumed
+    }
+
+    fn next_file_local_id(&mut self) -> String {
+        let seq = self.next_attachment_id;
+        self.next_attachment_id = self.next_attachment_id.wrapping_add(1);
+        format!("file_{seq}")
+    }
+
+    pub fn attach_scoped_paths(
+        &mut self,
+        field_id: &str,
+        scope_id: &str,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let Some(transport) = self.transport.clone() else {
+            return 0;
+        };
+        let mut attached = 0;
+        for path in paths {
+            let current_len = self.composer_files.get(field_id).map_or(0, Vec::len);
+            if current_len >= MAX_ATTACHMENTS_PER_MESSAGE {
+                break;
+            }
+            let Ok(meta) = std::fs::metadata(path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_FILE_BYTES {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map_or_else(|| "file".to_owned(), str::to_owned);
+            let mime_type = media::mime_from_path(path).to_owned();
+            let preview = media::preview_image_from_path(path);
+            let local_id = self.next_file_local_id();
+            self.push_pending_file(
+                field_id,
+                PendingFile {
+                    local_id: local_id.clone(),
+                    name: name.clone(),
+                    mime_type: mime_type.clone(),
+                    size_bytes: meta.len(),
+                    uploading: true,
+                    attachment: None,
+                    preview,
+                },
+            );
+            self.spawn_path_upload(
+                transport.clone(),
+                field_id.to_owned(),
+                local_id,
+                (path.clone(), scope_id.to_owned(), name, mime_type),
+                cx,
+            );
+            attached += 1;
+        }
+        if attached > 0 {
+            cx.notify();
+        }
+        attached
+    }
+
+    fn attach_scoped_clipboard_image(
+        &mut self,
+        field_id: &str,
+        scope_id: &str,
+        source: &Image,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(transport) = self.transport.clone() else {
+            return false;
+        };
+        let current_len = self.composer_files.get(field_id).map_or(0, Vec::len);
+        if current_len >= MAX_ATTACHMENTS_PER_MESSAGE {
+            return false;
+        }
+        let Some((name, mime, bytes)) = media::clipboard_image_parts(source) else {
+            return false;
+        };
+        let local_id = self.next_file_local_id();
+        self.push_pending_file(
+            field_id,
+            PendingFile {
+                local_id: local_id.clone(),
+                name: name.clone(),
+                mime_type: mime.to_owned(),
+                size_bytes: bytes.len() as u64,
+                uploading: true,
+                attachment: None,
+                preview: Some(Arc::new(source.clone())),
+            },
+        );
+        self.spawn_bytes_upload(
+            transport,
+            field_id.to_owned(),
+            local_id,
+            (scope_id.to_owned(), name, mime.to_owned(), bytes),
+            cx,
+        );
+        cx.notify();
+        true
+    }
+
+    fn push_pending_file(&mut self, field_id: &str, entry: PendingFile) {
+        self.composer_files
+            .entry(field_id.to_owned())
+            .or_default()
+            .push(entry);
+    }
+
+    fn spawn_path_upload(
+        &self,
+        transport: Arc<crate::transport::UiTransport>,
+        field_id: String,
+        local_id: String,
+        target: (PathBuf, String, String, String),
+        cx: &mut Context<Self>,
+    ) {
+        let runtime = self.runtime.clone();
+        let (path, scope_id, name, mime_type) = target;
+        let handle = runtime.spawn(async move {
+            transport
+                .upload_file_path(&path, &scope_id, &name, &mime_type)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await.ok().and_then(Result::ok);
+            let _ = this.update(cx, |this, cx| {
+                this.finish_file_upload(&field_id, &local_id, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_bytes_upload(
+        &self,
+        transport: Arc<crate::transport::UiTransport>,
+        field_id: String,
+        local_id: String,
+        target: (String, String, String, Vec<u8>),
+        cx: &mut Context<Self>,
+    ) {
+        let runtime = self.runtime.clone();
+        let (scope_id, name, mime_type, bytes) = target;
+        let handle = runtime.spawn(async move {
+            transport
+                .upload_file_bytes(FileUpload {
+                    scope_id: &scope_id,
+                    name: &name,
+                    mime_type: &mime_type,
+                    bytes,
+                })
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = handle.await.ok().and_then(Result::ok);
+            let _ = this.update(cx, |this, cx| {
+                this.finish_file_upload(&field_id, &local_id, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_file_upload(
+        &mut self,
+        field_id: &str,
+        local_id: &str,
+        uploaded: Option<AttachmentRef>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(items) = self.composer_files.get_mut(field_id) {
+            if let Some(att) = uploaded {
+                if let Some(entry) = items.iter_mut().find(|item| item.local_id == local_id) {
+                    entry.uploading = false;
+                    entry.name = att.name.clone();
+                    entry.mime_type = att.mime_type.clone();
+                    entry.size_bytes = att.size_bytes;
+                    entry.attachment = Some(att);
+                }
+            } else {
+                items.retain(|item| item.local_id != local_id);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn prompt_attach_files(
+        &mut self,
+        field_id: String,
+        scope_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.attach_scoped_paths(&field_id, &scope_id, &paths, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn remove_composer_file(
+        &mut self,
+        field_id: &str,
+        local_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(items) = self.composer_files.get_mut(field_id) {
+            items.retain(|item| item.local_id != local_id);
+        }
+        cx.notify();
     }
 
     pub fn attach_image_paths(
@@ -630,26 +903,16 @@ impl NachoApp {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 let text = entity.read(cx).value().trim().to_owned();
                 let ids = [field_id.clone()];
-                let images = this.collect_composer_images(&ids);
-                if text.is_empty() && images.is_empty() {
+                let Some(payload) = this.build_composer_submit_payload(&ids, text, window, cx)
+                else {
                     return;
-                }
-                if images.is_empty() || this.composer_allows_images(&ids) {
-                    this.clear_composer_fields(&ids, window, cx);
-                }
-                let mut payload = Map::new();
-                payload.insert("text".to_owned(), Value::String(text));
-                if !images.is_empty()
-                    && let Ok(val) = serde_json::to_value(&images)
-                {
-                    payload.insert("images".to_owned(), val);
-                }
+                };
                 let req = UiActionReq {
                     surface_id: field_id.clone(),
                     plugin_id: plugin_id.clone(),
                     service: service.clone(),
                     action_id: action_id.clone(),
-                    payload: Value::Object(payload),
+                    payload,
                 };
                 this.dispatch_ui_action(req, cx);
             }
@@ -659,6 +922,51 @@ impl NachoApp {
         self.composers
             .insert(spec.field_id.to_owned(), state.clone());
         state
+    }
+
+    fn build_composer_submit_payload(
+        &mut self,
+        ids: &[String],
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Value> {
+        let scoped = ids
+            .first()
+            .is_some_and(|id| self.composer_scopes.contains_key(id));
+        if scoped {
+            if self.composer_has_uploading_files(ids) {
+                return None;
+            }
+            let attachments = self.collect_composer_files(ids);
+            if text.is_empty() && attachments.is_empty() {
+                return None;
+            }
+            self.clear_composer_fields(ids, window, cx);
+            let mut payload = Map::new();
+            payload.insert("text".to_owned(), Value::String(text));
+            if !attachments.is_empty()
+                && let Ok(val) = serde_json::to_value(&attachments)
+            {
+                payload.insert("attachments".to_owned(), val);
+            }
+            return Some(Value::Object(payload));
+        }
+        let images = self.collect_composer_images(ids);
+        if text.is_empty() && images.is_empty() {
+            return None;
+        }
+        if images.is_empty() || self.composer_allows_images(ids) {
+            self.clear_composer_fields(ids, window, cx);
+        }
+        let mut payload = Map::new();
+        payload.insert("text".to_owned(), Value::String(text));
+        if !images.is_empty()
+            && let Ok(val) = serde_json::to_value(&images)
+        {
+            payload.insert("images".to_owned(), val);
+        }
+        Some(Value::Object(payload))
     }
 
 }

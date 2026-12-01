@@ -1,4 +1,5 @@
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, SteerReq, SteerRes, TurnRes};
+use nacho_contracts::file_store::AttachmentRef;
 use nacho_contracts::llm::ImageAttachment;
 use nacho_contracts::runtime::SetThreadRuntimeReq;
 use nacho_contracts::services;
@@ -14,23 +15,25 @@ use crate::providers;
 use crate::runtime;
 use crate::state::{self, StudioState};
 
+use super::attachments;
 use super::commands::{self, SlashOutcome};
 use super::{done, failed, failure, field, update};
 
 pub(super) async fn send_prompt<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let prompt = prompt_text(payload).unwrap_or_default();
     let images = prompt_images(payload);
-    if prompt.is_empty() && images.is_empty() {
+    let files = attachments::prompt_attachments(payload);
+    if prompt.is_empty() && images.is_empty() && files.is_empty() {
         return Ok(failed("empty prompt".to_owned()));
     }
-    run_prompt(host, &prompt, images).await
+    run_prompt(host, &prompt, images, files).await
 }
 
 pub(super) async fn quick_prompt<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
     let Some(prompt) = state::payload_string(payload, "prompt") else {
         return Ok(failed("missing prompt".to_owned()));
     };
-    run_prompt(host, &prompt, Vec::new()).await
+    run_prompt(host, &prompt, Vec::new(), Vec::new()).await
 }
 
 fn prompt_images(payload: &Value) -> Vec<ImageAttachment> {
@@ -55,7 +58,8 @@ fn prompt_text(payload: &Value) -> Option<String> {
 async fn run_prompt<H: Host>(
     host: &H,
     prompt: &str,
-    images: Vec<ImageAttachment>,
+    mut images: Vec<ImageAttachment>,
+    files: Vec<AttachmentRef>,
 ) -> Result<UiActionRes, HostError> {
     let resolved = providers::resolve(host).await;
     if !resolved.ready {
@@ -72,9 +76,13 @@ async fn run_prompt<H: Host>(
     if let Some(session_id) = studio.selected_session_id.clone()
         && is_turn_running(host, &session_id).await
     {
-        return steer_running_turn(host, &mut studio, session_id, prompt, images).await;
+        let (suffix, extra_images) =
+            attachments::prepare(host, &session_id, &files, resolved.supports_vision).await;
+        images.extend(extra_images);
+        let combined = attachments::append_suffix(prompt, &suffix);
+        return steer_running_turn(host, &mut studio, session_id, &combined, images).await;
     }
-    let seed = title_seed(prompt, &images);
+    let seed = title_seed(prompt, &images, &files);
     let session_id = prepare_session(host, &mut studio, &seed).await?;
     let effective_prompt = match commands::run(host, &session_id, prompt).await {
         SlashOutcome::Send(text) => text,
@@ -85,12 +93,16 @@ async fn run_prompt<H: Host>(
             return finish_handled_command(host, &mut studio, session_id, banner).await;
         }
     };
+    let (suffix, extra_images) =
+        attachments::prepare(host, &session_id, &files, resolved.supports_vision).await;
+    images.extend(extra_images);
+    let final_prompt = attachments::append_suffix(&effective_prompt, &suffix);
     studio.status_banner = None;
     state::save(host, &studio).await?;
     state::emit_updated(host).await?;
     let request = RunTurnReq {
         session_id,
-        prompt: effective_prompt,
+        prompt: final_prompt,
         images,
         model_config: resolved.config,
         max_steps: 200,
@@ -101,13 +113,16 @@ async fn run_prompt<H: Host>(
     finish_turn_dispatch(host, &mut studio, &request).await
 }
 
-fn title_seed(prompt: &str, images: &[ImageAttachment]) -> String {
+fn title_seed(prompt: &str, images: &[ImageAttachment], files: &[AttachmentRef]) -> String {
     if !prompt.is_empty() {
         return prompt.to_owned();
     }
-    images
+    if let Some(img) = images.first() {
+        return format!("Image: {}", img.name);
+    }
+    files
         .first()
-        .map(|img| format!("Image: {}", img.name))
+        .map(|file| format!("File: {}", file.name))
         .unwrap_or_else(|| "Image".to_owned())
 }
 

@@ -372,18 +372,30 @@ fn render_circle_action(
             .active(move |s| s.bg(bg).opacity(0.88))
             .on_click(rctx.cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                let mut req = base_req.clone();
-                if !field_ids.is_empty() {
-                    let images = this.collect_composer_images(&field_ids);
-                    req.payload = inject_fields(this, &req.payload, &field_ids, cx);
-                    if images.is_empty() || this.composer_allows_images(&field_ids) {
-                        this.clear_composer_fields(&field_ids, window, cx);
-                    }
-                }
-                this.dispatch_ui_action(req, cx);
+                dispatch_circle_action(this, base_req.clone(), &field_ids, window, cx);
             }));
     }
     el.into_any_element()
+}
+
+fn dispatch_circle_action(
+    app: &mut NachoApp,
+    mut req: UiActionReq,
+    field_ids: &[String],
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<NachoApp>,
+) {
+    if !field_ids.is_empty() {
+        if app.composer_has_uploading_files(field_ids) {
+            return;
+        }
+        let images = app.collect_composer_images(field_ids);
+        req.payload = inject_fields(app, &req.payload, field_ids, cx);
+        if images.is_empty() || app.composer_allows_images(field_ids) {
+            app.clear_composer_fields(field_ids, window, cx);
+        }
+    }
+    app.dispatch_ui_action(req, cx);
 }
 
 fn inject_fields(
@@ -394,6 +406,7 @@ fn inject_fields(
 ) -> Value {
     let fields = app.collect_field_values(field_ids, cx);
     let images = app.collect_composer_images(field_ids);
+    let attachments = app.collect_composer_files(field_ids);
     let mut merged = match base_payload {
         Value::Object(map) => map.clone(),
         _ => serde_json::Map::new(),
@@ -403,6 +416,11 @@ fn inject_fields(
         && let Ok(val) = serde_json::to_value(&images)
     {
         merged.insert("images".to_owned(), val);
+    }
+    if !attachments.is_empty()
+        && let Ok(val) = serde_json::to_value(&attachments)
+    {
+        merged.insert("attachments".to_owned(), val);
     }
     Value::Object(merged)
 }
