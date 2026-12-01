@@ -4,6 +4,7 @@ pub mod capabilities;
 pub mod remote_http;
 pub mod server;
 pub mod wasm;
+mod web;
 
 pub use acp_stdio::{ACP_PROTOCOL_VERSION, serve_stdio, serve_stdio_lines};
 pub use auth::{AuthDecision, RequestAuthorizer, StaticTokenAuthorizer};
