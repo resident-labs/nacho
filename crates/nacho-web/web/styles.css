@@ -176,6 +176,25 @@ button {
   border: 0 solid var(--n-bdc, var(--nacho-border));
 }
 
+.n-abs-passthrough {
+  pointer-events: none;
+}
+
+.n-abs-passthrough .n-btn:not(:disabled),
+.n-abs-passthrough .n-click,
+.n-abs-passthrough .n-li,
+.n-abs-passthrough .n-switch,
+.n-abs-passthrough .n-coll-head,
+.n-abs-passthrough .n-dd-trigger,
+.n-abs-passthrough .n-dd-profile,
+.n-abs-passthrough .n-dd-profile-compact,
+.n-abs-passthrough .n-input,
+.n-abs-passthrough .n-composer,
+.n-abs-passthrough a,
+.n-abs-passthrough [draggable="true"] {
+  pointer-events: auto;
+}
+
 .n-v {
   flex-direction: column;
 }
@@ -249,7 +268,7 @@ button {
   -webkit-touch-callout: none;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-click:hover {
     background-color: var(--nacho-hover);
     border-color: var(--nacho-border);
@@ -265,7 +284,7 @@ button {
   border-color: var(--nacho-border-strong);
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-box.n-hbg:hover {
     background-color: var(--n-hover-bg);
   }
@@ -471,7 +490,7 @@ button {
   height: 1px;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-split:not(.n-split-stacked) > .n-split-handle:hover {
     background: var(--nacho-accent-soft);
   }
@@ -710,7 +729,7 @@ button {
   overflow-wrap: anywhere;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-link:hover {
     text-decoration-color: currentColor;
   }
@@ -855,7 +874,7 @@ button {
   transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-code-head:has(.n-code-lang:empty) .n-code-copy {
     opacity: 0;
   }
@@ -1190,7 +1209,7 @@ button {
   object-fit: cover;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-thumb:hover {
     border-color: var(--nacho-border-strong);
   }
@@ -1295,7 +1314,7 @@ button {
   color: var(--nacho-accent-ink);
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-btn-primary:hover,
   .n-btn-circle-send:hover {
     background: var(--nacho-accent-hover);
@@ -1429,7 +1448,7 @@ button {
   color: var(--nacho-text);
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-li:hover {
     background: var(--nacho-card);
   }
@@ -1548,6 +1567,16 @@ button {
   transform: translateX(12px);
 }
 
+@media (any-hover: hover), not all and (pointer: coarse) {
+  .n-switch:hover .n-switch-track {
+    background: color-mix(in srgb, var(--nacho-border-strong) 82%, var(--nacho-text));
+  }
+
+  .n-switch.is-on:hover .n-switch-track {
+    background: var(--nacho-accent-hover);
+  }
+}
+
 @media (pointer: coarse) {
   .n-switch {
     min-height: 36px;
@@ -1593,7 +1622,7 @@ button {
   transition: color 0.12s ease;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-coll-head:hover {
     background: var(--nacho-hover);
   }
@@ -1655,7 +1684,7 @@ button {
   transition: border-color 0.12s ease;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-input:hover {
     border-color: var(--nacho-border-strong);
   }
@@ -1707,7 +1736,7 @@ button {
   cursor: pointer;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-input-reveal:hover {
     background: var(--nacho-hover);
     color: var(--nacho-text);
@@ -1738,7 +1767,7 @@ button {
   transition: border-color 0.12s ease, box-shadow 0.12s ease;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-composer:hover {
     border-color: var(--nacho-border-strong);
   }
@@ -1814,7 +1843,7 @@ button {
   transition: border-color 0.12s ease;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-tray-thumb:hover {
     border-color: var(--nacho-border-strong);
   }
@@ -1854,7 +1883,7 @@ button {
   cursor: pointer;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-tray-remove:hover {
     border-color: rgba(255, 255, 255, 0.44);
     background: rgba(0, 0, 0, 0.91);
@@ -1921,7 +1950,7 @@ button {
   background: var(--nacho-hover);
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-dd-trigger.is-secondary:hover {
     border-color: var(--nacho-border-strong);
     background: var(--nacho-hover);
@@ -1996,7 +2025,7 @@ button {
   background: var(--nacho-hover);
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-dd-profile:hover {
     border-color: var(--nacho-border);
     background: var(--nacho-hover);
@@ -2221,7 +2250,7 @@ button {
   box-shadow: inset 0 0 0 1px var(--nacho-border);
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-menu-item:hover {
     background: var(--nacho-hover);
   }
@@ -2326,7 +2355,7 @@ button {
   fill: currentColor;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-menu-pin:hover {
     background: var(--nacho-pressed);
     color: var(--nacho-warning);
@@ -2418,7 +2447,7 @@ button {
   background: var(--nacho-accent);
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-rail-tab:hover {
     background: var(--nacho-hover);
     color: var(--nacho-text);
@@ -2502,7 +2531,7 @@ button {
   pointer-events: none;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-menu-side-item:hover {
     background: var(--nacho-hover);
   }
@@ -2585,7 +2614,7 @@ button {
   cursor: pointer;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-ctx-item:hover {
     background: var(--nacho-hover);
   }
@@ -2698,7 +2727,7 @@ button {
   transition: background-color 0.12s ease, border-color 0.12s ease;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-lightbox-btn:hover {
     border-color: rgba(255, 255, 255, 0.4);
     background: rgba(34, 34, 42, 0.91);
@@ -2841,7 +2870,7 @@ button {
   cursor: pointer;
 }
 
-@media (hover: hover) {
+@media (any-hover: hover), not all and (pointer: coarse) {
   .n-status-retry:hover {
     background: var(--nacho-accent-soft);
   }

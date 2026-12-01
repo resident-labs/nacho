@@ -103,7 +103,7 @@ test("theme: patches derive dependent colors like the desktop renderer", () => {
   assert.equal(light.canvas, LIGHT.canvas);
   assert.equal(light.borderStrong, shiftLightness("#DDDDDD", -0.08));
   assert.equal(light.pressed, shiftLightness("#EEEEEE", -0.04));
-  assert.equal(light.accentHover, "#112233");
+  assert.equal(light.accentHover, shiftLightness("#112233", 0.05));
   assert.equal(light.accentSoft, "rgba(17, 34, 51, 0.14)");
   assert.equal(light.dangerBg, "rgba(255, 0, 0, 0.14)");
   assert.equal(light.radius, 6);
@@ -169,12 +169,11 @@ test("layout: side panels become drawers only on narrow screens", () => {
 });
 
 test("layout: centered boxes wrap their row and center their text", () => {
-  const ctx = /** @type {any} */ ({ hoverGroups: new Set() });
   const options = { clipWhenSized: false };
-  assert.ok(boxStyle({ axis: "horizontal", justify: "center" }, ctx, options).classes.includes("n-h-center"));
-  assert.ok(!boxStyle({ axis: "horizontal", justify: "center", full_height: true }, ctx, options).classes.includes("n-h-center"));
-  assert.ok(boxStyle({ axis: "vertical", align: "center" }, ctx, options).classes.includes("n-v-center"));
-  assert.ok(!boxStyle({ axis: "horizontal", align: "center" }, ctx, options).classes.includes("n-v-center"));
+  assert.ok(boxStyle({ axis: "horizontal", justify: "center" }, options).classes.includes("n-h-center"));
+  assert.ok(!boxStyle({ axis: "horizontal", justify: "center", full_height: true }, options).classes.includes("n-h-center"));
+  assert.ok(boxStyle({ axis: "vertical", align: "center" }, options).classes.includes("n-v-center"));
+  assert.ok(!boxStyle({ axis: "horizontal", align: "center" }, options).classes.includes("n-v-center"));
 });
 
 test("layout: split ratio clamps and grid collapse", () => {

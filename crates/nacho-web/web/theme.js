@@ -173,7 +173,7 @@ export function applyThemePatch(patch, base = DARK) {
   if (accent) {
     out.accent = accent;
     out.accentSoft = withAlpha(accent, 0.14);
-    out.accentHover = accent;
+    out.accentHover = shiftLightness(accent, 0.05);
   }
   for (const [key, fg, bg] of /** @type {const} */ ([
     ["success", "successFg", "successBg"],
