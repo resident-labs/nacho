@@ -133,10 +133,11 @@ impl NachoApp {
             }
             return;
         }
-        if matches!(
-            req.action_id.as_str(),
-            "send_prompt" | "send_quick_prompt" | "select_session" | "new_thread"
-        ) {
+        if self
+            .composer_submits
+            .iter()
+            .any(|(service, action_id)| *service == req.service && *action_id == req.action_id)
+        {
             self.arm_chat_follow();
         }
         let Some(transport) = self.transport.as_ref().map(Arc::clone) else {

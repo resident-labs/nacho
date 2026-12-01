@@ -163,6 +163,9 @@ pub fn sync_virtual_scrolls(
     for (id, next_data) in next_map {
         if let Some(entry) = entries.get_mut(&id) {
             let item_outcome = sync_single_list_state(&entry.data, &next_data, &entry.state);
+            if item_outcome == VirtualSyncOutcome::Reset {
+                apply_follow_mode(&entry.state, next_data.metrics.mode);
+            }
             if item_outcome != VirtualSyncOutcome::Unchanged {
                 if entry.data.rows.len() != next_data.rows.len() {
                     entry.near_start_fired = false;
@@ -753,5 +756,30 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(entries.contains_key("tickets-list"));
         assert_eq!(entries["tickets-list"].state.item_count(), 2);
+    }
+
+    #[test]
+    fn a_tail_list_replaced_by_other_rows_follows_the_tail_again() {
+        let mut entries = HashMap::new();
+        let mut first = sample_virtual_scroll(
+            "chat-scroll",
+            ScrollMode::VirtualizedTail,
+            vec![markdown_box("a1"), markdown_box("a2")],
+        );
+        sync_virtual_scrolls(&mut entries, take_virtual_scrolls(&mut first));
+        entries["chat-scroll"]
+            .state
+            .scroll_to(gpui::ListOffset::default());
+        assert!(!entries["chat-scroll"].state.is_following_tail());
+
+        let mut other = sample_virtual_scroll(
+            "chat-scroll",
+            ScrollMode::VirtualizedTail,
+            vec![markdown_box("b1")],
+        );
+        let outcome = sync_virtual_scrolls(&mut entries, take_virtual_scrolls(&mut other));
+        assert_eq!(outcome, VirtualSyncOutcome::Reset);
+        assert!(entries["chat-scroll"].state.is_following_tail());
+        assert_eq!(entries["chat-scroll"].state.logical_scroll_top().item_ix, 1);
     }
 }

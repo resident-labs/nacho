@@ -624,6 +624,8 @@ impl NachoApp {
         let service = spec.service.to_owned();
         let plugin_id = spec.plugin_id.to_owned();
         let action_id = spec.action_id.to_owned();
+        self.composer_submits
+            .insert((service.clone(), action_id.clone()));
         cx.subscribe_in(&state, window, move |this, entity, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 let text = entity.read(cx).value().trim().to_owned();
