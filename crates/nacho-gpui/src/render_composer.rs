@@ -27,6 +27,7 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
         attachment_hint,
         bottom_left,
         bottom_right,
+        suggest,
     } = node
     else {
         return div().into_any_element();
@@ -43,6 +44,7 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
             .composer_supports_attachments
             .insert(field_id.clone(), *supports_attachments);
     }
+    rctx.app.sync_composer_suggest(field_id, suggest);
     let state = rctx.app.ensure_composer(&spec, rctx.window, rctx.cx);
     let focused = state.focus_handle(rctx.cx).is_focused(rctx.window);
     let palette = rctx.palette;
@@ -73,7 +75,7 @@ pub fn render_composer(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) 
     if !left_nodes.is_empty() || !right_nodes.is_empty() {
         box_el = box_el.child(render_composer_footer(left_nodes, right_nodes));
     }
-    box_el.into_any_element()
+    crate::suggest::wrap_composer(rctx, field_id, box_el)
 }
 
 fn composer_shell(

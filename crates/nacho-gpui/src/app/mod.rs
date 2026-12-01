@@ -15,13 +15,14 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputState, TextareaState};
 use gpui_component::text::{TextViewState, TextViewStyle};
 use gpui_component::{Disableable as _, Sizable as _, Size, h_flex, v_flex};
-use nacho_contracts::ui::{DropdownItem, UiNode, UiSnapshot};
+use nacho_contracts::ui::{DropdownItem, SuggestGroup, UiNode, UiSnapshot};
 use tokio::sync::{mpsc, watch};
 
 use crate::client::{DEFAULT_LOCAL_RPC_URL, EndpointKind, NachoClient};
 use crate::media::{self, LightboxState, PendingImage};
 use crate::render_chat_list::VirtualScrollEntry;
 use crate::render_content::{build_markdown_style, escape_plain_html};
+use crate::suggest::SuggestPopup;
 use crate::theme::{NachoPalette, NachoThemeMode};
 use crate::transport::{LaunchMode, RefreshSignal, UiTransport};
 use crate::ui_renderer::render_ui_root;
@@ -125,6 +126,8 @@ pub struct NachoApp {
     pub composer_attachments: HashMap<String, Vec<PendingImage>>,
     pub composer_supports_attachments: HashMap<String, bool>,
     pub composer_submits: HashSet<(String, String)>,
+    pub composer_suggest: HashMap<String, Vec<SuggestGroup>>,
+    pub suggest_popup: Option<SuggestPopup>,
     pub image_cache: HashMap<String, Arc<Image>>,
     pub remote_images: crate::remote_image::RemoteImageCache,
     pub lightbox: Option<LightboxState>,
@@ -186,6 +189,8 @@ impl NachoApp {
             composer_attachments: HashMap::new(),
             composer_supports_attachments: HashMap::new(),
             composer_submits: HashSet::new(),
+            composer_suggest: HashMap::new(),
+            suggest_popup: None,
             image_cache: HashMap::new(),
             remote_images: crate::remote_image::RemoteImageCache::new(),
             lightbox: None,

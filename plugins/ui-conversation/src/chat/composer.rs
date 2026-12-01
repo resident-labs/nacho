@@ -2,7 +2,7 @@ use nacho_contracts::llm::ReasoningEffort;
 use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, DropdownItem, DropdownPin, DropdownSidePanel, Justify, MenuDivider,
-    MenuPlacement, NodeStyle, TextSize, UiNode, UiTone,
+    MenuPlacement, NodeStyle, SuggestGroup, TextSize, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -12,7 +12,13 @@ use crate::projects::ProjectsView;
 use crate::providers::{self, ProvidersView};
 use crate::runtime::{self, RuntimeView};
 
-pub(super) fn hero(runtimes: &RuntimeView, providers: &ProvidersView, projects: &ProjectsView) -> UiNode {
+pub(super) fn hero(composer: ComposerData<'_>) -> UiNode {
+    let ComposerData {
+        runtimes,
+        providers,
+        projects,
+        ..
+    } = composer;
     let headline = match &projects.active {
         Some(project) => format!("What should we build in {}?", project.name),
         None => "What should we build?".to_owned(),
@@ -33,10 +39,8 @@ pub(super) fn hero(runtimes: &RuntimeView, providers: &ProvidersView, projects: 
         ],
     );
     let surface = composer_surface(ComposerData {
-        runtimes,
-        providers,
-        projects,
         running: false,
+        ..composer
     });
     let columns = vec![heading, surface, starters()];
     let inner = nodes::centered(720, 18, columns);
@@ -69,11 +73,31 @@ fn hero_subtitle(
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct ComposerData<'a> {
     pub(super) runtimes: &'a RuntimeView,
     pub(super) providers: &'a ProvidersView,
     pub(super) projects: &'a ProjectsView,
+    pub(super) suggest: &'a [SuggestGroup],
     pub(super) running: bool,
+}
+
+impl<'a> ComposerData<'a> {
+    pub(super) fn new(
+        runtimes: &'a RuntimeView,
+        providers: &'a ProvidersView,
+        projects: &'a ProjectsView,
+        suggest: &'a [SuggestGroup],
+        running: bool,
+    ) -> Self {
+        Self {
+            runtimes,
+            providers,
+            projects,
+            suggest,
+            running,
+        }
+    }
 }
 
 pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
@@ -101,6 +125,7 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         attachment_hint,
         bottom_left: composer_left(data.providers),
         bottom_right: composer_right(data.running),
+        suggest: data.suggest.to_vec(),
     };
     let strip = context_strip(data.runtimes, data.providers, data.projects);
     nodes::boxed(

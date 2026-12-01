@@ -1,4 +1,5 @@
 mod composer;
+mod suggest;
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -21,8 +22,8 @@ use crate::events;
 use crate::host::{Host, HostError, call_json, join2};
 use crate::nodes::{self, Action};
 use crate::projects::{self, ProjectsView};
-use crate::providers::{self, ProvidersView};
-use crate::runtime::{self, RuntimeView};
+use crate::providers;
+use crate::runtime;
 use crate::state::{self, StudioState};
 
 pub(crate) use self::composer::{model_choice_items, reasoning_side_panel};
@@ -153,12 +154,12 @@ fn is_drawer_open(drawer: &str) -> bool {
 pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     let studio = state::load(host).await?;
     let sid = studio.selected_session_id.as_deref();
-    let (((sessions, runtimes), (providers, projects)), (loaded_events, running)) = join2(
+    let (((sessions, runtimes), (providers, (projects, slash))), (loaded_events, running)) = join2(
         join2(
             join2(load_sessions(host), runtime::view(host, sid)),
             join2(
                 providers::load(host, &studio.selected_provider_id),
-                projects::load(host),
+                join2(projects::load(host), suggest::command_suggestions(host)),
             ),
         ),
         join2(load_events(host, &studio), turn_running(host, sid)),
@@ -180,12 +181,13 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
     };
     let title = thread_title(&studio, &sessions);
     let parent_link = subagent_parent(&studio, &sessions);
+    let composer = ComposerData::new(&runtimes, &providers, &projects, &slash, running);
     let mut main = Vec::new();
     if let Some(message) = &studio.status_banner {
         main.push(banner_row(message));
     }
     if !has_messages {
-        main.push(hero(&runtimes, &providers, &projects));
+        main.push(hero(composer));
     } else {
         let event_nodes = loaded_events.into_nodes(&files);
         main.push(stream(
@@ -194,7 +196,7 @@ pub(crate) async fn stage<H: Host>(host: &H) -> Result<UiNode, HostError> {
             stream_draft.as_deref(),
             exec_draft.as_ref(),
         ));
-        main.push(dock(&runtimes, &providers, &projects, running, composer_top));
+        main.push(dock(composer, composer_top));
     }
     let top = header(HeaderData {
         title: &title,
@@ -719,19 +721,8 @@ fn running_row(streaming: bool, exec_streaming: bool) -> UiNode {
     }
 }
 
-fn dock(
-    runtimes: &RuntimeView,
-    providers: &ProvidersView,
-    projects: &ProjectsView,
-    running: bool,
-    composer_top: Vec<UiNode>,
-) -> UiNode {
-    let surface = composer_surface(ComposerData {
-        runtimes,
-        providers,
-        projects,
-        running,
-    });
+fn dock(composer: ComposerData<'_>, composer_top: Vec<UiNode>) -> UiNode {
+    let surface = composer_surface(composer);
     let mut children = composer_top;
     children.push(surface);
     let inner = nodes::centered(736, 8, children);

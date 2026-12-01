@@ -1,8 +1,10 @@
 mod nodes;
 mod style;
+mod suggest;
 
 pub use nodes::*;
 pub use style::*;
+pub use suggest::*;
 
 use serde::{Deserialize, Serialize};
 

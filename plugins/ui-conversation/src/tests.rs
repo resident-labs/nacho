@@ -43,6 +43,7 @@ struct FakeHost {
     remote_running: Mutex<Vec<String>>,
     command_reply: Mutex<Option<Result<Value, HostError>>>,
     command_requests: Mutex<Vec<Value>>,
+    command_list: Mutex<Value>,
 }
 
 impl FakeHost {
@@ -87,6 +88,7 @@ impl FakeHost {
                 self.remote_turn_status(input)
             }
             (services::COMMANDS, "run") => self.run_command(input),
+            (services::COMMANDS, "list") => Ok(self.command_list()),
             (services::LOOP, m) => self.handle_loop(m, input),
             ("service.ui.shell", m) => self.handle_shell(m, input),
             (services::PLUGIN_REPOS, "get_state") => {
@@ -135,6 +137,13 @@ impl FakeHost {
             }
             _ => Err(HostError::new("unknown", format!("loop.{method}"))),
         }
+    }
+
+    fn command_list(&self) -> Value {
+        self.command_list
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     fn run_command(&self, input: Value) -> Result<Value, HostError> {
@@ -527,6 +536,7 @@ fn kernel() -> Value {
 }
 
 mod commands;
+mod suggest;
 
 #[test]
 fn plugins_page_exposes_all_plugins_uniformly_with_controls() {

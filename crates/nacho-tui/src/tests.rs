@@ -187,6 +187,7 @@ fn composer_typing_and_enter_dispatches_fields_and_clears() {
                 field_ids: vec!["prompt".to_owned()],
                 disabled: false,
             }],
+            suggest: Vec::new(),
         }),
         ..UiSnapshot::default()
     };
