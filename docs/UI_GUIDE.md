@@ -112,6 +112,7 @@ Every `UiNode` uses `#[serde(tag = "type", rename_all = "snake_case")]`:
 - `collapsible`: `{ "type": "collapsible", "id": "...", "title": "Details", "subtitle": null, "trailing": "ok", "icon": "terminal", "tone": "default", "default_open": false, "children": [] }`
 - `text_input`: `{ "type": "text_input", "field_id": "my_field", "placeholder": "Type...", "value": "", "masked": false, "service": "...", "plugin_id": "...", "submit_action": "submit" }`
 - `dropdown`: `{ "type": "dropdown", "id": "...", "label": "Pick", "variant": "secondary", "placement": "bottom", "items": [...] }`
+- `composer`: `{ "type": "composer", "field_id": "prompt", "placeholder": "Ask anything...", "service": "...", "plugin_id": "...", "action_id": "send_prompt", "supports_attachments": false, "bottom_left": [UiNode], "bottom_right": [UiNode], "suggest": [{ "trigger": "/", "items": [{ "label": "compact", "detail": "Compact the conversation", "insert": "/compact " }] }] }` — a multi-line field whose Enter dispatches `action_id` with `{ "text" }` (plus `"images"` when attached). Optional `suggest` offers a list for a trigger character as the user types: the renderer shows the items whose `label` starts with the typed word (at most 8) and replaces the word with `insert` on Enter, Tab or click (see `PLUGINS.md`, Offering Composer Suggestions).
 
 ### `NodeStyle` & Enum Values
 - `axis`: `"vertical"` (default) | `"horizontal"`
