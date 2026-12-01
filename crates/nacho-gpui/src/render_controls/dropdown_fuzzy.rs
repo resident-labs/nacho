@@ -6,18 +6,17 @@ use super::dropdown::DROPDOWN_SEARCH_THRESHOLD;
 pub(super) struct CustomDropdownSpec<'a> {
     pub(super) id: &'a str,
     pub(super) query: &'a str,
-    pub(super) allow_custom: bool,
     pub(super) custom_action: Option<&'a UiActionTarget>,
     pub(super) items: &'a [DropdownItem],
 }
 
 pub(super) fn is_dropdown_searchable(
     search: DropdownSearch,
-    allow_custom: bool,
+    has_custom_action: bool,
     item_count: usize,
 ) -> bool {
     matches!(search, DropdownSearch::Always)
-        || allow_custom
+        || has_custom_action
         || item_count > DROPDOWN_SEARCH_THRESHOLD
 }
 
@@ -51,9 +50,7 @@ pub(super) fn filter_dropdown_items<'a>(
 pub(super) fn custom_dropdown_option(
     spec: CustomDropdownSpec<'_>,
 ) -> Option<(String, UiActionReq)> {
-    if !spec.allow_custom {
-        return None;
-    }
+    let target = spec.custom_action?;
     let trimmed = spec.query.trim();
     if trimmed.is_empty() {
         return None;
@@ -62,8 +59,17 @@ pub(super) fn custom_dropdown_option(
     if item_has_exact_match(spec.items, &query_lower) {
         return None;
     }
-    let req = build_custom_action_req(spec.id, spec.custom_action, spec.items, trimmed)?;
-    Some((trimmed.to_owned(), req))
+    let payload = merge_custom_value(&target.payload, trimmed);
+    Some((
+        trimmed.to_owned(),
+        UiActionReq {
+            surface_id: spec.id.to_owned(),
+            plugin_id: target.plugin_id.clone(),
+            service: target.service.clone(),
+            action_id: target.action_id.clone(),
+            payload,
+        },
+    ))
 }
 
 fn filter_empty_query<'a>(
@@ -101,32 +107,6 @@ fn item_has_exact_match(items: &[DropdownItem], query_lower: &str) -> bool {
                 .subtitle
                 .as_deref()
                 .is_some_and(|s| s.trim().to_lowercase() == query_lower)
-    })
-}
-
-fn build_custom_action_req(
-    id: &str,
-    custom_action: Option<&UiActionTarget>,
-    items: &[DropdownItem],
-    value: &str,
-) -> Option<UiActionReq> {
-    if let Some(target) = custom_action {
-        let payload = merge_custom_value(&target.payload, value);
-        return Some(UiActionReq {
-            surface_id: id.to_owned(),
-            plugin_id: target.plugin_id.clone(),
-            service: target.service.clone(),
-            action_id: target.action_id.clone(),
-            payload,
-        });
-    }
-    let first = items.first()?;
-    Some(UiActionReq {
-        surface_id: id.to_owned(),
-        plugin_id: first.plugin_id.clone(),
-        service: first.service.clone(),
-        action_id: first.action_id.clone(),
-        payload: json!({ "value": value }),
     })
 }
 

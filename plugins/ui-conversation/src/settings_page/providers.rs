@@ -1,7 +1,7 @@
 use nacho_contracts::providers::ProviderPreset;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, DropdownItem, DropdownPin, Justify, MenuDivider,
-    NodeStyle, SurfaceBg, TextSize, UiNode, UiTone,
+    Align, Axis, BorderSide, ButtonVariant, DropdownItem, DropdownPin, DropdownSearch, Justify,
+    MenuDivider, NodeStyle, SurfaceBg, TextSize, UiActionTarget, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -543,6 +543,13 @@ fn model_field(view: &ProvidersView, provider: &ProviderPreset) -> UiNode {
         .collect();
     let picker = Dropdown::new("settings-model-dd", current)
         .variant(ButtonVariant::Secondary)
+        .search(DropdownSearch::Always)
+        .custom_action(UiActionTarget {
+            service: SERVICE.to_owned(),
+            plugin_id: ID.to_owned(),
+            action_id: "set_model".to_owned(),
+            payload: json!({ "provider_id": &provider.id }),
+        })
         .items(items)
         .side_panel(crate::chat::reasoning_side_panel(view))
         .build();

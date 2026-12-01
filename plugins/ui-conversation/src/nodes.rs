@@ -4,7 +4,7 @@ use std::hash::{Hash, Hasher};
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, ButtonVariant, DropdownItem,
     DropdownSearch, DropdownSidePanel, DropdownTriggerStyle, Justify, MenuPlacement, NodeStyle,
-    SurfaceBg, TextSize, UiNode, UiTone,
+    SurfaceBg, TextSize, UiActionTarget, UiNode, UiTone,
 };
 
 use crate::manifest::ID;
@@ -230,6 +230,8 @@ pub(crate) struct Dropdown {
     icon: Option<String>,
     variant: ButtonVariant,
     placement: MenuPlacement,
+    search: DropdownSearch,
+    custom_action: Option<UiActionTarget>,
     items: Vec<DropdownItem>,
     side_panel: Option<DropdownSidePanel>,
 }
@@ -242,6 +244,8 @@ impl Dropdown {
             icon: None,
             variant: ButtonVariant::Ghost,
             placement: MenuPlacement::Bottom,
+            search: DropdownSearch::Auto,
+            custom_action: None,
             items: Vec::new(),
             side_panel: None,
         }
@@ -259,6 +263,16 @@ impl Dropdown {
 
     pub(crate) fn placement(mut self, placement: MenuPlacement) -> Self {
         self.placement = placement;
+        self
+    }
+
+    pub(crate) fn search(mut self, search: DropdownSearch) -> Self {
+        self.search = search;
+        self
+    }
+
+    pub(crate) fn custom_action(mut self, target: UiActionTarget) -> Self {
+        self.custom_action = Some(target);
         self
     }
 
@@ -284,9 +298,8 @@ impl Dropdown {
             trigger_style: DropdownTriggerStyle::Default,
             placement: self.placement,
             menu_animation: Some(menu_slide_down()),
-            search: DropdownSearch::Auto,
-            allow_custom: false,
-            custom_action: None,
+            search: self.search,
+            custom_action: self.custom_action,
             items: self.items,
             side_panel: self.side_panel,
         }

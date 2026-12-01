@@ -810,7 +810,6 @@ fn profile_menu(
             live: false,
         }),
         search: DropdownSearch::Auto,
-        allow_custom: false,
         custom_action: None,
         items: profile_menu_items(
             studio,

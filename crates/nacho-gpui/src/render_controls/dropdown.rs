@@ -39,7 +39,7 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
         placement,
         trigger_style,
         search,
-        allow_custom,
+        custom_action,
         ..
     } = node
     else {
@@ -47,7 +47,7 @@ pub(super) fn render_dropdown(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path:
     };
     let full_width_profile =
         matches!(trigger_style, DropdownTriggerStyle::Profile) && !label.trim().is_empty();
-    let searchable = is_dropdown_searchable(*search, *allow_custom, items.len());
+    let searchable = is_dropdown_searchable(*search, custom_action.is_some(), items.len());
     let is_open = rctx.app.open_dropdown.as_deref() == Some(id.as_str());
     let trigger_bounds = rctx
         .window
@@ -427,7 +427,6 @@ struct DropdownMenuSpec<'a> {
     side_panel: Option<&'a DropdownSidePanel>,
     custom_action: Option<&'a UiActionTarget>,
     searchable: bool,
-    allow_custom: bool,
 }
 
 fn render_dropdown_menu(
@@ -441,7 +440,6 @@ fn render_dropdown_menu(
         id,
         variant,
         menu_animation,
-        allow_custom,
         custom_action,
         items,
         side_panel,
@@ -462,7 +460,6 @@ fn render_dropdown_menu(
             side_panel: side_panel.as_ref().filter(|panel| !panel.items.is_empty()),
             custom_action: custom_action.as_ref(),
             searchable,
-            allow_custom: *allow_custom,
         },
     );
     let menu = dropdown_menu_shell(
@@ -518,7 +515,6 @@ fn render_dropdown_menu_body(
     let custom_option = custom_dropdown_option(CustomDropdownSpec {
         id: spec.id,
         query: &query,
-        allow_custom: spec.allow_custom,
         custom_action: spec.custom_action,
         items: spec.items,
     });

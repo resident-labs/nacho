@@ -97,7 +97,7 @@ fn rail_and_side_widths_ignore_trigger_width() {
 }
 
 #[test]
-fn search_always_and_allow_custom_enable_search_on_short_lists() {
+fn search_always_and_custom_action_enable_search_on_short_lists() {
     assert!(!is_dropdown_searchable(DropdownSearch::Auto, false, 3));
     assert!(!is_dropdown_searchable(DropdownSearch::Auto, false, 8));
     assert!(is_dropdown_searchable(DropdownSearch::Auto, false, 9));
@@ -108,15 +108,15 @@ fn search_always_and_allow_custom_enable_search_on_short_lists() {
 #[test]
 fn fuzzy_ranking_prefers_exact_prefix_boundary_substring_then_tighter_subsequence() {
     let items = [
-        make_item("loose", "g_xxx_p_xxx_t"),
-        make_item("tight", "g_pt"),
-        make_item("sub", "mygptmodel"),
-        make_item("bound", "acme-gpt-4"),
-        make_item("prefix", "gpt-4o"),
-        make_item("exact", "gpt"),
+        make_item("loose", "m_xxx_o_xxx_d"),
+        make_item("tight", "m_od"),
+        make_item("sub", "mymodalpha"),
+        make_item("bound", "acme-mod-4"),
+        make_item("prefix", "mod-4x"),
+        make_item("exact", "mod"),
     ];
     let refs: Vec<&DropdownItem> = items.iter().collect();
-    let ids: Vec<&str> = filter_dropdown_items(&refs, "GPT", None, false)
+    let ids: Vec<&str> = filter_dropdown_items(&refs, "MOD", None, false)
         .into_iter()
         .map(|item| item.id.as_str())
         .collect();
@@ -209,8 +209,7 @@ fn custom_option_hides_when_disabled_empty_or_exact_match() {
         custom_dropdown_option(CustomDropdownSpec {
             id: "dd",
             query: "My-Custom",
-            allow_custom: false,
-            custom_action: Some(&target),
+            custom_action: None,
             items: &items,
         })
         .is_none()
@@ -219,7 +218,6 @@ fn custom_option_hides_when_disabled_empty_or_exact_match() {
         custom_dropdown_option(CustomDropdownSpec {
             id: "dd",
             query: "   ",
-            allow_custom: true,
             custom_action: Some(&target),
             items: &items,
         })
@@ -230,7 +228,6 @@ fn custom_option_hides_when_disabled_empty_or_exact_match() {
             custom_dropdown_option(CustomDropdownSpec {
                 id: "dd",
                 query: exact,
-                allow_custom: true,
                 custom_action: Some(&target),
                 items: &items,
             })
@@ -240,7 +237,7 @@ fn custom_option_hides_when_disabled_empty_or_exact_match() {
 }
 
 #[test]
-fn custom_option_merges_payload_and_falls_back_to_first_item() {
+fn custom_option_merges_payload_into_custom_action_even_on_empty_list() {
     let items = [make_item("m1", "Nova Pro")];
     let target = UiActionTarget {
         service: "service.custom".to_owned(),
@@ -252,7 +249,6 @@ fn custom_option_merges_payload_and_falls_back_to_first_item() {
     let (value, req) = custom_dropdown_option(CustomDropdownSpec {
         id: "dd",
         query: "  My-New-Model  ",
-        allow_custom: true,
         custom_action: Some(&target),
         items: &items,
     })
@@ -266,27 +262,16 @@ fn custom_option_merges_payload_and_falls_back_to_first_item() {
         json!({ "provider_id": "beta", "value": "My-New-Model" })
     );
 
-    let (_, fallback) = custom_dropdown_option(CustomDropdownSpec {
+    let (empty_val, empty_req) = custom_dropdown_option(CustomDropdownSpec {
         id: "dd",
-        query: "fallback-model",
-        allow_custom: true,
-        custom_action: None,
-        items: &items,
+        query: "custom-on-empty",
+        custom_action: Some(&target),
+        items: &[],
     })
-    .expect("fallback custom option should appear");
-    assert_eq!(fallback.service, "service.test");
-    assert_eq!(fallback.plugin_id, "plugin.test");
-    assert_eq!(fallback.action_id, "pick");
-    assert_eq!(fallback.payload, json!({ "value": "fallback-model" }));
-
-    assert!(
-        custom_dropdown_option(CustomDropdownSpec {
-            id: "dd",
-            query: "orphan",
-            allow_custom: true,
-            custom_action: None,
-            items: &[],
-        })
-        .is_none()
+    .expect("custom option should work with empty items");
+    assert_eq!(empty_val, "custom-on-empty");
+    assert_eq!(
+        empty_req.payload,
+        json!({ "provider_id": "beta", "value": "custom-on-empty" })
     );
 }

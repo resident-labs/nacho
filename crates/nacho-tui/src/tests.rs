@@ -226,7 +226,6 @@ fn sample_dropdown_snapshot() -> UiSnapshot {
             placement: MenuPlacement::Bottom,
             menu_animation: None,
             search: Default::default(),
-            allow_custom: false,
             custom_action: None,
             items: vec![DropdownItem {
                 id: "m1".to_owned(),
