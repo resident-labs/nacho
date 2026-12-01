@@ -58,7 +58,11 @@ tracing-subscriber = { workspace = true }
 wasmtime = { workspace = true }
 wasmtime-wasi = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
+nacho-file-store-local = { path = "../../plugins/file-store-local" }
 tokio-tungstenite = "0.30"
 
 [lints]
