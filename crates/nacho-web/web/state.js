@@ -17,6 +17,23 @@
  * @typedef {{ fieldId: string, token: SuggestToken, selected: number, dismissed: boolean, pressed: boolean }} SuggestPopup
  * @typedef {"left" | "inner" | "right"} DrawerSlot
  *
+ * @typedef {{ status: "loading" | "ready" | "error", blobUrl?: string }} CachedFileBlob
+ * @typedef {{
+ *   url: string,
+ *   kind: string,
+ *   status: "loading" | "ready" | "error" | "too-large" | "parse-failed",
+ *   blobUrl?: string,
+ *   text?: string,
+ *   truncated?: boolean,
+ *   buffer?: ArrayBuffer,
+ *   frameReady?: boolean,
+ *   frameRendered?: boolean,
+ *   renderId?: number,
+ *   zoom: number,
+ *   panX: number,
+ *   panY: number,
+ * }} FilePreviewState
+ *
  * @typedef {{
  *   fields: Map<string, FieldState>,
  *   revealed: Set<string>,
@@ -33,6 +50,8 @@
  *   drawer: DrawerSlot | null,
  *   attachments: Map<string, PendingImage[]>,
  *   files: Map<string, PendingFile[]>,
+ *   fileBlobCache: Map<string, CachedFileBlob>,
+ *   filePreviews: Map<string, FilePreviewState>,
  *   composerSupports: Map<string, boolean>,
  *   composerScopes: Map<string, string>,
  *   pendingToggles: Map<string, boolean>,
@@ -61,6 +80,8 @@ export function createClientState() {
     drawer: null,
     attachments: new Map(),
     files: new Map(),
+    fileBlobCache: new Map(),
+    filePreviews: new Map(),
     composerSupports: new Map(),
     composerScopes: new Map(),
     pendingToggles: new Map(),
