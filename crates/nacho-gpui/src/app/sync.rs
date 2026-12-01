@@ -164,8 +164,8 @@ impl NachoApp {
                     Err(err) => Err(err),
                 };
                 if suppresses_burst {
-                    let _ = notify_tx.send(RefreshSignal::ActionFinished);
                     action_in_flight.fetch_sub(1, Ordering::SeqCst);
+                    let _ = notify_tx.send(RefreshSignal::ActionFinished);
                 }
                 snap
             })
@@ -191,8 +191,9 @@ impl NachoApp {
         cx.spawn(async move |this, cx| {
             let min_gap = Duration::from_millis(24);
             let mut last_fetch: Option<Instant> = None;
+            let mut missed_event = false;
             while let Some(first) = notify_rx.recv().await {
-                let mut needs_refresh = first == RefreshSignal::Event;
+                let mut signals = vec![first];
                 if let Some(prev) = last_fetch {
                     let elapsed = prev.elapsed();
                     if elapsed < min_gap {
@@ -200,9 +201,10 @@ impl NachoApp {
                     }
                 }
                 while let Ok(sig) = notify_rx.try_recv() {
-                    needs_refresh = sig == RefreshSignal::Event;
+                    signals.push(sig);
                 }
-                if !needs_refresh || action_in_flight.load(Ordering::SeqCst) > 0 {
+                let in_flight = action_in_flight.load(Ordering::SeqCst) > 0;
+                if !wants_snapshot(&signals, in_flight, &mut missed_event) {
                     continue;
                 }
                 let Ok(transport) = this.read_with(cx, |this, _| this.transport.clone()) else {
@@ -476,3 +478,60 @@ async fn run_on_tokio<T: Send + 'static>(
         .unwrap_or_else(|_| Err(ClientError::Network("background task dropped".to_owned())))
 }
 
+fn wants_snapshot(signals: &[RefreshSignal], in_flight: bool, missed_event: &mut bool) -> bool {
+    let saw_event = signals.contains(&RefreshSignal::Event);
+    if in_flight {
+        *missed_event |= saw_event;
+        return false;
+    }
+    let finished = signals.contains(&RefreshSignal::ActionFinished);
+    let fetch = saw_event || (finished && *missed_event);
+    if fetch {
+        *missed_event = false;
+    }
+    fetch
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::wants_snapshot;
+    use crate::transport::RefreshSignal::{ActionFinished, Event};
+
+    #[test]
+    fn an_event_outside_an_action_fetches() {
+        let mut missed = false;
+        assert!(wants_snapshot(&[Event], false, &mut missed));
+        assert!(!missed);
+    }
+
+    #[test]
+    fn an_event_during_an_action_fetches_once_the_action_finishes() {
+        let mut missed = false;
+        assert!(!wants_snapshot(&[Event], true, &mut missed));
+        assert!(missed);
+        assert!(wants_snapshot(&[ActionFinished], false, &mut missed));
+        assert!(!missed);
+        assert!(!wants_snapshot(&[ActionFinished], false, &mut missed));
+    }
+
+    #[test]
+    fn an_event_queued_before_the_finish_is_not_dropped() {
+        let mut missed = false;
+        assert!(wants_snapshot(&[Event, ActionFinished], false, &mut missed));
+    }
+
+    #[test]
+    fn an_action_without_events_fetches_nothing_more() {
+        let mut missed = false;
+        assert!(!wants_snapshot(&[ActionFinished], false, &mut missed));
+    }
+
+    #[test]
+    fn a_missed_event_waits_for_the_last_action_in_flight() {
+        let mut missed = false;
+        assert!(!wants_snapshot(&[Event], true, &mut missed));
+        assert!(!wants_snapshot(&[ActionFinished], true, &mut missed));
+        assert!(missed);
+        assert!(wants_snapshot(&[ActionFinished], false, &mut missed));
+    }
+}
