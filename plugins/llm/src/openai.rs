@@ -58,7 +58,7 @@ fn check_status(response: &HttpResponse) -> Result<(), Fault> {
         return Ok(());
     }
     Err(Fault::new(
-        "http_status",
+        format!("http_{}", response.status),
         sse::extract_error_message(response.status, &response.body),
     ))
 }
