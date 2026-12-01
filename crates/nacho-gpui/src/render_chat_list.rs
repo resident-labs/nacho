@@ -357,6 +357,9 @@ fn ensure_virtual_entry<'a>(
             entry.state.scroll_to_end();
         }
     }
+    if entry.state.is_scrolled_to_end().is_none() {
+        fill_unmeasured_rows(&entry.state, entry.row_heights.get());
+    }
     entry
 }
 
