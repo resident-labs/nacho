@@ -610,9 +610,19 @@ button {
   margin-right: 2px;
 }
 
+.n-topbar > .n-drawer-toggle-inner {
+  margin-left: -2px;
+  margin-right: 2px;
+}
+
 .n-topbar > .n-drawer-toggle-right {
   margin-left: 2px;
   margin-right: -12px;
+}
+
+.n-topbar-split > .n-drawer-toggle-left + :not(.n-drawer-toggle),
+.n-topbar-split > .n-drawer-toggle-inner + :not(.n-drawer-toggle) {
+  margin-right: auto;
 }
 
 .n-drawer-fab {
@@ -622,6 +632,7 @@ button {
   right: 8px;
   z-index: 20;
   display: flex;
+  gap: 6px;
   pointer-events: none;
 }
 
