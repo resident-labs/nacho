@@ -247,7 +247,7 @@ fn surfaces_provider_http_errors() {
     let transport = FakeTransport::new(429, "rate limited");
     let bytes = serde_json::to_vec(&openai_request()).expect("encode");
     let error = block_on(api::handle(&transport, "complete", &bytes)).expect_err("must fail");
-    assert_eq!(error.code, "http_status");
+    assert_eq!(error.code, "http_429");
     assert!(error.message.contains("429"));
 }
 
