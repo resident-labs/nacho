@@ -314,6 +314,7 @@ export function boxStyle(input, ctx, options) {
   if (style.justify) {
     css["justify-content"] = { start: "flex-start", center: "center", end: "flex-end", between: "space-between" }[style.justify];
     if (style.justify === "center" && style.axis === "horizontal" && !style.full_height) classes.push("n-h-center");
+    if (style.justify === "between" && style.axis === "horizontal") classes.push("n-h-between");
   }
   if (style.center_x) {
     css["margin-left"] = "auto";
