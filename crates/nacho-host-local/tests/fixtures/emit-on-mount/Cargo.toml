@@ -1,0 +1,15 @@
+[package]
+name = "nacho-test-emit-on-mount"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Test fixture: a wasm plugin that emits an event to itself while it mounts."
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nacho-sdk = { path = "../../../../nacho-sdk" }
+
+[workspace]

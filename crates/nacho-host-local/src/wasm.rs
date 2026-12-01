@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, MutexGuard, PoisonError};
 
 use nacho_kernel::{
     BoxFuture, Context, InterceptOutcome, KernelError, Manifest, Payload, PluginInstance,
@@ -127,9 +128,62 @@ struct WasmRuntime {
     instance: bindings::Plugin,
 }
 
+impl WasmRuntime {
+    async fn deliver_event(&mut self, topic: &str, data: Payload) -> Result<(), KernelError> {
+        let res = self
+            .instance
+            .nacho_kernel_lifecycle()
+            .call_on_event(&mut self.store, topic, &payload_to_wit(data))
+            .await
+            .map_err(trap_to_kernel_err)?;
+        res.map_err(wit_to_kernel_err)
+    }
+}
+
+tokio::task_local! {
+    static HELD_BY_TASK: Vec<usize>;
+}
+
 pub struct WasmPluginInstance {
     manifest: Manifest,
     runtime: Mutex<WasmRuntime>,
+    reentrant_events: std::sync::Mutex<VecDeque<(String, Payload)>>,
+}
+
+impl WasmPluginInstance {
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    fn held_by_current_task(&self) -> bool {
+        HELD_BY_TASK
+            .try_with(|held| held.contains(&self.key()))
+            .unwrap_or(false)
+    }
+
+    fn hold<F: Future>(&self, call: F) -> impl Future<Output = F::Output> {
+        let mut held = HELD_BY_TASK.try_with(Clone::clone).unwrap_or_default();
+        held.push(self.key());
+        HELD_BY_TASK.scope(held, call)
+    }
+
+    fn reentrant_events(&self) -> MutexGuard<'_, VecDeque<(String, Payload)>> {
+        self.reentrant_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn deliver_reentrant_events(&self, rt: &mut WasmRuntime) {
+        loop {
+            let Some((topic, data)) = self.reentrant_events().pop_front() else {
+                return;
+            };
+            if let Err(err) = self.hold(rt.deliver_event(&topic, data)).await {
+                let plugin = &self.manifest.id;
+                warn!(%plugin, %topic, error = %err, "event subscriber returned error");
+            }
+        }
+    }
 }
 
 impl PluginInstance for WasmPluginInstance {
@@ -144,15 +198,23 @@ impl PluginInstance for WasmPluginInstance {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let mut rt = self.runtime.lock().await;
-            let WasmRuntime { store, instance } = &mut *rt;
-            store.data_mut().ctx = Some(ctx);
-            let res = instance
-                .nacho_kernel_lifecycle()
-                .call_mount(&mut *store, &payload_to_wit(config))
-                .await
-                .map_err(trap_to_kernel_err)?;
-            if let Err(err) = res {
-                store.data_mut().ctx = None;
+            rt.store.data_mut().ctx = Some(ctx);
+            let res = self
+                .hold(async {
+                    let WasmRuntime { store, instance } = &mut *rt;
+                    instance
+                        .nacho_kernel_lifecycle()
+                        .call_mount(&mut *store, &payload_to_wit(config))
+                        .await
+                })
+                .await;
+            let res = res.map_err(trap_to_kernel_err);
+            if !matches!(res, Ok(Ok(()))) {
+                self.reentrant_events().clear();
+            }
+            self.deliver_reentrant_events(&mut rt).await;
+            if let Err(err) = res? {
+                rt.store.data_mut().ctx = None;
                 return Err(wit_to_kernel_err(err));
             }
             Ok(())
@@ -162,13 +224,18 @@ impl PluginInstance for WasmPluginInstance {
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let mut rt = self.runtime.lock().await;
-            let WasmRuntime { store, instance } = &mut *rt;
-            let res = instance
-                .nacho_kernel_lifecycle()
-                .call_unmount(&mut *store)
-                .await
-                .map_err(trap_to_kernel_err)?;
-            store.data_mut().ctx = None;
+            let res = self
+                .hold(async {
+                    let WasmRuntime { store, instance } = &mut *rt;
+                    instance
+                        .nacho_kernel_lifecycle()
+                        .call_unmount(&mut *store)
+                        .await
+                })
+                .await;
+            self.deliver_reentrant_events(&mut rt).await;
+            let res = res.map_err(trap_to_kernel_err)?;
+            rt.store.data_mut().ctx = None;
             res.map_err(wit_to_kernel_err)
         })
     }
@@ -181,13 +248,19 @@ impl PluginInstance for WasmPluginInstance {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let mut rt = self.runtime.lock().await;
-            let WasmRuntime { store, instance } = &mut *rt;
-            let res = instance
-                .nacho_kernel_lifecycle()
-                .call_invoke_service(&mut *store, service, method, &payload_to_wit(input))
-                .await
-                .map_err(trap_to_kernel_err)?;
-            res.map(wit_to_payload).map_err(wit_to_kernel_err)
+            let res = self
+                .hold(async {
+                    let WasmRuntime { store, instance } = &mut *rt;
+                    instance
+                        .nacho_kernel_lifecycle()
+                        .call_invoke_service(&mut *store, service, method, &payload_to_wit(input))
+                        .await
+                })
+                .await;
+            self.deliver_reentrant_events(&mut rt).await;
+            res.map_err(trap_to_kernel_err)?
+                .map(wit_to_payload)
+                .map_err(wit_to_kernel_err)
         })
     }
 
@@ -197,14 +270,14 @@ impl PluginInstance for WasmPluginInstance {
         data: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            if self.held_by_current_task() {
+                self.reentrant_events().push_back((topic.to_owned(), data));
+                return Ok(());
+            }
             let mut rt = self.runtime.lock().await;
-            let WasmRuntime { store, instance } = &mut *rt;
-            let res = instance
-                .nacho_kernel_lifecycle()
-                .call_on_event(&mut *store, topic, &payload_to_wit(data))
-                .await
-                .map_err(trap_to_kernel_err)?;
-            res.map_err(wit_to_kernel_err)
+            let res = self.hold(rt.deliver_event(topic, data)).await;
+            self.deliver_reentrant_events(&mut rt).await;
+            res
         })
     }
 
@@ -215,17 +288,22 @@ impl PluginInstance for WasmPluginInstance {
     ) -> BoxFuture<'a, Result<InterceptOutcome, KernelError>> {
         Box::pin(async move {
             let mut rt = self.runtime.lock().await;
-            let WasmRuntime { store, instance } = &mut *rt;
-            let res = instance
-                .nacho_kernel_lifecycle()
-                .call_on_intercept(&mut *store, topic, &payload_to_wit(data))
-                .await
-                .map_err(trap_to_kernel_err)?;
-            res.map(|outcome| match outcome {
-                wit::InterceptOutcome::Pass(p) => InterceptOutcome::Pass(wit_to_payload(p)),
-                wit::InterceptOutcome::Halt(p) => InterceptOutcome::Halt(wit_to_payload(p)),
-            })
-            .map_err(wit_to_kernel_err)
+            let res = self
+                .hold(async {
+                    let WasmRuntime { store, instance } = &mut *rt;
+                    instance
+                        .nacho_kernel_lifecycle()
+                        .call_on_intercept(&mut *store, topic, &payload_to_wit(data))
+                        .await
+                })
+                .await;
+            self.deliver_reentrant_events(&mut rt).await;
+            res.map_err(trap_to_kernel_err)?
+                .map(|outcome| match outcome {
+                    wit::InterceptOutcome::Pass(p) => InterceptOutcome::Pass(wit_to_payload(p)),
+                    wit::InterceptOutcome::Halt(p) => InterceptOutcome::Halt(wit_to_payload(p)),
+                })
+                .map_err(wit_to_kernel_err)
         })
     }
 }
@@ -289,6 +367,7 @@ impl WasmtimeLoader {
         Ok(Arc::new(WasmPluginInstance {
             manifest,
             runtime: Mutex::new(WasmRuntime { store, instance }),
+            reentrant_events: std::sync::Mutex::default(),
         }))
     }
 }
@@ -335,6 +414,7 @@ impl PluginLoader for WasmtimeLoader {
                 Ok::<Arc<dyn PluginInstance>, KernelError>(Arc::new(WasmPluginInstance {
                     manifest,
                     runtime: Mutex::new(WasmRuntime { store, instance }),
+                    reentrant_events: std::sync::Mutex::default(),
                 }))
             })
         })?;
