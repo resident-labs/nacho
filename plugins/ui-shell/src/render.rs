@@ -22,6 +22,9 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
     let bar_nodes = extensions::render_slot(host, "status_bar")
         .await
         .unwrap_or_default();
+    let overlay_nodes = extensions::render_slot(host, "overlay")
+        .await
+        .unwrap_or_default();
     let mut stage_children = Vec::new();
     if let Some(main) = nodes::wrap_nodes(main_nodes) {
         stage_children.push(main);
@@ -34,6 +37,11 @@ pub(crate) async fn render<H: Host>(host: &H) -> Result<Value, HostError> {
         root_children.push(left);
     }
     root_children.push(nodes::stage(stage_children));
+    root_children.extend(
+        overlay_nodes
+            .into_iter()
+            .filter(|n| !matches!(n, UiNode::Spacer)),
+    );
     encode(&UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),

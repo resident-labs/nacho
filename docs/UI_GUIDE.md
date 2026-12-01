@@ -36,6 +36,7 @@ Nacho splits UI ownership into two clean layers:
 | `header_extra` | Inside chat top header bar, before right controls | Additive extension slot (zero-height when empty). |
 | `composer_top` | Directly above the chat composer card | Additive extension slot (zero-height when empty). |
 | `status_bar` | Thin bottom bar below main workspace | Additive extension slot (zero-height when empty). |
+| `overlay` | Root-level modal layer above any active view | Additive extension slot for standalone modal plugins (e.g. `nacho.media-viewer`). |
 
 **Tip:** To **add** a widget without touching existing panels, register on `service.ui.shell` using one of the additive slots (`header_extra`, `sidebar_top`, `sidebar_footer`, `composer_top`, `status_bar`) or register a custom view/settings section/drawer tab. To **replace** the entire UI, disable `nacho.ui.shell` (or out-prioritize it on `service.ui`).
 
@@ -103,6 +104,7 @@ Every `UiNode` uses `#[serde(tag = "type", rename_all = "snake_case")]`:
 - `spinner`: `{ "type": "spinner", "label": "Working...", "size": 18 }`
 - `avatar`: `{ "type": "avatar", "asset": "nacho-logo", "size": 20, "rounded": 6 }`
 - `image_gallery`: `{ "type": "image_gallery", "id": "...", "images": [...], "thumb_size": 72 }`
+- `file_preview`: `{ "type": "file_preview", "id": "...", "url": "/files/att_...", "name": "notes.md", "mime_type": "text/markdown", "size_bytes": 1024, "kind": "image"|"markdown"|"code"|"text"|"pdf"|"frame"|"file", "rendered": true, "preview_url": null }` — renders authenticated file previews: zoomable/pannable images, rendered or source markdown and code/text (256 KiB prefix via HTTP `Range`), PDFs with download fallback, sandboxed iframe previewers (`preview_url` + `postMessage` `ArrayBuffer` up to 25 MiB), and a download card fallback.
 
 ### Controls & Inputs
 - `action_button`: `{ "type": "action_button", "id": "my-btn", "label": "Run", "icon": "zap", "tooltip": "Click me", "variant": "secondary", "service": "service.my_plugin", "plugin_id": "community.my-plugin", "action_id": "click", "payload": {}, "field_ids": [] }`

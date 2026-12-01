@@ -26,6 +26,10 @@ fn default_split_ratio() -> u8 {
     50
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiNode {
@@ -370,6 +374,21 @@ pub enum UiNode {
         images: Vec<crate::llm::ImageAttachment>,
         #[serde(default)]
         thumb_size: Option<u16>,
+    },
+    FilePreview {
+        id: String,
+        url: String,
+        name: String,
+        #[serde(default)]
+        mime_type: String,
+        #[serde(default)]
+        size_bytes: u64,
+        #[serde(default)]
+        kind: String,
+        #[serde(default = "default_true")]
+        rendered: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preview_url: Option<String>,
     },
     KeyValue {
         key: String,

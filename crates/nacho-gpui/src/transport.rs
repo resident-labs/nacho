@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use nacho_contracts::file_store::{AttachmentRef, ImportPathReq, PutFileReq};
+use nacho_contracts::file_store::{
+    AttachmentRef, ImportPathReq, PutFileReq, ResolveLocalReq, ResolveLocalRes,
+};
 use nacho_contracts::services;
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSnapshot};
 use nacho_kernel::{Kernel, Payload};
@@ -130,6 +132,41 @@ impl UiTransport {
         }
     }
 
+    pub async fn fetch_file_bytes(
+        &self,
+        url: &str,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, ClientError> {
+        match self {
+            Self::InProcess { kernel } => {
+                let id = extract_file_id(url)
+                    .ok_or_else(|| ClientError::Decode("invalid file url".to_owned()))?;
+                let req = ResolveLocalReq { id: id.to_owned() };
+                let input =
+                    Payload::json(&req).map_err(|err| ClientError::Decode(err.to_string()))?;
+                let payload = kernel
+                    .call_service(services::FILE_STORE, "resolve_local", input)
+                    .await
+                    .map_err(|err| ClientError::Kernel(err.to_string()))?;
+                let resolved: ResolveLocalRes = payload
+                    .parse_json()
+                    .map_err(|err| ClientError::Decode(err.to_string()))?;
+                let mut bytes = tokio::fs::read(&resolved.host_path)
+                    .await
+                    .map_err(|err| ClientError::Network(err.to_string()))?;
+                if let Some(limit) = max_bytes
+                    && bytes.len() > limit
+                {
+                    bytes.truncate(limit);
+                }
+                Ok(bytes)
+            }
+            Self::Remote { client, endpoint } => {
+                client.fetch_file_bytes(endpoint, url, max_bytes).await
+            }
+        }
+    }
+
     pub async fn upload_file_path(
         &self,
         path: &Path,
@@ -199,6 +236,16 @@ impl UiTransport {
             Self::Remote { client, endpoint } => client.upload_file(endpoint, file).await,
         }
     }
+}
+
+fn extract_file_id(url: &str) -> Option<&str> {
+    let without_query = url.split('?').next()?;
+    let trimmed = without_query.trim_start_matches('/');
+    let rest = trimmed.strip_prefix("files/")?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    Some(rest)
 }
 
 pub async fn boot_in_process(

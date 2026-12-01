@@ -391,4 +391,60 @@ fn select_session_shows_it_in_chat_and_refuses_a_missing_id() {
     assert_eq!(host.studio()["selected_session_id"], "sess-9");
 }
 
+#[test]
+fn overlay_slot_omits_spacer_nodes() {
+    let host = FakeHost::default();
+    call_shell(
+        &host,
+        "register_slot_provider",
+        json!({
+            "id": "mv-overlay",
+            "plugin_id": "media-viewer",
+            "service": "service.media_viewer",
+            "slot": "overlay",
+            "priority": 100
+        }),
+    );
+    host.mock_render(
+        "service.media_viewer",
+        &UiSurface {
+            id: "mv-overlay".to_owned(),
+            plugin_id: "media-viewer".to_owned(),
+            service: "service.media_viewer".to_owned(),
+            priority: 100,
+            root: UiNode::Spacer,
+        },
+    );
+    let surface: UiSurface =
+        serde_json::from_value(call_shell(&host, "render_ui", Value::Null)).expect("surface");
+    let UiNode::Box { children, .. } = surface.root else {
+        panic!("expected root box");
+    };
+    assert_eq!(children.len(), 1);
+    assert!(!children.iter().any(|n| matches!(n, UiNode::Spacer)));
+
+    host.mock_render(
+        "service.media_viewer",
+        &UiSurface {
+            id: "mv-overlay".to_owned(),
+            plugin_id: "media-viewer".to_owned(),
+            service: "service.media_viewer".to_owned(),
+            priority: 100,
+            root: UiNode::Overlay {
+                id: "mv".to_owned(),
+                dim_backdrop: true,
+                dismiss: None,
+                children: Vec::new(),
+            },
+        },
+    );
+    let surface: UiSurface =
+        serde_json::from_value(call_shell(&host, "render_ui", Value::Null)).expect("surface");
+    let UiNode::Box { children, .. } = surface.root else {
+        panic!("expected root box");
+    };
+    assert_eq!(children.len(), 2);
+    assert!(matches!(children[1], UiNode::Overlay { .. }));
+}
+
 mod back;

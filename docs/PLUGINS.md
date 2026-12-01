@@ -146,6 +146,7 @@ All service keys are defined in `nacho_contracts::services`:
 | `service.shell_local` | `run`, `cancel` | Scoped local shell execution. |
 | `service.git_local` | `status`, `diff`, `worktree_add`, `worktree_remove` | Local git inspection & worktrees. |
 | `service.file_store` | `put`, `import_path`, `get_meta`, `resolve_local`, `resolve_for_session`, `read_bytes`, `delete` | Scoped file attachment storage backing `/files` HTTP upload and download routes (`nacho.file-store-local`). |
+| `service.media_viewer` | `open`, `close`, `select`, `toggle_source`, `register_previewer`, `unregister_plugin`, `render_ui`, `ui_action` | Standalone modal media viewer rendering `UiNode::FilePreview` in `ui-shell`'s `overlay` slot (`nacho.media-viewer`). |
 | `service.devtools` | `get_permissions`, `set_permission`, `reset_overrides`, `invoke_tool`, `ui_action` | Self-editing devtools & scoped agent permissions. |
 
 ---

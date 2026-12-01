@@ -68,7 +68,8 @@ pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> A
         | UiNode::KeyValue { .. }
         | UiNode::Progress { .. }
         | UiNode::Spinner { .. }
-        | UiNode::ImageGallery { .. } => render_content_node(rctx, node),
+        | UiNode::ImageGallery { .. }
+        | UiNode::FilePreview { .. } => render_content_node(rctx, node),
         UiNode::Dropdown { .. }
         | UiNode::Button { .. }
         | UiNode::ActionButton { .. }
