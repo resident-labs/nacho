@@ -13,6 +13,7 @@ pub struct RenderCtx<'a, 'b> {
     pub cx: &'a mut Context<'b, NachoApp>,
     pub palette: NachoPalette,
     pub suppress_animations: bool,
+    pub overlays: Option<Vec<AnyElement>>,
 }
 
 pub fn render_ui_root(
@@ -21,21 +22,23 @@ pub fn render_ui_root(
     palette: NachoPalette,
     window: &mut Window,
     cx: &mut Context<'_, NachoApp>,
-) -> AnyElement {
+) -> (AnyElement, Vec<AnyElement>) {
     let mut rctx = RenderCtx {
         app,
         window,
         cx,
         palette,
         suppress_animations: false,
+        overlays: Some(Vec::new()),
     };
-    div()
+    let content = div()
         .size_full()
         .overflow_hidden()
         .bg(palette.canvas)
         .text_color(palette.text)
         .child(render_node(&mut rctx, root, "root"))
-        .into_any_element()
+        .into_any_element();
+    (content, rctx.overlays.unwrap_or_default())
 }
 
 pub fn render_node(rctx: &mut RenderCtx<'_, '_>, node: &UiNode, path: &str) -> AnyElement {
