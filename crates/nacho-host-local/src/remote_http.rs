@@ -2,9 +2,8 @@ use std::collections::HashSet;
 use std::convert::Infallible;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, StatusCode, Uri, header};
-use axum::middleware::Next;
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -38,40 +37,6 @@ pub(crate) fn routes() -> Router<AppState> {
             "/sessions/{session_id}/service/{service}/{method}",
             post(call_service),
         )
-}
-
-pub(crate) async fn require_auth(
-    State(state): State<AppState>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let Some(expected) = state.token.as_deref() else {
-        return next.run(request).await;
-    };
-    if is_authorized(request.headers(), expected) {
-        next.run(request).await
-    } else {
-        (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" }))).into_response()
-    }
-}
-
-fn is_authorized(headers: &HeaderMap, expected: &str) -> bool {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|header| header.strip_prefix("Bearer "))
-        .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected.as_bytes()))
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
 }
 
 async fn session_status(State(state): State<AppState>) -> Response {

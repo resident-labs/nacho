@@ -10,6 +10,7 @@ agent-client-protocol = { version = "5.6", features = ["stdio"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 base64 = "0.22"
 futures-util = "0.3"
+getrandom = "0.3"
 llm = { path = "../../plugins/llm", features = ["native"] }
 nacho-accounts = { path = "../../plugins/accounts", features = ["native"] }
 nacho-codemode = { path = "../../plugins/codemode", features = ["native"] }
