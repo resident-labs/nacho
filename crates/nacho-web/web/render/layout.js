@@ -792,7 +792,7 @@ function renderOverlay(node, ctx) {
   return h(
     "div",
     {
-      class: cx("n-overlay", node.dim_backdrop && "is-dim"),
+      class: cx("n-overlay", "n-scrollbar", node.dim_backdrop && "is-dim"),
       on: {
         click: (/** @type {MouseEvent} */ event) => {
           if (event.target === event.currentTarget && dismiss) void ctx.dispatch(dismiss);
