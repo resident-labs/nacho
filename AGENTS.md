@@ -4,7 +4,7 @@ These rules are mandatory for all humans and coding agents working in this repos
 
 ## 1. Core (`crates/`) Is Primitives Only
 
-- `crates/` may ONLY contain these 7 crates:
+- `crates/` may ONLY contain these 8 crates:
   - `nacho-wit` — canonical WIT plugin interface definitions
   - `nacho-contracts` — generic zero-logic JSON contracts & UI primitives
   - `nacho-kernel` — pure Cordis microkernel (scopes, LIFO disposables, reactive DI, event bus, plugin lifecycle)
@@ -12,11 +12,12 @@ These rules are mandatory for all humans and coding agents working in this repos
   - `nacho-host-local` — generic host primitives (`storage`, `http`, `exec`, `env`, `fs_local`, `git_local`, `shell_local`, `kernel_control`) and unified RPC/WS + HTTP/SSE server
   - `nacho-gpui` — pure primitive GPU renderer with zero domain/vendor logic
   - `nacho-tui` — pure primitive Ratatui terminal renderer with zero domain/vendor logic
+  - `nacho-web` — pure primitive browser renderer (plain JS/CSS embedded as static assets) with zero domain/vendor logic
 - **Never add vendor, cloud, host, provider, catalog, or feature crates under `crates/`.**
   - Every concrete integration — remote runtimes, model providers, external metadata/directory catalogs, accounts, or tools — MUST be its own standalone plugin under `plugins/<category>-<name>/` behind a generic `nacho-contracts` service interface (with any target-specific worker/daemon code nested inside that plugin directory).
   - Never add marketplaces, example plugins, placeholder plugins, or demo subcommands.
 - **Zero vendor/cloud/provider/external-service leakage in core crates:**
-  - `crates/nacho-wit`, `crates/nacho-contracts`, `crates/nacho-kernel`, `crates/nacho-sdk`, `crates/nacho-gpui`, `crates/nacho-tui`, and `crates/nacho-host-local/src/capabilities/` MUST NOT reference cloud/host vendors, marketplaces, external catalog services, or provider-specific probing.
+  - `crates/nacho-wit`, `crates/nacho-contracts`, `crates/nacho-kernel`, `crates/nacho-sdk`, `crates/nacho-gpui`, `crates/nacho-tui`, `crates/nacho-web`, and `crates/nacho-host-local/src/capabilities/` MUST NOT reference cloud/host vendors, marketplaces, external catalog services, or provider-specific probing.
   - Build generic primitives in the host (`service.http`, `service.shell_local` with `stdin`, `service.storage`, unified `/sessions/{id}/...` HTTP+SSE wire protocol) so plugins compose them without modifying the harness.
 - **`nacho-kernel` and `nacho-contracts` dependency isolation:**
   - Neither crate may depend on any `plugins/*` crate, HTTP client, SQLite, Axum, Wasmtime, GPUI, or `worker`.

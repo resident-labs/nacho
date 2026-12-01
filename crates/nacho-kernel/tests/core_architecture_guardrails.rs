@@ -4,13 +4,14 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ALLOWED_CORE_CRATES: [&str; 7] = [
+const ALLOWED_CORE_CRATES: [&str; 8] = [
     "nacho-contracts",
     "nacho-gpui",
     "nacho-host-local",
     "nacho-kernel",
     "nacho-sdk",
     "nacho-tui",
+    "nacho-web",
     "nacho-wit",
 ];
 
@@ -53,17 +54,29 @@ fn repo_root() -> PathBuf {
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_files(dir, &["rs"], &["target"], out);
+}
+
+fn collect_files(dir: &Path, extensions: &[&str], skip_dirs: &[&str], out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| skip_dirs.contains(&name))
+            {
                 continue;
             }
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            collect_files(&path, extensions, skip_dirs, out);
+        } else if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| extensions.contains(&ext))
+        {
             out.push(path);
         }
     }
@@ -172,6 +185,7 @@ fn core_crates_and_capabilities_contain_no_vendor_or_marketplace_leakage() {
         "crates/nacho-sdk/src",
         "crates/nacho-gpui/src",
         "crates/nacho-tui/src",
+        "crates/nacho-web/src",
         "crates/nacho-host-local/src/capabilities",
     ];
     let mut files = Vec::new();
@@ -290,6 +304,33 @@ fn tui_renderer_has_no_domain_or_plugin_id_coupling() {
     assert!(
         violations.is_empty(),
         "TUI renderer must not hardcode domain or plugin IDs:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn web_renderer_has_no_domain_or_plugin_id_coupling() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_files(
+        &root.join("crates/nacho-web"),
+        &["rs", "js", "css", "html"],
+        &["target", "tests", "node_modules"],
+        &mut files,
+    );
+    let mut tokens = vec![
+        "chat-scroll",
+        "assistant-live-stream",
+        "exec-live-stream",
+        "service.ui.",
+        "nacho.ui.",
+    ];
+    tokens.extend(FORBIDDEN_VENDOR_TOKENS);
+    tokens.extend(FORBIDDEN_PROVIDER_TOKENS);
+    let violations = scan_forbidden(&root, &files, &tokens, true, |_, _| false);
+    assert!(
+        !files.is_empty() && violations.is_empty(),
+        "Web renderer must not hardcode domain, plugin, vendor, or provider IDs:\n{}",
         violations.join("\n")
     );
 }

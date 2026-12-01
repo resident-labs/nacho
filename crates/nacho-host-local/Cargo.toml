@@ -44,6 +44,7 @@ nacho-ui-shell = { path = "../../plugins/ui-shell", features = ["native"] }
 nacho-ui-sidebar = { path = "../../plugins/ui-sidebar", features = ["native"] }
 nacho-ui-theme-obsidian = { path = "../../plugins/ui-theme-obsidian", features = ["native"] }
 nacho-ui-workbench = { path = "../../plugins/ui-workbench", features = ["native"] }
+nacho-web = { path = "../nacho-web" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream"] }
 rpc-acp = { path = "../../plugins/rpc-acp" }
 rusqlite = { version = "0.43", features = ["bundled"] }
