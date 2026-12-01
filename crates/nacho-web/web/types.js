@@ -80,7 +80,9 @@
  * @typedef {{ type: "toggle_switch", id: string, label?: string | null, checked: boolean, service?: string, plugin_id?: string, action_id: string, payload?: unknown }} ToggleSwitchNode
  * @typedef {{ type: "collapsible", id: string, title: string, subtitle?: string | null, trailing?: string | null, icon?: string | null, tone?: UiTone, default_open?: boolean, live?: boolean, children?: UiNode[] }} CollapsibleNode
  * @typedef {{ type: "text_input", field_id: string, placeholder?: string, value?: string, icon?: string | null, shortcut_hint?: string | null, masked?: boolean, service?: string, plugin_id?: string, submit_action?: string | null }} TextInputNode
- * @typedef {{ type: "composer", field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, supports_attachments?: boolean, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[] }} ComposerNode
+ * @typedef {{ label: string, detail?: string | null, insert: string }} Suggestion
+ * @typedef {{ trigger: string, items?: Suggestion[] }} SuggestGroup
+ * @typedef {{ type: "composer", field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, supports_attachments?: boolean, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[], suggest?: SuggestGroup[] }} ComposerNode
  * @typedef {{ type: "image_gallery", id: string, images?: ImageAttachment[], thumb_size?: number | null }} ImageGalleryNode
  * @typedef {{ type: "key_value", key: string, value: string }} KeyValueNode
  * @typedef {{ type: "progress", value: number, max: number, label?: string | null }} ProgressNode

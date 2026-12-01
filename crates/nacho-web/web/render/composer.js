@@ -3,6 +3,7 @@ import { renderChildren } from "./index.js";
 import { icon } from "../icons.js";
 import { keepFocus } from "./controls.js";
 import { clearComposerFields, fieldState } from "../state.js";
+import { handleSuggestKey, renderSuggestMenu, trackSuggest } from "./suggest.js";
 
 /**
  * @typedef {import("./h.js").VElement} VElement
@@ -99,6 +100,9 @@ export function renderComposer(node, ctx) {
   ctx.state.composerSupports.set(fieldId, supports);
   const pending = ctx.state.attachments.get(fieldId) ?? [];
   const hint = node.attachment_hint?.trim() || undefined;
+  const groups = node.suggest ?? [];
+  const suggesting = groups.length > 0;
+  const track = (/** @type {Event} */ event) => trackSuggest(/** @type {HTMLTextAreaElement} */ (event.currentTarget), fieldId, groups, ctx);
   const submit = () => {
     const text = entry.value.trim();
     const images = pending.map((item) => item.attachment);
@@ -200,12 +204,22 @@ export function renderComposer(node, ctx) {
             entry.value = el.value;
             entry.dirty = true;
             autoGrow(el);
+            if (suggesting) track(event);
           },
           keydown: (/** @type {KeyboardEvent} */ event) => {
+            if (suggesting && handleSuggestKey(event, fieldId, groups, ctx)) return;
             if (event.key !== "Enter" || event.shiftKey || event.isComposing || ctx.viewport.coarse) return;
             event.preventDefault();
             submit();
           },
+          keyup: suggesting ? track : undefined,
+          click: suggesting ? track : undefined,
+          focus: suggesting ? track : undefined,
+          blur: suggesting
+            ? (/** @type {FocusEvent} */ event) => {
+                if (!ctx.state.suggest?.pressed) track(event);
+              }
+            : undefined,
           paste: (/** @type {ClipboardEvent} */ event) => {
             const files = imageFiles(event.clipboardData);
             if (files.length === 0) return;
@@ -257,6 +271,7 @@ export function renderComposer(node, ctx) {
         ]),
         h("div", { class: "n-composer-right" }, renderChildren(node.bottom_right, ctx)),
       ]),
+      suggesting ? renderSuggestMenu(fieldId, groups, ctx) : null,
     ],
   );
 }

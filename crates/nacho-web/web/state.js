@@ -11,6 +11,8 @@
  * @typedef {{ id: string, query: string, highlight: number }} OpenDropdown
  * @typedef {{ id: number, message: string, tone: "default" | "danger" }} Toast
  * @typedef {{ channel: string, payload: unknown }} DragState
+ * @typedef {{ trigger: string, start: number, query: string }} SuggestToken
+ * @typedef {{ fieldId: string, token: SuggestToken, selected: number, dismissed: boolean, pressed: boolean }} SuggestPopup
  *
  * @typedef {{
  *   fields: Map<string, FieldState>,
@@ -23,6 +25,7 @@
  *   dropdown: OpenDropdown | null,
  *   dropdownGroups: Map<string, string | null>,
  *   contextMenu: ContextMenuState | null,
+ *   suggest: SuggestPopup | null,
  *   lightbox: LightboxState | null,
  *   drawers: { left: boolean, right: boolean },
  *   attachments: Map<string, PendingImage[]>,
@@ -48,6 +51,7 @@ export function createClientState() {
     dropdown: null,
     dropdownGroups: new Map(),
     contextMenu: null,
+    suggest: null,
     lightbox: null,
     drawers: { left: false, right: false },
     attachments: new Map(),

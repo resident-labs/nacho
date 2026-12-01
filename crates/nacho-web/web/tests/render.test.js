@@ -6,6 +6,7 @@ import { FakeEvent, installFakeDom } from "./fake-dom.js";
 import { h, memo } from "../render/h.js";
 import { patchChildren } from "../render/index.js";
 import { boot } from "../app.js";
+import { fakeTransport, tick } from "./harness.js";
 
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/snapshot.json", import.meta.url), "utf8"));
 
@@ -86,43 +87,6 @@ test("memo nodes skip re-rendering when deps are unchanged", () => {
   assert.equal(p.textContent, "2");
 });
 
-/**
- * @param {any} snapshot
- */
-function fakeTransport(snapshot) {
-  /** @type {any[]} */
-  const actions = [];
-  /** @type {{ onEvent?: () => void, onStatus?: (s: any) => void }} */
-  const hooks = {};
-  let fetches = 0;
-  return {
-    actions,
-    hooks,
-    get fetches() {
-      return fetches;
-    },
-    fetchSnapshot: async () => {
-      fetches += 1;
-      return structuredClone(snapshot);
-    },
-    dispatchAction: async (req) => {
-      actions.push(req);
-      return { ok: true };
-    },
-    subscribe: (onEvent, onStatus) => {
-      hooks.onEvent = onEvent;
-      hooks.onStatus = onStatus;
-      onStatus({ phase: "connected" });
-      return () => {};
-    },
-    assetUrl: (path) => `/web/${path}`,
-    authState: () => /** @type {const} */ ("ready"),
-    renderAuthView: () => {},
-    signOut: async () => {},
-  };
-}
-
-const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /** @param {any} el @param {string} text */
 function findByText(el, text) {

@@ -23,7 +23,7 @@ macro_rules! embed {
     };
 }
 
-const FILES: [(&str, &str, &[u8]); 20] = [
+const FILES: [(&str, &str, &[u8]); 21] = [
     embed!("index.html", HTML),
     embed!("styles.css", CSS),
     embed!("app.js", JS),
@@ -41,6 +41,7 @@ const FILES: [(&str, &str, &[u8]); 20] = [
     embed!("render/controls.js", JS),
     embed!("render/dropdown.js", JS),
     embed!("render/composer.js", JS),
+    embed!("render/suggest.js", JS),
     embed!("render/overlays.js", JS),
     (
         "assets/nacho-logo.png",
