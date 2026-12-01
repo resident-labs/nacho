@@ -145,6 +145,7 @@ All service keys are defined in `nacho_contracts::services`:
 | `service.fs_local` | `read`, `write`, `edit`, `list`, `search` | Scoped local filesystem operations. |
 | `service.shell_local` | `run`, `cancel` | Scoped local shell execution. |
 | `service.git_local` | `status`, `diff`, `worktree_add`, `worktree_remove` | Local git inspection & worktrees. |
+| `service.file_store` | `put`, `import_path`, `get_meta`, `resolve_local`, `resolve_for_session`, `delete` | Scoped file attachment storage backing `/files` HTTP upload and download routes (`nacho.file-store-local`). |
 | `service.devtools` | `get_permissions`, `set_permission`, `reset_overrides`, `invoke_tool`, `ui_action` | Self-editing devtools & scoped agent permissions. |
 
 ---
