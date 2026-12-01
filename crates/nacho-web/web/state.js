@@ -12,6 +12,8 @@
  * @typedef {{ id: number, message: string, tone: "default" | "danger" }} Toast
  * @typedef {{ channel: string, payload: unknown }} DragState
  * @typedef {"left" | "inner" | "right"} DrawerSlot
+ * @typedef {{ trigger: string, start: number, query: string }} SuggestToken
+ * @typedef {{ fieldId: string, token: SuggestToken, selected: number, dismissed: boolean, pressed: boolean }} SuggestPopup
  *
  * @typedef {{
  *   fields: Map<string, FieldState>,
@@ -24,6 +26,7 @@
  *   dropdown: OpenDropdown | null,
  *   dropdownGroups: Map<string, string | null>,
  *   contextMenu: ContextMenuState | null,
+ *   suggest: SuggestPopup | null,
  *   lightbox: LightboxState | null,
  *   drawer: DrawerSlot | null,
  *   attachments: Map<string, PendingImage[]>,
@@ -49,6 +52,7 @@ export function createClientState() {
     dropdown: null,
     dropdownGroups: new Map(),
     contextMenu: null,
+    suggest: null,
     lightbox: null,
     drawer: null,
     attachments: new Map(),
@@ -136,6 +140,7 @@ export function clearComposerFields(state, fieldIds) {
     }
     for (const item of state.attachments.get(id) ?? []) URL.revokeObjectURL(item.url);
     state.attachments.delete(id);
+    if (state.suggest?.fieldId === id) state.suggest = null;
   }
 }
 

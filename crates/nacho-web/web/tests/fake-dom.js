@@ -424,6 +424,7 @@ export function installFakeDom(options = {}) {
   globalThis.HTMLInputElement = /** @type {any} */ (FakeElement);
   globalThis.HTMLTextAreaElement = /** @type {any} */ (FakeElement);
   globalThis.Text = /** @type {any} */ (FakeText);
+  globalThis.Event = /** @type {any} */ (FakeEvent);
   globalThis.CSS = /** @type {any} */ ({ escape: (value) => String(value).replace(/[^\w-]/g, (ch) => `\\${ch}`) });
   globalThis.ResizeObserver ??= /** @type {any} */ (class { observe() {} unobserve() {} disconnect() {} });
   return { win, doc };
