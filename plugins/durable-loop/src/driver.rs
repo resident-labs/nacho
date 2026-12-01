@@ -18,7 +18,9 @@ const MOCK_PROVIDER: &str = "mock";
 
 pub(crate) async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<TurnRes, HostError> {
     let previous = store::load(host, &request.session_id).await?;
-    let fresh = previous.is_none();
+    let fresh = previous
+        .as_ref()
+        .is_none_or(|checkpoint| checkpoint.messages.is_empty());
     let mut checkpoint = machine::new_turn(previous, &request);
     if fresh && request.model_config.provider != MOCK_PROVIDER {
         hooks::inject_system_prompt(host, &mut checkpoint).await;
