@@ -31,7 +31,7 @@ pub(crate) async fn load<H: Host>(host: &H) -> Result<LoadedState, HostError> {
         configs.insert(entry.id.clone(), config.unwrap_or_default());
         registered.insert(entry.id.clone(), entry);
     }
-    let active = choose_active(stored_active.as_ref(), &presets);
+    let active = choose_active(host, stored_active.as_ref(), &registered, &presets).await;
     let active_caps = lookup_active_caps(host, &presets, &configs, &active).await;
     Ok(LoadedState {
         registered,
@@ -78,24 +78,55 @@ async fn lookup_active_caps<H: Host>(
     lookup_catalog_caps(host, &preset.id, &active.model, base_url).await
 }
 
-fn choose_active(stored: Option<&ActiveChoice>, presets: &[ProviderPreset]) -> ActiveChoice {
+async fn choose_active<H: Host>(
+    host: &H,
+    stored: Option<&ActiveChoice>,
+    registered: &BTreeMap<String, ProviderPreset>,
+    presets: &[ProviderPreset],
+) -> ActiveChoice {
     let reasoning = stored.and_then(|choice| choice.reasoning_effort);
     if let Some(choice) = stored.filter(|choice| !choice.provider_id.is_empty())
         && let Some(preset) = presets
             .iter()
-            .find(|preset| preset.id == choice.provider_id && is_connected(preset))
+            .find(|preset| preset.id == choice.provider_id)
+        && choice_is_connected(host, choice, registered.get(&preset.id), preset).await
     {
-        return choice_for(preset, Some(&choice.model), reasoning);
+        return choice_for(
+            preset,
+            Some(&choice.model),
+            choice.account_id.clone(),
+            reasoning,
+        );
     }
     presets
         .iter()
         .find(|preset| is_connected(preset))
-        .map(|preset| choice_for(preset, None, reasoning))
+        .map(|preset| choice_for(preset, None, None, reasoning))
         .unwrap_or(ActiveChoice {
             provider_id: String::new(),
             model: String::new(),
+            account_id: None,
             reasoning_effort: reasoning,
         })
+}
+
+async fn choice_is_connected<H: Host>(
+    host: &H,
+    choice: &ActiveChoice,
+    registered: Option<&ProviderPreset>,
+    preset: &ProviderPreset,
+) -> bool {
+    if choice.account_id.is_none() {
+        return is_connected(preset);
+    }
+    let Some(base) = registered else {
+        return false;
+    };
+    let config = store::load_config(host, &choice.provider_id, choice.account_id.as_deref())
+        .await
+        .ok()
+        .flatten();
+    presets::key_source(base, config.as_ref()) != KeySource::Missing
 }
 
 fn is_connected(preset: &ProviderPreset) -> bool {
@@ -105,6 +136,7 @@ fn is_connected(preset: &ProviderPreset) -> bool {
 fn choice_for(
     preset: &ProviderPreset,
     requested: Option<&str>,
+    account_id: Option<String>,
     reasoning_effort: Option<nacho_contracts::llm::ReasoningEffort>,
 ) -> ActiveChoice {
     let model = requested
@@ -114,6 +146,7 @@ fn choice_for(
     ActiveChoice {
         provider_id: preset.id.clone(),
         model,
+        account_id,
         reasoning_effort,
     }
 }
@@ -151,6 +184,7 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
         providers,
         active_provider_id: loaded.active.provider_id.clone(),
         active_model,
+        active_account_id: loaded.active.account_id.clone(),
         active_reasoning_effort,
         active_reasoning_levels,
         active_supports_vision,

@@ -392,6 +392,7 @@ fn mock_model() -> ModelConfig {
         api_key: None,
         max_tokens: None,
         reasoning_effort: None,
+        account_id: None,
     }
 }
 

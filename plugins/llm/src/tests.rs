@@ -384,6 +384,7 @@ fn acme_state() -> ProviderStateRes {
         }],
         active_provider_id: "acme".to_owned(),
         active_model: "acme-1".to_owned(),
+        active_account_id: None,
         active_reasoning_effort: None,
         active_reasoning_levels: Vec::new(),
         active_supports_vision: false,

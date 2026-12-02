@@ -85,6 +85,7 @@ pub(crate) fn request(model: &str, base_url: Option<&str>) -> CompleteReq {
             api_key: Some("oc-test".to_owned()),
             max_tokens: None,
             reasoning_effort: None,
+            account_id: None,
         },
         messages: vec![ChatMessage {
             role: "user".to_owned(),

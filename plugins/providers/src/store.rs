@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::llm::ReasoningEffort;
-use nacho_contracts::providers::ProviderPreset;
+use nacho_contracts::providers::{DEFAULT_ACCOUNT_ID, ProviderPreset, normalize_account_id};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,8 @@ const ACTIVE: &str = "active";
 pub(crate) struct ActiveChoice {
     pub provider_id: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
 }
@@ -76,8 +78,9 @@ pub(crate) async fn save_active<H: Host>(
 pub(crate) async fn load_config<H: Host>(
     host: &H,
     provider_id: &str,
+    account_id: Option<&str>,
 ) -> Result<Option<ProviderConfig>, HostError> {
-    match get(host, NAMESPACE, &config_key(provider_id)).await? {
+    match get(host, NAMESPACE, &config_key(provider_id, account_id)).await? {
         Some(value) => decode(value).map(Some),
         None => Ok(None),
     }
@@ -86,12 +89,13 @@ pub(crate) async fn load_config<H: Host>(
 pub(crate) async fn save_config<H: Host>(
     host: &H,
     provider_id: &str,
+    account_id: Option<&str>,
     config: &ProviderConfig,
 ) -> Result<(), HostError> {
     put(
         host,
         NAMESPACE,
-        &config_key(provider_id),
+        &config_key(provider_id, account_id),
         encode(config)?,
     )
     .await
@@ -125,8 +129,13 @@ pub(crate) async fn delete_preset<H: Host>(host: &H, id: &str) -> Result<(), Hos
     call_void(host, services::STORAGE, "kv_delete", &request).await
 }
 
-fn config_key(provider_id: &str) -> String {
-    format!("cfg:{provider_id}")
+fn config_key(provider_id: &str, account_id: Option<&str>) -> String {
+    let normalized = normalize_account_id(account_id);
+    if normalized == DEFAULT_ACCOUNT_ID {
+        format!("cfg:{provider_id}")
+    } else {
+        format!("acct:{provider_id}:{normalized}")
+    }
 }
 
 async fn get<H: Host>(

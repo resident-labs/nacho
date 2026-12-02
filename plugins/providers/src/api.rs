@@ -3,9 +3,9 @@ use nacho_contracts::model_catalog::{
     CatalogProviderRef, CatalogRefreshReq, CatalogRefreshRes, ModelCapabilities,
 };
 use nacho_contracts::providers::{
-    KeySource, ProviderPreset, ProviderStateRes, RegisterProviderReq, ResolveModelRes,
-    SaveProviderReq, SelectModelReq, SetReasoningReq, TestProviderReq, TestProviderRes,
-    UnregisterProviderReq,
+    KeySource, ProviderErrorKind, ProviderPreset, ProviderStateRes, RegisterProviderReq,
+    ResolveModelReq, ResolveModelRes, SaveProviderReq, SelectModelReq, SetReasoningReq,
+    TestProviderReq, TestProviderRes, UnregisterProviderReq, non_default_account_id,
 };
 use nacho_contracts::services;
 use nacho_contracts::topics;
@@ -25,6 +25,8 @@ use crate::vision;
 #[derive(Debug, Deserialize)]
 struct ProviderKeyReq {
     provider_id: String,
+    #[serde(default)]
+    account_id: Option<String>,
 }
 
 pub(crate) async fn mount<H: Host>(_host: &H) -> Result<(), HostError> {
@@ -90,7 +92,8 @@ async fn save_provider<H: Host>(
 ) -> Result<ProviderStateRes, HostError> {
     let loaded = state::load(host).await?;
     let preset = required_registered(&loaded, &request.provider_id)?;
-    let mut config = store::load_config(host, &preset.id)
+    let account_id = non_default_account_id(request.account_id.as_deref());
+    let mut config = store::load_config(host, &preset.id, account_id.as_deref())
         .await?
         .unwrap_or_default();
     apply_secret(&mut config, request.api_key);
@@ -114,12 +117,13 @@ async fn save_provider<H: Host>(
     }
     config.connected = true;
     let model = choose_model(preset, &mut config, request.model.as_deref());
-    store::save_config(host, &preset.id, &config).await?;
+    store::save_config(host, &preset.id, account_id.as_deref(), &config).await?;
     store::save_active(
         host,
         &ActiveChoice {
             provider_id: preset.id.clone(),
             model,
+            account_id,
             reasoning_effort: loaded.active.reasoning_effort,
         },
     )
@@ -135,7 +139,8 @@ async fn refresh_models<H: Host>(
 ) -> Result<ProviderStateRes, HostError> {
     let loaded = state::load(host).await?;
     let preset = required_registered(&loaded, &request.provider_id)?;
-    let mut config = store::load_config(host, &preset.id)
+    let account_id = non_default_account_id(request.account_id.as_deref());
+    let mut config = store::load_config(host, &preset.id, account_id.as_deref())
         .await?
         .unwrap_or_default();
     if presets::key_source(preset, Some(&config)) == KeySource::Missing {
@@ -143,7 +148,7 @@ async fn refresh_models<H: Host>(
     }
     if force || !config.models_synced {
         let changed = sync_provider_models(host, preset, &mut config, force).await;
-        store::save_config(host, &preset.id, &config).await?;
+        store::save_config(host, &preset.id, account_id.as_deref(), &config).await?;
         refresh_catalog(host, &loaded, force).await;
         migrate_stale_active(host, &preset.id, &config.fetched_models).await?;
         if changed || force {
@@ -191,6 +196,7 @@ async fn migrate_stale_active<H: Host>(
             &ActiveChoice {
                 provider_id: provider_id.to_owned(),
                 model: first.clone(),
+                account_id: active.account_id,
                 reasoning_effort: active.reasoning_effort,
             },
         )
@@ -229,7 +235,10 @@ async fn select_model<H: Host>(
 ) -> Result<ProviderStateRes, HostError> {
     let loaded = state::load(host).await?;
     let preset = required(&loaded, &request.provider_id)?;
-    if preset.key_source == KeySource::Missing {
+    let account_id = non_default_account_id(request.account_id.as_deref());
+    let account_config = load_account_config(host, &loaded, &preset.id, account_id.as_deref()).await?;
+    let registered = required_registered(&loaded, &preset.id)?;
+    if presets::key_source(registered, account_config.as_ref()) == KeySource::Missing {
         return Err(HostError::new(
             "not_connected",
             format!("Connect {} before selecting a model.", preset.label),
@@ -237,12 +246,13 @@ async fn select_model<H: Host>(
     }
     let model = presets::non_empty(Some(request.model.as_str()))
         .ok_or_else(|| HostError::new("invalid_model", "model must not be empty"))?;
-    remember_model(host, preset, &model).await?;
+    remember_model(host, preset, account_id.as_deref(), &model).await?;
     store::save_active(
         host,
         &ActiveChoice {
             provider_id: preset.id.clone(),
             model,
+            account_id,
             reasoning_effort: request.reasoning_effort.or(loaded.active.reasoning_effort),
         },
     )
@@ -270,22 +280,13 @@ async fn set_reasoning<H: Host>(
         &ActiveChoice {
             provider_id: loaded.active.provider_id,
             model: loaded.active.model,
+            account_id: loaded.active.account_id,
             reasoning_effort: request.reasoning_effort,
         },
     )
     .await?;
     emit(host).await?;
     reload(host).await
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ResolveModelReq {
-    #[serde(default)]
-    provider_id: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    reasoning_effort: Option<ReasoningEffort>,
 }
 
 async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRes, HostError> {
@@ -306,33 +307,27 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
             reasoning_effort,
         ));
     };
-    let model = override_req
-        .model
-        .as_deref()
-        .and_then(|m| presets::non_empty(Some(m)))
-        .unwrap_or_else(|| {
-            if preset.id == built.active_provider_id && !built.active_model.is_empty() {
-                built.active_model.clone()
-            } else {
-                test_model(preset, &loaded, None)
-            }
-        });
-    let mut config = model_config(&loaded, preset, &model);
+    let account_id = resolve_account_id(&override_req, &loaded, &preset.id);
+    let account_config = load_account_config(host, &loaded, &preset.id, account_id.as_deref()).await?;
+    let model = resolve_target_model(&override_req, &loaded, &built, preset);
+    let mut config = model_config(preset, account_config.as_ref(), &model, account_id, reasoning_effort);
     let catalog_caps = resolve_catalog_caps(host, &loaded, &built, &preset.id, &config).await;
     let supported = reasoning::levels_for(
         preset,
-        loaded.configs.get(&preset.id),
+        account_config.as_ref(),
         catalog_caps.as_ref().and_then(|caps| caps.reasoning),
         &model,
     );
     config.reasoning_effort = reasoning::clamp(reasoning_effort, &supported);
     let supports_vision = vision::supports_vision(
         preset,
-        loaded.configs.get(&preset.id),
+        account_config.as_ref(),
         catalog_caps.as_ref().and_then(|caps| caps.vision),
         &model,
     );
-    let ready = preset.key_source != KeySource::Missing && !model.is_empty();
+    let registered = state::find_registered(&loaded, &preset.id).unwrap_or(preset);
+    let key_src = presets::key_source(registered, account_config.as_ref());
+    let ready = key_src != KeySource::Missing && !model.is_empty();
     Ok(ResolveModelRes {
         config,
         provider_label: preset.label.clone(),
@@ -340,6 +335,51 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
         context_window: catalog_caps.as_ref().and_then(|caps| caps.context_window),
         ready,
     })
+}
+
+fn resolve_account_id(
+    override_req: &ResolveModelReq,
+    loaded: &LoadedState,
+    provider_id: &str,
+) -> Option<String> {
+    if override_req.account_id.is_some() {
+        return non_default_account_id(override_req.account_id.as_deref());
+    }
+    if provider_id == loaded.active.provider_id {
+        return loaded.active.account_id.clone();
+    }
+    None
+}
+
+fn resolve_target_model(
+    override_req: &ResolveModelReq,
+    loaded: &LoadedState,
+    built: &ProviderStateRes,
+    preset: &ProviderPreset,
+) -> String {
+    override_req
+        .model
+        .as_deref()
+        .and_then(|m| presets::non_empty(Some(m)))
+        .unwrap_or_else(|| {
+            if preset.id == built.active_provider_id && !built.active_model.is_empty() {
+                built.active_model.clone()
+            } else {
+                test_model(preset, loaded, None)
+            }
+        })
+}
+
+async fn load_account_config<H: Host>(
+    host: &H,
+    loaded: &LoadedState,
+    provider_id: &str,
+    account_id: Option<&str>,
+) -> Result<Option<ProviderConfig>, HostError> {
+    if account_id.is_none() {
+        return Ok(loaded.configs.get(provider_id).cloned());
+    }
+    store::load_config(host, provider_id, account_id).await
 }
 
 fn unready_resolve(model: String, reasoning_effort: Option<ReasoningEffort>) -> ResolveModelRes {
@@ -351,6 +391,7 @@ fn unready_resolve(model: String, reasoning_effort: Option<ReasoningEffort>) -> 
             api_key: None,
             max_tokens: None,
             reasoning_effort,
+            account_id: None,
         },
         provider_label: String::new(),
         supports_vision: false,
@@ -378,15 +419,26 @@ async fn test_provider<H: Host>(
 ) -> Result<TestProviderRes, HostError> {
     let loaded = state::load(host).await?;
     let Some(preset) = state::find(&loaded, &request.provider_id) else {
-        return Ok(failed_test(format!(
-            "Unknown provider {}",
-            request.provider_id
-        )));
+        return Ok(failed_test(
+            format!("Unknown provider {}", request.provider_id),
+            None,
+        ));
     };
+    let account_id = non_default_account_id(request.account_id.as_deref());
+    let account_config = load_account_config(host, &loaded, &preset.id, account_id.as_deref()).await?;
     let model = test_model(preset, &loaded, request.model.as_deref());
-    let mut config = model_config(&loaded, preset, &model);
+    let mut config = model_config(
+        preset,
+        account_config.as_ref(),
+        &model,
+        account_id,
+        loaded.active.reasoning_effort,
+    );
     if preset.requires_key && config.api_key.is_none() {
-        return Ok(failed_test(format!("Missing API key for {}", preset.label)));
+        return Ok(failed_test(
+            format!("Missing API key for {}", preset.label),
+            None,
+        ));
     }
     config.max_tokens = Some(8);
     config.reasoning_effort = None;
@@ -394,8 +446,12 @@ async fn test_provider<H: Host>(
         Ok(()) => Ok(TestProviderRes {
             ok: true,
             message: format!("Connected — {model}"),
+            error_kind: None,
         }),
-        Err(error) => Ok(failed_test(error.message)),
+        Err(error) => Ok(failed_test(
+            error.message,
+            ProviderErrorKind::from_error_code(&error.code),
+        )),
     }
 }
 
@@ -484,7 +540,8 @@ async fn clear_key<H: Host>(
 ) -> Result<ProviderStateRes, HostError> {
     let loaded = state::load(host).await?;
     let preset = required(&loaded, &request.provider_id)?;
-    let mut config = store::load_config(host, &preset.id)
+    let account_id = non_default_account_id(request.account_id.as_deref());
+    let mut config = store::load_config(host, &preset.id, account_id.as_deref())
         .await?
         .unwrap_or_default();
     config.api_key = None;
@@ -492,8 +549,8 @@ async fn clear_key<H: Host>(
     config.fetched_models.clear();
     config.models_synced = false;
     config.custom_model = None;
-    store::save_config(host, &preset.id, &config).await?;
-    if loaded.active.provider_id == preset.id {
+    store::save_config(host, &preset.id, account_id.as_deref(), &config).await?;
+    if loaded.active.provider_id == preset.id && loaded.active.account_id == account_id {
         let fallback = next_connected_choice(&loaded, &preset.id);
         store::save_active(host, &fallback).await?;
     }
@@ -509,6 +566,7 @@ fn next_connected_choice(loaded: &LoadedState, excluded_id: &str) -> ActiveChoic
         .map(|preset| ActiveChoice {
             provider_id: preset.id.clone(),
             model: presets::first_model(preset),
+            account_id: None,
             reasoning_effort: loaded.active.reasoning_effort,
         })
         .unwrap_or_default()
@@ -517,17 +575,18 @@ fn next_connected_choice(loaded: &LoadedState, excluded_id: &str) -> ActiveChoic
 async fn remember_model<H: Host>(
     host: &H,
     preset: &ProviderPreset,
+    account_id: Option<&str>,
     model: &str,
 ) -> Result<(), HostError> {
     if preset.models.iter().any(|known| known == model) {
         return Ok(());
     }
-    let mut config = store::load_config(host, &preset.id)
+    let mut config = store::load_config(host, &preset.id, account_id)
         .await?
         .unwrap_or_default();
     if config.custom_model.as_deref() != Some(model) {
         config.custom_model = Some(model.to_owned());
-        store::save_config(host, &preset.id, &config).await?;
+        store::save_config(host, &preset.id, account_id, &config).await?;
     }
     Ok(())
 }
@@ -568,18 +627,20 @@ fn apply_url(config: &mut ProviderConfig, base_url: Option<String>) {
 }
 
 fn model_config(
-    loaded: &LoadedState,
     preset: &ProviderPreset,
+    config: Option<&ProviderConfig>,
     model: &str,
+    account_id: Option<String>,
+    reasoning_effort: Option<ReasoningEffort>,
 ) -> ModelConfig {
-    let config = loaded.configs.get(&preset.id);
     ModelConfig {
         provider: preset.protocol.clone(),
         model: model.to_owned(),
         base_url: Some(base_url(preset, config)),
         api_key: presets::stored_key(config).map(str::to_owned),
         max_tokens: None,
-        reasoning_effort: loaded.active.reasoning_effort,
+        reasoning_effort,
+        account_id,
     }
 }
 
@@ -647,8 +708,12 @@ async fn reload<H: Host>(host: &H) -> Result<ProviderStateRes, HostError> {
     Ok(state::build(&loaded))
 }
 
-fn failed_test(message: String) -> TestProviderRes {
-    TestProviderRes { ok: false, message }
+fn failed_test(message: String, error_kind: Option<ProviderErrorKind>) -> TestProviderRes {
+    TestProviderRes {
+        ok: false,
+        message,
+        error_kind,
+    }
 }
 
 fn state_action(message: &str, state: &ProviderStateRes) -> Result<UiActionRes, HostError> {
