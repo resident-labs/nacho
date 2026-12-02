@@ -44,6 +44,7 @@ struct FakeHost {
     command_reply: Mutex<Option<Result<Value, HostError>>>,
     command_requests: Mutex<Vec<Value>>,
     command_list: Mutex<Value>,
+    selected_models: Mutex<Vec<Value>>,
 }
 
 impl FakeHost {
@@ -65,6 +66,7 @@ impl FakeHost {
             }
             (services::PROVIDERS, "get_state") => Ok(self.providers()),
             (services::PROVIDERS, "resolve_model") => Ok(self.resolve_model()),
+            (services::PROVIDERS, "select_model") => self.select_model(input),
             (services::PROVIDERS, "test_provider") => Ok(json!({"ok": true, "message": "reachable"})),
             (services::PROVIDERS, _) => Ok(Value::Null),
             (services::PROJECTS, "list") => Ok(self.projects()),
@@ -113,6 +115,14 @@ impl FakeHost {
             .unwrap_or_else(|e| e.into_inner());
         steers.push(input);
         Ok(json!({ "queued": steers.len() }))
+    }
+
+    fn select_model(&self, input: Value) -> Result<Value, HostError> {
+        self.selected_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(input);
+        Ok(Value::Null)
     }
 
     fn remote_turn_status(&self, input: Value) -> Result<Value, HostError> {
@@ -1218,4 +1228,37 @@ fn running_remote_turn_routes_steer_through_runtimes() {
     assert_eq!(steers.len(), 1);
     assert_eq!(steers[0]["session_id"], "sess-remote");
     assert_eq!(steers[0]["content"], "check remote");
+}
+
+#[test]
+fn settings_model_picker_enables_search_and_custom_value_dispatch() {
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    host.seed_studio(json!({
+        "active_view": "settings",
+        "settings_tab": "providers",
+        "selected_provider_id": "anthropic"
+    }));
+
+    let tree = render(&host);
+    assert!(tree.contains("\"id\":\"settings-model-dd\""));
+    assert!(tree.contains("\"search\":\"always\""));
+    assert!(tree.contains("\"custom_action\":{"));
+    assert!(tree.contains("\"action_id\":\"set_model\""));
+
+    let res = action(
+        &host,
+        "set_model",
+        json!({ "provider_id": "anthropic", "value": "custom-model-2026" }),
+    );
+    assert!(res.ok);
+    assert_eq!(res.data, json!({ "model": "custom-model-2026" }));
+    let selected = host.selected_models.lock().expect("selected models");
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0]["provider_id"], "anthropic");
+    assert_eq!(selected[0]["model"], "custom-model-2026");
 }

@@ -1,5 +1,6 @@
 mod buttons;
 mod dropdown;
+mod dropdown_fuzzy;
 mod dropdown_list;
 #[cfg(test)]
 mod dropdown_list_tests;

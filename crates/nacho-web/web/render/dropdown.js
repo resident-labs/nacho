@@ -2,6 +2,7 @@ import { cx, h, px } from "./h.js";
 import { icon } from "../icons.js";
 import { toneDot } from "../theme.js";
 import { keepFocus } from "./controls.js";
+import { customDropdownOption, filterItems } from "./dropdown-fuzzy.js";
 import { DRAWER_BREAKPOINT, swipeHandlers } from "../mobile.js";
 
 /**
@@ -12,6 +13,7 @@ import { DRAWER_BREAKPOINT, swipeHandlers } from "../mobile.js";
  * @typedef {import("../types.js").DropdownItem} DropdownItem
  * @typedef {import("../types.js").DropdownSidePanel} DropdownSidePanel
  * @typedef {import("../types.js").ButtonVariant} ButtonVariant
+ * @typedef {import("./dropdown-fuzzy.js").CustomOption} CustomOption
  * @typedef {import("../state.js").ClientState} ClientState
  *
  * @typedef {{ name: string, icon: string | null }} DropdownGroup
@@ -23,6 +25,7 @@ import { DRAWER_BREAKPOINT, swipeHandlers } from "../mobile.js";
  *   selectedGroup: string | null,
  *   filtered: DropdownItem[],
  *   footer: DropdownItem[],
+ *   customOption: CustomOption | null,
  *   query: string,
  *   sidePanel: DropdownSidePanel | null,
  * }} DropdownModel
@@ -65,31 +68,7 @@ export function splitFooterItems(items, hasRail) {
   return { body, footer };
 }
 
-/**
- * @param {DropdownItem} item
- * @param {string[]} tokens
- * @returns {boolean}
- */
-function matchesTokens(item, tokens) {
-  const haystacks = [item.label, item.subtitle ?? "", item.badge ?? "", item.group ?? ""].map((part) => part.toLowerCase());
-  return tokens.every((token) => haystacks.some((part) => part.includes(token)));
-}
-
-/**
- * @param {DropdownItem[]} items
- * @param {string} query
- * @param {string | null} selectedGroup
- * @param {boolean} hasPinnable
- * @returns {DropdownItem[]}
- */
-export function filterItems(items, query, selectedGroup, hasPinnable) {
-  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  return items.filter((item) => {
-    if (selectedGroup !== null && item.group !== selectedGroup) return false;
-    if (tokens.length === 0) return selectedGroup === null && hasPinnable ? item.pin?.pinned === true : true;
-    return matchesTokens(item, tokens);
-  });
-}
+export { customDropdownOption, filterItems };
 
 /**
  * @param {DropdownGroup[]} groups
@@ -111,7 +90,7 @@ export function defaultGroup(groups, body, hasPinnable) {
  */
 export function dropdownModel(node, state) {
   const items = node.items ?? [];
-  const searchable = items.length > SEARCH_THRESHOLD;
+  const searchable = node.search === "always" || Boolean(node.custom_action) || items.length > SEARCH_THRESHOLD;
   const groups = collectGroups(items);
   const hasRail = searchable && groups.length > 0;
   const { body, footer } = splitFooterItems(items, hasRail);
@@ -123,7 +102,8 @@ export function dropdownModel(node, state) {
   }
   const query = state.dropdown?.id === node.id ? state.dropdown.query : "";
   const sidePanel = node.side_panel && (node.side_panel.items ?? []).length > 0 ? node.side_panel : null;
-  return { searchable, groups, hasRail, hasPinnable, selectedGroup, filtered: filterItems(body, query, selectedGroup, hasPinnable), footer, query, sidePanel };
+  const customOption = customDropdownOption(node, query);
+  return { searchable, groups, hasRail, hasPinnable, selectedGroup, filtered: filterItems(body, query, selectedGroup, hasPinnable), footer, customOption, query, sidePanel };
 }
 
 /**
@@ -280,6 +260,35 @@ function menuItem(item, index, highlighted, ctx) {
 }
 
 /**
+ * @param {CustomOption} option
+ * @param {number} index
+ * @param {boolean} highlighted
+ * @param {RenderCtx} ctx
+ * @returns {VElement}
+ */
+function customMenuItem(option, index, highlighted, ctx) {
+  return h(
+    "div",
+    {
+      class: cx("n-menu-item", "is-custom", highlighted && "is-highlight"),
+      role: "option",
+      "aria-selected": "false",
+      "data-custom": "true",
+      "data-index": String(index),
+      on: {
+        click: (/** @type {MouseEvent} */ event) => {
+          event.stopPropagation();
+          ctx.state.dropdown = null;
+          ctx.requestRender();
+          void ctx.dispatch(option.req);
+        },
+      },
+    },
+    [h("span", { class: "n-menu-text" }, [h("span", { class: "n-menu-label" }, option.value), h("span", { class: "n-menu-sub" }, "not in the list")])],
+  );
+}
+
+/**
  * @param {DropdownModel} model
  * @param {RenderCtx} ctx
  * @returns {VChild[]}
@@ -290,7 +299,8 @@ function menuRows(model, ctx) {
   const rows = [];
   /** @type {string | null} */
   let currentGroup = null;
-  model.filtered.slice(0, VISIBLE_LIMIT).forEach((item, index) => {
+  const visible = model.filtered.slice(0, VISIBLE_LIMIT);
+  visible.forEach((item, index) => {
     const divider = item.divider === "before";
     if (divider && rows.length > 0) rows.push(h("div", { class: "n-menu-divider", role: "separator" }));
     const group = item.group?.trim() ? item.group : null;
@@ -304,6 +314,10 @@ function menuRows(model, ctx) {
   if (model.filtered.length > VISIBLE_LIMIT) {
     rows.push(h("div", { class: "n-menu-more" }, `Type to filter ${model.filtered.length - VISIBLE_LIMIT} more…`));
   }
+  if (model.customOption) {
+    if (rows.length > 0) rows.push(h("div", { class: "n-menu-divider", role: "separator" }));
+    rows.push(customMenuItem(model.customOption, visible.length, visible.length === highlight, ctx));
+  }
   return rows;
 }
 
@@ -314,13 +328,14 @@ function menuRows(model, ctx) {
  */
 function mainColumn(model, ctx) {
   const empty = model.query === "" && model.hasPinnable && model.selectedGroup === null ? "Star an item to pin it here." : "No matches";
+  const totalItems = model.filtered.length + (model.customOption ? 1 : 0);
   const list =
-    model.filtered.length === 0
+    totalItems === 0
       ? h("div", { class: "n-menu-empty" }, empty)
       : h(
           "div",
           {
-            class: cx("n-menu-list", "n-scrollbar", model.filtered.length > SEARCH_THRESHOLD && "is-tall"),
+            class: cx("n-menu-list", "n-scrollbar", totalItems > SEARCH_THRESHOLD && "is-tall"),
             role: "listbox",
             hooks: {
               update: (el) => {
@@ -517,7 +532,8 @@ export function handleDropdownKey(node, ctx, event) {
   const open = ctx.state.dropdown;
   if (!open || open.id !== node.id) return false;
   const model = dropdownModel(node, ctx.state);
-  const count = Math.min(model.filtered.length, VISIBLE_LIMIT);
+  const visible = Math.min(model.filtered.length, VISIBLE_LIMIT);
+  const count = visible + (model.customOption ? 1 : 0);
   if (event.key === "Escape") {
     ctx.state.dropdown = null;
   } else if (event.key === "ArrowDown" && count > 0) {
@@ -525,10 +541,15 @@ export function handleDropdownKey(node, ctx, event) {
   } else if (event.key === "ArrowUp" && count > 0) {
     open.highlight = (open.highlight - 1 + count) % count;
   } else if (event.key === "Enter") {
-    const item = model.filtered[open.highlight];
-    if (!item || item.disabled) return false;
-    ctx.state.dropdown = null;
-    void ctx.dispatch(itemRequest(item, item.id));
+    if (open.highlight === visible && model.customOption) {
+      ctx.state.dropdown = null;
+      void ctx.dispatch(model.customOption.req);
+    } else {
+      const item = model.filtered[open.highlight];
+      if (!item || item.disabled) return false;
+      ctx.state.dropdown = null;
+      void ctx.dispatch(itemRequest(item, item.id));
+    }
   } else {
     return false;
   }

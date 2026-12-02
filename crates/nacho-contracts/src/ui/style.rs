@@ -312,6 +312,14 @@ pub enum DropdownTriggerStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum DropdownSearch {
+    #[default]
+    Auto,
+    Always,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffLineKind {
     #[default]
     Context,
@@ -350,6 +358,8 @@ pub struct DropdownPin {
 pub struct DropdownItem {
     pub id: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
     #[serde(default)]
     pub subtitle: Option<String>,
     #[serde(default)]
