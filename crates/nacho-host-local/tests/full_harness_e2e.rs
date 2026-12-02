@@ -106,6 +106,7 @@ async fn verify_providers_are_pluggable(kernel: &Kernel) -> Result<(), Box<dyn E
         model: Some("claude-sonnet-4-5".to_owned()),
         api_key: Some("sk-ant-test-1234567890".to_owned()),
         base_url: None,
+        account_id: None,
     };
     let saved: ProviderStateRes = call_json(
         kernel,
@@ -361,6 +362,7 @@ async fn token_by_token_sse_streaming_emits_live_deltas_and_clears_draft()
             api_key: Some("test-key".to_owned()),
             max_tokens: None,
             reasoning_effort: None,
+            account_id: None,
         },
         max_steps: 4,
         step_budget: None,
@@ -421,6 +423,7 @@ async fn provider_refresh_models_fetches_live_openrouter_catalog() -> Result<(),
         model: None,
         api_key: Some("sk-or-test-1234567890".to_owned()),
         base_url: Some(format!("http://{addr}")),
+        account_id: None,
     };
     let saved: ProviderStateRes = call_json(
         &kernel,

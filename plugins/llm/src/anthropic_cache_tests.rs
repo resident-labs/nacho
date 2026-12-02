@@ -18,6 +18,7 @@ fn config() -> ModelConfig {
         api_key: Some("sk-ant-test".to_owned()),
         max_tokens: None,
         reasoning_effort: None,
+        account_id: None,
     }
 }
 

@@ -283,6 +283,7 @@ fn save_request_from_payload(
         base_url: field(payload, &url_field)
             .or_else(|| field(payload, "provider_base_url"))
             .or(direct_url),
+        account_id: None,
     }
 }
 
@@ -346,6 +347,7 @@ async fn test_provider<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes
     let request = TestProviderReq {
         provider_id,
         model: None,
+        account_id: None,
     };
     match call_json::<_, _, TestProviderRes>(
         host,
@@ -413,6 +415,7 @@ async fn set_model<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Ho
         provider_id: provider_id.clone(),
         model: model.clone(),
         reasoning_effort: None,
+        account_id: None,
     };
     call_json::<_, _, Value>(host, services::PROVIDERS, "select_model", &request).await?;
     update(host, |studio| studio.selected_provider_id = provider_id).await?;

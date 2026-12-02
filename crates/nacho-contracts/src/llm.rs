@@ -60,6 +60,14 @@ pub struct ModelConfig {
     pub max_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+}
+
+impl ModelConfig {
+    pub fn effective_account_id(&self) -> &str {
+        crate::providers::normalize_account_id(self.account_id.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

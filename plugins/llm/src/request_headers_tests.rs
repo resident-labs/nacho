@@ -11,6 +11,7 @@ fn request(provider: &str) -> CompleteReq {
             api_key: Some("key".to_owned()),
             max_tokens: None,
             reasoning_effort: None,
+            account_id: None,
         },
         messages: vec![ChatMessage {
             role: "user".to_owned(),

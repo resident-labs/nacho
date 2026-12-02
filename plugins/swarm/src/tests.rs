@@ -451,6 +451,7 @@ fn unready_providers_inherits_coordinator_checkpoint_for_workers() {
             api_key: Some("sk-remote".to_owned()),
             max_tokens: None,
             reasoning_effort: None,
+            account_id: None,
         },
         messages: Vec::new(),
         supports_vision: None,

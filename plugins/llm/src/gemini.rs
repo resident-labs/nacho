@@ -447,6 +447,7 @@ mod tests {
                 api_key: Some("gm-test".to_owned()),
                 max_tokens,
                 reasoning_effort: None,
+                account_id: None,
             },
             messages: vec![
                 ChatMessage {
