@@ -2,6 +2,7 @@ import { h } from "./render/h.js";
 import { deepEqual, patchChildren, renderNode } from "./render/index.js";
 import { EMPTY_PLAN, collectHoverGroups, planLayout } from "./render/layout.js";
 import { renderOverlayLayer } from "./render/overlays.js";
+import { downloadFile } from "./render/file-preview.js";
 import { handleDropdownKey } from "./render/dropdown.js";
 import { spinner } from "./render/content.js";
 import { RefreshGate } from "./transport.js";
@@ -201,6 +202,13 @@ export function boot(transport, options = {}) {
       if (payload && typeof payload.text === "string") ctx.copyText(payload.text);
       return;
     }
+    if (req.service === "client.download") {
+      const payload = /** @type {{ url?: unknown, name?: unknown } | null} */ (req.payload);
+      if (payload && typeof payload.url === "string") {
+        void downloadFile(payload.url, typeof payload.name === "string" ? payload.name : "download", ctx);
+      }
+      return;
+    }
     gate.beginAction();
     const sent = await transport.dispatchAction(req).then(
       () => true,
@@ -345,6 +353,14 @@ export function boot(transport, options = {}) {
       stopViewport();
       win.removeEventListener("keydown", onKeyDown);
       hoverStyle.remove();
+      for (const entry of state.fileBlobCache.values()) {
+        if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl);
+      }
+      state.fileBlobCache.clear();
+      for (const entry of state.filePreviews.values()) {
+        if (entry.blobUrl) URL.revokeObjectURL(entry.blobUrl);
+      }
+      state.filePreviews.clear();
     },
   };
 }
