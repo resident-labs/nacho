@@ -68,6 +68,21 @@ pub struct RuntimeDeploymentInventory {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeAuthPrompt {
+    pub title: String,
+    pub instructions: String,
+    pub auth_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callback_placeholder: Option<String>,
+    pub submit_action: String,
+    pub submit_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeTarget {
     pub id: String,
     pub plugin_id: String,
@@ -89,6 +104,8 @@ pub struct RuntimeTarget {
     pub disconnect_action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy_plan: Option<RuntimeDeployPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_prompt: Option<RuntimeAuthPrompt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inventory: Option<RuntimeDeploymentInventory>,
 }

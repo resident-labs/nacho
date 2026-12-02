@@ -490,6 +490,7 @@ fn target(
         connect_label: connect.map(|_| "Sign in".to_owned()),
         disconnect_action: connect.map(|_| "sign_out".to_owned()),
         deploy_plan: None,
+        auth_prompt: None,
         inventory: None,
     }
 }
@@ -742,6 +743,36 @@ fn settings_page_switches_between_runtimes_and_workspaces_tabs() {
     let workspaces_tree = render(&host);
     assert!(workspaces_tree.contains("Local Workspaces"));
     assert!(workspaces_tree.contains("workspace_path"));
+}
+
+#[test]
+fn settings_runtimes_renders_auth_prompt_panel() {
+    let mut list = runtimes(false);
+    list.runtimes[1].readiness = RuntimeReadiness::SettingUp;
+    list.runtimes[1].auth_prompt = Some(nacho_contracts::runtime::RuntimeAuthPrompt {
+        title: "Sign in to Cloudflare".to_owned(),
+        instructions: "Open the link below.".to_owned(),
+        auth_url: ["https:", "/", "/dash.cloudflare.com/oauth2/auth?state=s1"].concat(),
+        callback_placeholder: Some("Paste redirect URL".to_owned()),
+        submit_action: "submit_auth_callback".to_owned(),
+        submit_label: "Complete sign-in".to_owned(),
+        cancel_action: Some("cancel_auth".to_owned()),
+        error: None,
+    });
+    let host = FakeHost {
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(list),
+        projects: Mutex::new(projects()),
+        ..FakeHost::default()
+    };
+    assert!(action(&host, "set_settings_tab", json!({ "tab": "runtimes" })).ok);
+    let tree = render(&host);
+    assert!(tree.contains("Sign in to Cloudflare"));
+    assert!(tree.contains("Open sign-in page"));
+    assert!(tree.contains("runtime-auth-copy-cloudflare"));
+    assert!(tree.contains("runtime-auth-callback-cloudflare"));
+    assert!(tree.contains("runtime-auth-submit-cloudflare"));
+    assert!(tree.contains("runtime-auth-cancel-cloudflare"));
 }
 
 #[test]

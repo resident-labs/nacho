@@ -705,3 +705,6 @@ fn native_manifest_matches_cloudflare_contract() {
 
 #[path = "tests_sandbox.rs"]
 mod tests_sandbox;
+
+#[path = "tests_auth.rs"]
+mod tests_auth;

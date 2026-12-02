@@ -1,5 +1,7 @@
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod api;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod auth;
 #[cfg(feature = "native")]
 mod cache;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
@@ -10,6 +12,8 @@ mod guest;
 mod host;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod inventory;
+#[cfg(feature = "native")]
+mod login_proc;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod manifest;
 #[cfg(feature = "native")]

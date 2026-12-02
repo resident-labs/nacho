@@ -1,17 +1,20 @@
 use std::sync::Mutex;
 
 use nacho_contracts::runtime::{ComputeSessionReq, RemoteGitDiffReq};
+use nacho_contracts::ui::UiActionReq;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
 use crate::api;
 use crate::cache::RemoteCache;
 use crate::host::{Host, HostError, HostFuture};
+use crate::login_proc::LoginManager;
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 
 pub struct RuntimeCloudflareNativePlugin {
     ctx: Mutex<Option<Context>>,
     cache: RemoteCache,
+    login: LoginManager,
 }
 
 impl RuntimeCloudflareNativePlugin {
@@ -19,6 +22,7 @@ impl RuntimeCloudflareNativePlugin {
         Self {
             ctx: Mutex::new(None),
             cache: RemoteCache::default(),
+            login: LoginManager::default(),
         }
     }
 
@@ -103,6 +107,7 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
 
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            self.login.shutdown();
             let ctx = self
                 .ctx
                 .lock()
@@ -130,6 +135,11 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             {
                 return Ok(cached);
             }
+            if service == SERVICE
+                && let Some(login_out) = self.try_login_action(ctx.clone(), method, &value).await?
+            {
+                return Ok(login_out);
+            }
             let session_to_clear = session_for_invalidation(method, &value);
             let clear_all = method == "sign_out" || method == "sleep_all";
             let host = ContextHost { ctx };
@@ -147,6 +157,32 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
 }
 
 impl RuntimeCloudflareNativePlugin {
+    async fn try_login_action(
+        &self,
+        ctx: Context,
+        method: &str,
+        value: &Value,
+    ) -> Result<Option<Payload>, KernelError> {
+        let (action, payload) = if method == "ui_action" {
+            let req: UiActionReq = serde_json::from_value(value.clone())
+                .map_err(|e| KernelError::Serialization(e.to_string()))?;
+            (req.action_id, req.payload)
+        } else {
+            (method.to_owned(), value.clone())
+        };
+        if action == "sign_out" {
+            self.login.shutdown_and_wait().await;
+            return Ok(None);
+        }
+        let res = match action.as_str() {
+            "sign_in" | "confirm_deploy" => self.login.start(ctx).await,
+            "submit_auth_callback" => self.login.submit_callback(ctx, payload).await,
+            "cancel_auth" => self.login.cancel(ctx).await,
+            _ => return Ok(None),
+        };
+        let out = res.map_err(kernel_error)?;
+        Ok(Some(Payload::json(&out)?))
+    }
     async fn try_cached(
         &self,
         ctx: Context,

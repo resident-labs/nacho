@@ -81,7 +81,7 @@ pub(crate) async fn provision<H: Host>(
     })
 }
 
-async fn whoami<H: Host>(host: &H) -> Result<Option<String>, HostError> {
+pub(crate) async fn whoami<H: Host>(host: &H) -> Result<Option<String>, HostError> {
     let res = run_wrangler(host, ".", "whoami", None).await?;
     let text = combined(&res);
     let signed_in = res.exit_code == 0 && !text.to_ascii_lowercase().contains("not authenticated");
