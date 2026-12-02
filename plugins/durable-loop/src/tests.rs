@@ -39,6 +39,7 @@ mod midstream_stop;
 mod pairing;
 mod prompt_hook;
 mod resume;
+mod turn_hooks;
 
 fn model_config() -> ModelConfig {
     ModelConfig {

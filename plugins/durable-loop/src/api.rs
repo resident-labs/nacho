@@ -8,6 +8,7 @@ use crate::clear;
 use crate::commands;
 use crate::compact;
 use crate::driver;
+use crate::external;
 use crate::host::{Host, HostError, decode, encode};
 use crate::store;
 
@@ -77,6 +78,7 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
     store::cancel(host, &request.session_id).await?;
+    external::cancel(host, &request.session_id).await;
     let _ = host
         .call(
             services::SHELL_LOCAL,

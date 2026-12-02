@@ -38,6 +38,7 @@ pub mod topics {
     pub const AGENT_STEP: &str = "agent.step";
     pub const AGENT_SYSTEM_PROMPT: &str = "agent.system_prompt";
     pub const AGENT_POST_COMPACT: &str = "agent.post_compact";
+    pub const AGENT_PRE_TURN: &str = "agent.pre_turn";
     pub const AGENT_PRE_MODEL: &str = "agent.pre_model";
     pub const AGENT_THINKING: &str = "agent.thinking";
     pub const AGENT_DELTA: &str = "agent.delta";
