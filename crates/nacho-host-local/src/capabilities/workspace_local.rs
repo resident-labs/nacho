@@ -23,7 +23,7 @@ const DEFAULT_LIST_LIMIT: usize = 200;
 const DEFAULT_SEARCH_LIMIT: usize = 60;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-const MAX_TIMEOUT_MS: u64 = 120_000;
+const MAX_TIMEOUT_MS: u64 = 600_000;
 const GIT_CACHE_TTL: Duration = Duration::from_secs(5);
 const SKIP_DIRS: [&str; 6] = [".git", "target", "node_modules", ".next", "dist", ".wrangler"];
 

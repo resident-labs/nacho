@@ -5,7 +5,7 @@ use crate::host::{Host, HostError, call_json};
 
 const WORKER_DIR: &str = "plugins/runtime-cloudflare/worker";
 const R2_BUCKET: &str = "nacho-storage";
-const SHELL_TIMEOUT_MS: u64 = 180_000;
+const SHELL_TIMEOUT_MS: u64 = 600_000;
 
 pub(crate) struct ProvisionedWorker {
     pub account: String,
