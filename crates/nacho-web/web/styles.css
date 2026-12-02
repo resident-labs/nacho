@@ -1963,14 +1963,18 @@ button {
 .n-tray {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+  padding-top: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .n-tray-thumb {
   position: relative;
   width: 58px;
   height: 58px;
-  overflow: hidden;
+  overflow: visible;
   border: 1px solid var(--nacho-border);
   border-radius: 10px;
   background: var(--nacho-panel);
@@ -1990,6 +1994,8 @@ button {
   height: 100%;
   padding: 0;
   border: 0;
+  border-radius: 9px;
+  overflow: hidden;
   background: transparent;
   cursor: zoom-in;
 }
@@ -2003,18 +2009,18 @@ button {
 
 .n-tray-remove {
   position: absolute;
-  top: 3px;
-  right: 3px;
+  top: -6px;
+  right: -6px;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   padding: 0;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  border-radius: 6px;
-  background: rgba(0, 0, 0, 0.74);
-  color: #ffffff;
+  border: 1px solid var(--nacho-border-strong);
+  border-radius: 999px;
+  background: var(--nacho-card);
+  color: var(--nacho-text);
   cursor: pointer;
 }
 
@@ -2022,6 +2028,123 @@ button {
   .n-tray-remove:hover {
     border-color: rgba(255, 255, 255, 0.44);
     background: rgba(0, 0, 0, 0.91);
+  }
+}
+
+.n-tray-thumb.is-uploading img {
+  opacity: 0.45;
+}
+
+.n-tray-uploading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.32);
+  color: #ffffff;
+  pointer-events: none;
+}
+
+.n-tray-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: min(240px, 100%);
+  height: 44px;
+  padding: 0 8px 0 6px;
+  border: 1px solid var(--nacho-border);
+  border-radius: 10px;
+  background: var(--nacho-panel);
+  animation: n-scale-in 0.16s var(--n-ease) both;
+  transition: border-color 0.12s ease;
+}
+
+@media (any-hover: hover), not all and (pointer: coarse) {
+  .n-tray-file:hover {
+    border-color: var(--nacho-border-strong);
+  }
+}
+
+.n-tray-file.is-uploading {
+  opacity: 0.72;
+}
+
+.n-tray-ext {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 34px;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--nacho-border);
+  border-radius: 7px;
+  background: var(--nacho-card);
+  color: var(--nacho-muted);
+  font-family: var(--n-font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.n-tray-file-meta {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  gap: 1px;
+}
+
+.n-tray-file-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 15px;
+  color: var(--nacho-text);
+}
+
+.n-tray-file-size {
+  font-size: 10.5px;
+  line-height: 13px;
+  color: var(--nacho-muted);
+}
+
+.n-tray-file-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--nacho-muted);
+  cursor: pointer;
+}
+
+@media (any-hover: hover), not all and (pointer: coarse) {
+  .n-tray-file-remove:hover {
+    background: var(--nacho-hover);
+    color: var(--nacho-text);
+  }
+}
+
+@media (max-width: 640px) {
+  .n-tray-file {
+    max-width: 100%;
+  }
+
+  .n-tray-file-remove,
+  .n-composer .n-attach {
+    min-width: 36px;
+    min-height: 36px;
   }
 }
 
