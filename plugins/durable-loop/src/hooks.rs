@@ -1,5 +1,5 @@
 use nacho_contracts::agent::{
-    LoopCheckpoint, PreModelMessage, PreModelPayload, SystemPromptPayload,
+    LoopCheckpoint, PreModelMessage, PreModelPayload, PreTurnPayload, SystemPromptPayload,
 };
 use nacho_contracts::llm::ChatMessage;
 use nacho_contracts::topics;
@@ -70,6 +70,27 @@ fn compose_system_prompt(mut payload: SystemPromptPayload) -> String {
         }
     }
     parts.join("\n\n")
+}
+
+pub(crate) async fn emit_pre_turn<H: Host>(
+    host: &H,
+    checkpoint: &LoopCheckpoint,
+) -> PreTurnPayload {
+    let initial = PreTurnPayload {
+        session_id: checkpoint.session_id.clone(),
+        turn_id: checkpoint.turn_id,
+        model_config: checkpoint.model_config.clone(),
+        account_id: None,
+        external_loop_service: None,
+        abort_reason: None,
+    };
+    let Ok(payload) = encode(&initial) else {
+        return initial;
+    };
+    match host.emit(topics::AGENT_PRE_TURN, payload).await {
+        Ok(value) => serde_json::from_value(value).unwrap_or(initial),
+        Err(_) => initial,
+    }
 }
 
 pub(crate) async fn collect_pre_model<H: Host>(

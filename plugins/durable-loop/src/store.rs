@@ -28,6 +28,8 @@ pub(crate) struct LoopStatus {
     pub step: u32,
     #[serde(default)]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_service: Option<String>,
 }
 
 pub(crate) async fn load<H: Host>(
@@ -71,14 +73,36 @@ pub(crate) async fn append<H: Host>(
     call_void(host, services::SESSION, "append_event", &request).await
 }
 
+#[cfg(test)]
 pub(crate) async fn start_turn<H: Host>(host: &H, session_id: &str) {
+    start_turn_with(host, session_id, None).await;
+}
+
+pub(crate) async fn start_turn_with<H: Host>(
+    host: &H,
+    session_id: &str,
+    external_service: Option<String>,
+) {
     clear_cancel(host, session_id).await;
     let status = LoopStatus {
         running: true,
         step: 0,
         detail: None,
+        external_service,
     };
     let _ = put_status(host, session_id, &status).await;
+}
+
+pub(crate) async fn active_external_service<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Option<String> {
+    let status = load_status(host, session_id).await;
+    if status.running {
+        status.external_service
+    } else {
+        None
+    }
 }
 
 pub(crate) async fn resume_turn<H: Host>(host: &H, session_id: &str, step: u32) {
@@ -100,6 +124,7 @@ pub(crate) async fn finish_turn<H: Host>(host: &H, session_id: &str) {
     clear_cancel(host, session_id).await;
     let mut status = load_status(host, session_id).await;
     status.running = false;
+    status.external_service = None;
     let _ = put_status(host, session_id, &status).await;
 }
 
