@@ -40,6 +40,7 @@ mod midstream_stop;
 mod pairing;
 mod prompt_hook;
 mod resume;
+mod stop_before_dispatch;
 mod telemetry;
 mod turn_hooks;
 
