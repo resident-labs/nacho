@@ -1,5 +1,5 @@
 use nacho_contracts::agent::{
-    CancelRequestedPayload, CompactReq, ResumeReq, RunTurnReq, SteerReq, SteerRes,
+    CancelRequestedPayload, CompactReq, LoopPhase, ResumeReq, RunTurnReq, SteerReq, SteerRes,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
@@ -12,7 +12,6 @@ use crate::compact;
 use crate::driver;
 use crate::external;
 use crate::host::{Host, HostError, decode, encode};
-use crate::machine;
 use crate::store;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
@@ -85,7 +84,12 @@ async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value,
         .await
         .ok()
         .flatten()
-        .filter(|checkpoint| !machine::terminal(&checkpoint.phase))
+        .filter(|checkpoint| {
+            matches!(
+                checkpoint.phase,
+                LoopPhase::PendingModel | LoopPhase::PendingExec { .. }
+            )
+        })
         .map(|checkpoint| checkpoint.turn_id);
     store::cancel(host, &session_id).await?;
     let payload = encode(&CancelRequestedPayload {

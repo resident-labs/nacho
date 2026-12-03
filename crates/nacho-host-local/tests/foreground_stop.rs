@@ -5,8 +5,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nacho_contracts::agent::{CancelRequestedPayload, LoopPhase, TurnRes};
+use nacho_contracts::agent::{CancelRequestedPayload, LoopCheckpoint, LoopPhase, TurnRes};
 use nacho_contracts::projects::ProjectInfo;
+use nacho_contracts::session::CheckpointGetRes;
 use nacho_contracts::{services, topics};
 use nacho_host_local::boot_full_kernel_with_options;
 use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
@@ -117,6 +118,34 @@ async fn stop_started_tool(kernel: &Kernel, project: &Path) -> Result<(), Box<dy
     Ok(())
 }
 
+async fn stop_idle_checkpoint(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    let saved: CheckpointGetRes = call(
+        kernel,
+        services::SESSION,
+        "get_checkpoint",
+        json!({ "session_id": SESSION_ID }),
+    )
+    .await?
+    .parse_json()?;
+    let mut checkpoint: LoopCheckpoint = serde_json::from_value(saved.checkpoint.unwrap())?;
+    checkpoint.phase = LoopPhase::Idle;
+    call(
+        kernel,
+        services::SESSION,
+        "save_checkpoint",
+        json!({ "session_id": SESSION_ID, "checkpoint": checkpoint }),
+    )
+    .await?;
+    call(
+        kernel,
+        services::RUNTIMES,
+        "cancel_turn",
+        json!({ "session_id": SESSION_ID }),
+    )
+    .await?;
+    Ok(())
+}
+
 async fn stop_foreground_shell(project: &Path) -> Result<(), Box<dyn Error>> {
     let (kernel, _) = boot_full_kernel_with_options(None, true).await?;
     let mock = Arc::new(ShellMockModel::default());
@@ -143,12 +172,19 @@ async fn stop_foreground_shell(project: &Path) -> Result<(), Box<dyn Error>> {
         }
     );
     assert!(!project.join("finished").exists());
+    stop_idle_checkpoint(&kernel).await?;
     assert_eq!(
         mock.0.lock().unwrap().as_slice(),
-        [CancelRequestedPayload {
-            session_id: SESSION_ID.to_owned(),
-            turn_id: Some(turn.turn_id),
-        }]
+        [
+            CancelRequestedPayload {
+                session_id: SESSION_ID.to_owned(),
+                turn_id: Some(turn.turn_id)
+            },
+            CancelRequestedPayload {
+                session_id: SESSION_ID.to_owned(),
+                turn_id: None
+            },
+        ]
     );
     Ok(())
 }
