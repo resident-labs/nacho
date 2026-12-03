@@ -62,7 +62,11 @@ impl PluginInstance for ShellMockModel {
 
     fn on_event<'a>(&'a self, _: &'a str, data: Payload) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            self.0.lock().unwrap().push(data.parse_json()?);
+            let request = data.parse_json()?;
+            self.0
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .push(request);
             Ok(())
         })
     }
@@ -127,7 +131,8 @@ async fn stop_idle_checkpoint(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
     )
     .await?
     .parse_json()?;
-    let mut checkpoint: LoopCheckpoint = serde_json::from_value(saved.checkpoint.unwrap())?;
+    let mut checkpoint: LoopCheckpoint =
+        serde_json::from_value(saved.checkpoint.ok_or("expected a saved Stop checkpoint")?)?;
     checkpoint.phase = LoopPhase::Idle;
     call(
         kernel,
@@ -174,7 +179,10 @@ async fn stop_foreground_shell(project: &Path) -> Result<(), Box<dyn Error>> {
     assert!(!project.join("finished").exists());
     stop_idle_checkpoint(&kernel).await?;
     assert_eq!(
-        mock.0.lock().unwrap().as_slice(),
+        mock.0
+            .lock()
+            .map_err(|_| "cancel request recorder poisoned")?
+            .as_slice(),
         [
             CancelRequestedPayload {
                 session_id: SESSION_ID.to_owned(),
