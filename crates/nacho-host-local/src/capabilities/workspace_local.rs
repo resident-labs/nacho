@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use nacho_contracts::agent::CancelRequestedPayload;
 use nacho_contracts::projects::{
     GitChangedFile, GitDiffReq, GitDiffRes, GitStatusReq, GitStatusRes, GitWorktreeAddReq,
     GitWorktreeAddRes, GitWorktreeRemoveReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq,
     LocalFsListRes, LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes,
     LocalFsWriteReq, SearchHit, ShellCancelReq, ShellRunReq, ShellRunRes,
 };
+use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::ui::{DiffLine, DiffLineKind};
 use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
@@ -249,7 +249,7 @@ impl PluginInstance for LocalWorkspacePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             if topic == topics::AGENT_CANCEL_REQUESTED {
-                let request: CancelRequestedPayload = data.parse_json()?;
+                let request: CancelTurnReq = data.parse_json()?;
                 self.cancel_session_shells(&request.session_id);
             }
             Ok(())

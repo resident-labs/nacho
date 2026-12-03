@@ -1,6 +1,4 @@
-use nacho_contracts::agent::{
-    CancelRequestedPayload, CompactReq, LoopPhase, ResumeReq, RunTurnReq, SteerReq, SteerRes,
-};
+use nacho_contracts::agent::{CompactReq, ResumeReq, RunTurnReq, SteerReq, SteerRes};
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::topics;
@@ -79,27 +77,12 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
 }
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
-    let session_id = request.session_id;
-    let turn_id = store::load(host, &session_id)
-        .await
-        .ok()
-        .flatten()
-        .filter(|checkpoint| {
-            matches!(
-                checkpoint.phase,
-                LoopPhase::PendingModel | LoopPhase::PendingExec { .. }
-            )
-        })
-        .map(|checkpoint| checkpoint.turn_id);
-    store::cancel(host, &session_id).await?;
-    let payload = encode(&CancelRequestedPayload {
-        session_id: session_id.clone(),
-        turn_id,
-    })?;
+    store::cancel(host, &request.session_id).await?;
+    let payload = encode(&request)?;
     let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
-    external::cancel(host, &session_id).await;
+    external::cancel(host, &request.session_id).await;
     let payload = json!({
-        "session_id": session_id,
+        "session_id": request.session_id,
         "action": "cancel"
     });
     let _ = host.emit(topics::UI_UPDATED, payload).await;
