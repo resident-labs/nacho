@@ -68,6 +68,7 @@ fn sandbox_tools_and_capacity_roundtrip() {
         session_id: "s-3".to_owned(),
         tool_name: "run_command".to_owned(),
         arguments: json!({ "command": "pwd" }),
+        host_only: false,
     };
     let raw_invoke = serde_json::to_value(&invoke_req).unwrap();
     let decoded_invoke: SandboxInvokeToolReq = serde_json::from_value(raw_invoke).unwrap();
