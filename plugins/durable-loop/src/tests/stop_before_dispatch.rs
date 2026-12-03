@@ -68,6 +68,7 @@ fn stop_during_tool_lookup_prevents_dispatch() {
 
     block_on(api::dispatch(
         &host,
+        services::LOOP,
         "cancel_turn",
         json!({"session_id": "session"}),
     ))
