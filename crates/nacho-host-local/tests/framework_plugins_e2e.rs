@@ -156,6 +156,7 @@ impl PluginInstance for LoopHooksPlugin {
                     images: Vec::new(),
                     attachments: Vec::new(),
                     visible: false,
+                    drop_on_compaction: false,
                 });
                 return Ok(InterceptOutcome::Pass(Payload::json(&payload)?));
             }

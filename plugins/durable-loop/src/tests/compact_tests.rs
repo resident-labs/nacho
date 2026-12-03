@@ -37,7 +37,7 @@ pub(super) fn stored_checkpoint(host: &FakeHost) -> LoopCheckpoint {
         .unwrap()
 }
 
-fn compact_request() -> CompactReq {
+pub(super) fn compact_request() -> CompactReq {
     CompactReq {
         session_id: "session".to_owned(),
     }

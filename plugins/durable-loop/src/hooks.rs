@@ -133,6 +133,11 @@ pub(crate) async fn commit_pre_model<H: Host>(
             json!({"role": "user", "content": &msg.content, "images": &msg.images})
         };
         store::append(host, &checkpoint.session_id, kind, payload).await?;
+        if !msg.visible && msg.drop_on_compaction {
+            checkpoint
+                .drop_on_compaction_indices
+                .push(checkpoint.messages.len());
+        }
         checkpoint.messages.push(ChatMessage {
             role: "user".to_owned(),
             content: msg.content,

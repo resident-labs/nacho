@@ -29,6 +29,8 @@ pub struct LoopCheckpoint {
     pub max_steps: u32,
     pub phase: LoopPhase,
     pub messages: Vec<ChatMessage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub drop_on_compaction_indices: Vec<usize>,
     pub model_config: ModelConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_vision: Option<bool>,
@@ -127,6 +129,8 @@ pub struct PreModelMessage {
     pub attachments: Vec<crate::file_store::AttachmentRef>,
     #[serde(default = "default_true")]
     pub visible: bool,
+    #[serde(default)]
+    pub drop_on_compaction: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
