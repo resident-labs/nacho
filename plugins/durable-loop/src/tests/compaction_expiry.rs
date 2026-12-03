@@ -191,3 +191,80 @@ fn compaction_without_a_split_preserves_expiry_marks_until_clear() {
     assert!(after.messages.is_empty());
     assert!(after.drop_on_compaction_indices.is_empty());
 }
+
+#[test]
+fn summary_overflow_does_not_retry_when_only_one_older_input_survives_filtering() {
+    let host = FakeHost::default();
+    let mut state = checkpoint(4);
+    let large = "x".repeat(68_000);
+    state.messages = vec![
+        json_message("system", "head"),
+        json_message("user", &large),
+        json_message("user", &format!("expiring {large}")),
+        json_message("assistant", "recent answer"),
+    ];
+    state.drop_on_compaction_indices = vec![2];
+    block_on(store::save(&host, &state)).unwrap();
+    let before = serde_json::to_value(&state).unwrap();
+    host.complete_errors
+        .lock()
+        .unwrap()
+        .push_back(HostError::new("provider", "context length exceeded"));
+
+    let error = block_on(compact::compact(&host, compact_request())).unwrap_err();
+
+    assert_eq!(error.message, "context length exceeded");
+    let calls = requests(&host);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].messages[1].content, format!("[user] {large}"));
+    assert_eq!(
+        serde_json::to_value(stored_checkpoint(&host)).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn new_turn_appends_tool_repair_and_marks_without_shifting_positions() {
+    let host = FakeHost::default();
+    let mut state = checkpoint(4);
+    state.messages = vec![
+        json_message("system", "head"),
+        json_message("user", "early prompt"),
+        json_message("assistant", &"x".repeat(68_000)),
+    ];
+    block_on(crate::hooks::commit_pre_model(
+        &host,
+        &mut state,
+        vec![input("old marked input", false)],
+    ))
+    .unwrap();
+    let call = tool_call("unanswered", r#"{"code":"x"}"#);
+    let advance = machine::accept_model(&mut state, response("", vec![call.clone()]));
+    assert!(matches!(advance, machine::Advance::Exec(_)));
+    block_on(store::save(&host, &state)).unwrap();
+
+    run_with_inputs(&host, "new prompt", vec![input("new marked input", false)]);
+
+    let before = stored_checkpoint(&host);
+    assert_eq!(before.drop_on_compaction_indices, [3, 7]);
+    assert_eq!(before.messages[3].content, "old marked input");
+    assert_eq!(before.messages[7].content, "new marked input");
+    let repair = &before.messages[5];
+    assert_eq!(repair.role, "tool");
+    assert_eq!(repair.tool_call_id.as_deref(), Some(call.id.as_str()));
+    assert_eq!(repair.content, "no result: previous turn was interrupted");
+    queue_completions(&host, &["summary"]);
+
+    let result = block_on(compact::compact(&host, compact_request())).unwrap();
+    assert!(result.compacted);
+    let after = stored_checkpoint(&host);
+    assert!(after.drop_on_compaction_indices.is_empty());
+    assert_eq!(after.messages[2].tool_calls[0].id, call.id);
+    assert_eq!(after.messages[3].tool_call_id, repair.tool_call_id);
+    assert_eq!(after.messages[3].content, repair.content);
+    let contents: Vec<_> = after.messages[4..]
+        .iter()
+        .map(|m| m.content.as_str())
+        .collect();
+    assert_eq!(contents, ["new prompt", "done"]);
+}

@@ -199,7 +199,7 @@ async fn summarize<H: Host>(
     let summary = match request_summary(host, model, older).await {
         Err(error) if is_context_overflow(&error) => {
             let trimmed = drop_oldest_half(older);
-            if trimmed.is_empty() {
+            if trimmed.is_empty() || trimmed.len() >= older.len() {
                 return Err(error);
             }
             request_summary(host, model, trimmed).await
