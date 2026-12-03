@@ -177,6 +177,7 @@ fn configure_and_invoke_repo_and_pr_tools() {
         session_id: "s1".to_owned(),
         tool_name: "github_create_repo".to_owned(),
         arguments: json!({"name": "demo", "private": true}),
+        host_only: false,
     };
     let repo_res: InvokeToolRes = serde_json::from_value(
         run(api::dispatch(&host, services::GITHUB, "invoke_tool", json!(repo_call))).unwrap(),
@@ -188,6 +189,7 @@ fn configure_and_invoke_repo_and_pr_tools() {
         session_id: "s1".to_owned(),
         tool_name: "github_create_pr".to_owned(),
         arguments: json!({"owner": "octocat", "repo": "demo", "title": "Add feature", "head": "feat/x"}),
+        host_only: false,
     };
     let pr_res: InvokeToolRes = serde_json::from_value(
         run(api::dispatch(&host, services::GITHUB, "invoke_tool", json!(pr_call))).unwrap(),

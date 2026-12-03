@@ -21,11 +21,13 @@ pub struct ListToolsRes {
     pub tools: Vec<ToolDef>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct InvokeToolReq {
     pub session_id: String,
     pub tool_name: String,
     pub arguments: serde_json::Value,
+    #[serde(default)]
+    pub host_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

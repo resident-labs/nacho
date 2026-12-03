@@ -478,6 +478,7 @@ fn invoke(host: &FakeHost, name: &str, arguments: Value) -> InvokeToolRes {
         session_id: "s1".to_owned(),
         tool_name: name.to_owned(),
         arguments,
+        host_only: false,
     };
     decode(call(host, "invoke", encode(&request).unwrap()).unwrap()).unwrap()
 }
@@ -819,4 +820,19 @@ fn sandbox_error_never_falls_back_to_local_shell_or_fs() {
     assert!(!run_res.ok);
     assert!(run_res.output.contains("sandbox unreachable"));
     assert!(!run_res.output.contains("ran: pwd"));
+}
+
+#[test]
+fn host_only_invoke_bypasses_sandbox_routing() {
+    let host = FakeHost::with_sandbox("sandbox-router", true);
+    let request = InvokeToolReq {
+        session_id: "s1".to_owned(),
+        tool_name: "run_command".to_owned(),
+        arguments: json!({ "command": "pwd" }),
+        host_only: true,
+    };
+    let response: InvokeToolRes =
+        decode(call(&host, "invoke", encode(&request).unwrap()).unwrap()).unwrap();
+    assert!(response.ok);
+    assert_eq!(response.output, "ran: pwd");
 }

@@ -28,9 +28,10 @@ pub(crate) async fn dispatch_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
-    if sandbox::session_sandbox(host, &request.session_id)
-        .await?
-        .is_some()
+    if !request.host_only
+        && sandbox::session_sandbox(host, &request.session_id)
+            .await?
+            .is_some()
     {
         return dispatch_sandbox_tool(host, request).await;
     }

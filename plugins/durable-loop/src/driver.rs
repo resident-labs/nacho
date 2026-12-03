@@ -503,6 +503,7 @@ async fn invoke_tool<H: Host>(
         session_id: checkpoint.session_id.clone(),
         tool_name: call.name.clone(),
         arguments: call.arguments.clone(),
+        host_only: false,
     };
     let response: InvokeToolRes = call_json(host, services::TOOLS, "invoke", &request).await?;
     serde_json::to_value(&response)
