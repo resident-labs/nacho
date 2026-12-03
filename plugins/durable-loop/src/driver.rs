@@ -2,7 +2,7 @@ use nacho_contracts::agent::{
     LoopCheckpoint, LoopPhase, PreTurnPayload, PromptUsage, ResumeReq, RunTurnReq, TurnRes,
 };
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
-use nacho_contracts::llm::{CompleteReq, CompleteRes, ToolDef};
+use nacho_contracts::llm::{CompleteReq, CompleteRes, TokenUsage, ToolDef};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsReq, ListToolsRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
@@ -242,10 +242,18 @@ async fn model_step<H: Host>(
     store::clear_stream(host, &checkpoint.session_id).await;
     match result {
         Ok(response) => {
+            let token_usage = response.usage.clone();
             let usage = prompt_usage(&request, &response);
             let advance = machine::accept_model(checkpoint, response);
             checkpoint.prompt_usage = usage.or(checkpoint.prompt_usage);
-            persist_model(host, checkpoint, advance, &mut state.last_pre_model_step).await
+            persist_model(
+                host,
+                checkpoint,
+                advance,
+                token_usage,
+                &mut state.last_pre_model_step,
+            )
+            .await
         }
         Err(error) => {
             recover_model_error(host, checkpoint, error, state.account_id.as_deref()).await
@@ -292,17 +300,25 @@ async fn persist_model<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
     advance: Advance,
+    token_usage: Option<TokenUsage>,
     last_pre_model_step: &mut Option<u32>,
 ) -> Result<(), HostError> {
     if store::is_cancelled(host, &checkpoint.session_id).await {
-        return stop_after_model(host, checkpoint, advance).await;
+        return stop_after_model(host, checkpoint, advance, token_usage).await;
     }
     store::save(host, checkpoint).await?;
     match advance {
-        Advance::Exec(Some(text)) => on_assistant_prelude(host, checkpoint, text).await,
-        Advance::Exec(None) => Ok(()),
-        Advance::Done(answer) => on_done(host, checkpoint, answer, last_pre_model_step).await,
-        Advance::Failed(error) => on_failure(host, checkpoint, error).await,
+        Advance::Exec(Some(text)) => {
+            on_assistant_prelude(host, checkpoint, text, token_usage).await
+        }
+        Advance::Exec(None) => append_step_usage(host, checkpoint, token_usage).await,
+        Advance::Done(answer) => {
+            on_done(host, checkpoint, answer, token_usage, last_pre_model_step).await
+        }
+        Advance::Failed(error) => {
+            append_step_usage(host, checkpoint, token_usage).await?;
+            on_failure(host, checkpoint, error).await
+        }
     }
 }
 
@@ -310,21 +326,51 @@ async fn stop_after_model<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
     advance: Advance,
+    token_usage: Option<TokenUsage>,
 ) -> Result<(), HostError> {
     if let Advance::Done(text) | Advance::Exec(Some(text)) = advance
         && !text.trim().is_empty()
     {
-        on_assistant_prelude(host, checkpoint, text).await?;
+        on_assistant_prelude(host, checkpoint, text, token_usage).await?;
+    } else {
+        append_step_usage(host, checkpoint, token_usage).await?;
     }
     cancelled(host, checkpoint).await
+}
+
+fn assistant_event(content: &str, token_usage: Option<TokenUsage>) -> Value {
+    let mut event = json!({"role": "assistant", "content": content});
+    if let Some(usage) = token_usage
+        && let Some(obj) = event.as_object_mut()
+    {
+        obj.insert("usage".to_owned(), json!(usage));
+    }
+    event
+}
+
+async fn append_step_usage<H: Host>(
+    host: &H,
+    checkpoint: &LoopCheckpoint,
+    token_usage: Option<TokenUsage>,
+) -> Result<(), HostError> {
+    let Some(usage) = token_usage else {
+        return Ok(());
+    };
+    let event = json!({
+        "turn_id": checkpoint.turn_id,
+        "step": checkpoint.step,
+        "usage": usage,
+    });
+    store::append(host, &checkpoint.session_id, "model_usage", event).await
 }
 
 async fn on_assistant_prelude<H: Host>(
     host: &H,
     checkpoint: &LoopCheckpoint,
     content: String,
+    token_usage: Option<TokenUsage>,
 ) -> Result<(), HostError> {
-    let event = json!({"role": "assistant", "content": &content});
+    let event = assistant_event(&content, token_usage);
     store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
     emit_ui(host, checkpoint).await;
     Ok(())
@@ -356,11 +402,14 @@ async fn on_done<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
     answer: String,
+    token_usage: Option<TokenUsage>,
     last_pre_model_step: &mut Option<u32>,
 ) -> Result<(), HostError> {
     if !answer.trim().is_empty() {
-        let event = json!({"role": "assistant", "content": &answer});
+        let event = assistant_event(&answer, token_usage);
         store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
+    } else {
+        append_step_usage(host, checkpoint, token_usage).await?;
     }
     if !store::is_cancelled(host, &checkpoint.session_id).await
         && checkpoint.step < checkpoint.max_steps
@@ -415,6 +464,7 @@ async fn exec_step<H: Host>(
     call: ExecCall,
 ) -> Result<(), HostError> {
     emit_tool_call(host, checkpoint, &call).await?;
+    let started_ms = host.now_ms();
     let (result, ok) = match execute_call(host, checkpoint, &call).await {
         Ok(value) => {
             let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
@@ -422,13 +472,16 @@ async fn exec_step<H: Host>(
         }
         Err(error) => (failure_value(&error.message), false),
     };
+    let duration_ms = started_ms
+        .zip(host.now_ms())
+        .map(|(start, end)| end.saturating_sub(start));
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
     }
     let serialized = serde_json::to_string(&result).unwrap_or_default();
     let next_phase = machine::accept_tool_result(checkpoint, &call.call_id, &serialized);
     store::save(host, checkpoint).await?;
-    let payload = json!({"call_id": call.call_id, "ok": ok, "result": result});
+    let payload = tool_result_payload(&call, ok, duration_ms, result);
     store::append(host, &checkpoint.session_id, "tool_result", payload.clone()).await?;
     let _ = host.emit(topics::AGENT_TOOL_RESULT, payload).await;
     let _ = host
@@ -439,6 +492,34 @@ async fn exec_step<H: Host>(
     }
     emit_ui(host, checkpoint).await;
     Ok(())
+}
+
+fn tool_result_payload(
+    call: &ExecCall,
+    ok: bool,
+    duration_ms: Option<u64>,
+    result: Value,
+) -> Value {
+    let backend = result
+        .get("backend_used")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let mut payload = json!({
+        "call_id": call.call_id,
+        "name": call.name,
+        "ok": ok,
+        "result": result,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(ms) = duration_ms {
+            obj.insert("duration_ms".to_owned(), json!(ms));
+        }
+        if let Some(backend_used) = backend {
+            obj.insert("backend_used".to_owned(), json!(backend_used));
+        }
+    }
+    payload
 }
 
 fn failure_value(message: &str) -> Value {
