@@ -6,8 +6,10 @@ use super::{
 };
 
 fn put_config(host: &FakeHost, key: &str, value: Value) {
-    host.kv_put(json!({"namespace": "providers", "key": key, "value": value}))
-        .unwrap();
+    assert!(
+        host.kv_put(json!({"namespace": "providers", "key": key, "value": value}))
+            .is_ok()
+    );
 }
 
 #[test]
