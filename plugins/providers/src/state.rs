@@ -17,6 +17,17 @@ pub(crate) struct LoadedState {
     pub configs: BTreeMap<String, ProviderConfig>,
     pub active_caps: Option<ModelCapabilities>,
     pub active: ActiveChoice,
+    active_account: Option<ProviderConfig>,
+}
+
+impl LoadedState {
+    pub(crate) fn active_config(&self) -> Option<&ProviderConfig> {
+        if self.active.account_id.is_some() {
+            self.active_account.as_ref()
+        } else {
+            self.configs.get(&self.active.provider_id)
+        }
+    }
 }
 
 pub(crate) async fn load<H: Host>(host: &H) -> Result<LoadedState, HostError> {
@@ -31,15 +42,33 @@ pub(crate) async fn load<H: Host>(host: &H) -> Result<LoadedState, HostError> {
         configs.insert(entry.id.clone(), config.unwrap_or_default());
         registered.insert(entry.id.clone(), entry);
     }
-    let active = choose_active(host, stored_active.as_ref(), &registered, &presets).await;
-    let active_caps = lookup_active_caps(host, &presets, &configs, &active).await;
-    Ok(LoadedState {
+    let active_account = match stored_active.as_ref() {
+        Some(choice)
+            if choice.account_id.is_some() && registered.contains_key(&choice.provider_id) =>
+        {
+            store::load_config(host, &choice.provider_id, choice.account_id.as_deref())
+                .await
+                .ok()
+                .flatten()
+        }
+        _ => None,
+    };
+    let active = choose_active(
+        stored_active.as_ref(),
+        active_account.as_ref(),
+        &registered,
+        &presets,
+    );
+    let mut loaded = LoadedState {
         registered,
         presets,
         configs,
-        active_caps,
+        active_caps: None,
         active,
-    })
+        active_account,
+    };
+    loaded.active_caps = lookup_active_caps(host, &loaded).await;
+    Ok(loaded)
 }
 
 pub(crate) async fn lookup_catalog_caps<H: Host>(
@@ -62,41 +91,40 @@ pub(crate) async fn lookup_catalog_caps<H: Host>(
         .and_then(|res| res.capabilities)
 }
 
-async fn lookup_active_caps<H: Host>(
-    host: &H,
-    presets: &[ProviderPreset],
-    configs: &BTreeMap<String, ProviderConfig>,
-    active: &ActiveChoice,
-) -> Option<ModelCapabilities> {
-    let preset = presets
-        .iter()
-        .find(|p| p.id == active.provider_id && is_connected(p))?;
-    let base_url = configs
-        .get(&preset.id)
+async fn lookup_active_caps<H: Host>(host: &H, loaded: &LoadedState) -> Option<ModelCapabilities> {
+    let preset = loaded.registered.get(&loaded.active.provider_id)?;
+    let base_url = loaded
+        .active_config()
         .and_then(|cfg| presets::non_empty(cfg.base_url.as_deref()))
         .or_else(|| presets::non_empty(Some(preset.default_base_url.as_str())));
-    lookup_catalog_caps(host, &preset.id, &active.model, base_url).await
+    lookup_catalog_caps(host, &preset.id, &loaded.active.model, base_url).await
 }
 
-async fn choose_active<H: Host>(
-    host: &H,
+fn choose_active(
     stored: Option<&ActiveChoice>,
+    active_account: Option<&ProviderConfig>,
     registered: &BTreeMap<String, ProviderPreset>,
     presets: &[ProviderPreset],
 ) -> ActiveChoice {
     let reasoning = stored.and_then(|choice| choice.reasoning_effort);
-    if let Some(choice) = stored.filter(|choice| !choice.provider_id.is_empty())
-        && let Some(preset) = presets
-            .iter()
-            .find(|preset| preset.id == choice.provider_id)
-        && choice_is_connected(host, choice, registered.get(&preset.id), preset).await
+    if let Some(choice) = stored
+        && let Some(base) = registered.get(&choice.provider_id)
     {
-        return choice_for(
-            preset,
-            Some(&choice.model),
-            choice.account_id.clone(),
-            reasoning,
-        );
+        let account_preset = choice
+            .account_id
+            .as_ref()
+            .map(|_| presets::respond(base, active_account));
+        let preset = account_preset
+            .as_ref()
+            .or_else(|| presets.iter().find(|preset| preset.id == base.id));
+        if let Some(preset) = preset.filter(|preset| is_connected(preset)) {
+            return choice_for(
+                preset,
+                Some(&choice.model),
+                choice.account_id.clone(),
+                reasoning,
+            );
+        }
     }
     presets
         .iter()
@@ -108,25 +136,6 @@ async fn choose_active<H: Host>(
             account_id: None,
             reasoning_effort: reasoning,
         })
-}
-
-async fn choice_is_connected<H: Host>(
-    host: &H,
-    choice: &ActiveChoice,
-    registered: Option<&ProviderPreset>,
-    preset: &ProviderPreset,
-) -> bool {
-    if choice.account_id.is_none() {
-        return is_connected(preset);
-    }
-    let Some(base) = registered else {
-        return false;
-    };
-    let config = store::load_config(host, &choice.provider_id, choice.account_id.as_deref())
-        .await
-        .ok()
-        .flatten();
-    presets::key_source(base, config.as_ref()) != KeySource::Missing
 }
 
 fn is_connected(preset: &ProviderPreset) -> bool {
@@ -153,21 +162,17 @@ fn choice_for(
 
 pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
     let mut providers = loaded.presets.clone();
-    let active_model = active_model(loaded);
+    let active_model = loaded.active.model.clone();
+    let cfg = loaded.active_config();
     ensure_active_model(&mut providers, &loaded.active.provider_id, &active_model);
-    let active_preset = providers
-        .iter()
-        .find(|preset| preset.id == loaded.active.provider_id);
-    let ready = active_preset
-        .map(|preset| is_connected(preset) && !active_model.is_empty())
-        .unwrap_or(false);
+    let active_preset = loaded.registered.get(&loaded.active.provider_id);
+    let ready = active_preset.is_some_and(|preset| {
+        presets::key_source(preset, cfg) != KeySource::Missing && !active_model.is_empty()
+    });
     let catalog_reasoning = loaded.active_caps.as_ref().and_then(|caps| caps.reasoning);
     let active_reasoning_levels = if ready {
         active_preset
-            .map(|preset| {
-                let cfg = loaded.configs.get(&preset.id);
-                reasoning::levels_for(preset, cfg, catalog_reasoning, &active_model)
-            })
+            .map(|preset| reasoning::levels_for(preset, cfg, catalog_reasoning, &active_model))
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -177,7 +182,6 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
     let catalog_vision = loaded.active_caps.as_ref().and_then(|caps| caps.vision);
     let active_supports_vision = ready
         && active_preset.is_some_and(|preset| {
-            let cfg = loaded.configs.get(&preset.id);
             vision::supports_vision(preset, cfg, catalog_vision, &active_model)
         });
     ProviderStateRes {
@@ -192,18 +196,6 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
     }
 }
 
-fn active_model(loaded: &LoadedState) -> String {
-    if let Some(model) = presets::non_empty(Some(loaded.active.model.as_str())) {
-        return model;
-    }
-    loaded
-        .presets
-        .iter()
-        .find(|preset| preset.id == loaded.active.provider_id)
-        .map(presets::first_model)
-        .unwrap_or_default()
-}
-
 fn ensure_active_model(providers: &mut [ProviderPreset], provider_id: &str, model: &str) {
     if model.is_empty() {
         return;
@@ -216,10 +208,7 @@ fn ensure_active_model(providers: &mut [ProviderPreset], provider_id: &str, mode
     }
 }
 
-pub(crate) fn find<'a>(
-    loaded: &'a LoadedState,
-    provider_id: &str,
-) -> Option<&'a ProviderPreset> {
+pub(crate) fn find<'a>(loaded: &'a LoadedState, provider_id: &str) -> Option<&'a ProviderPreset> {
     loaded
         .presets
         .iter()

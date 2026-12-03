@@ -1,3 +1,4 @@
+mod account_config_tests;
 mod account_tests;
 
 use std::collections::BTreeMap;
@@ -25,6 +26,7 @@ struct FakeHost {
     llm_requests: Mutex<Vec<CompleteReq>>,
     catalog_vision: Mutex<BTreeMap<(String, String), bool>>,
     catalog_windows: Mutex<BTreeMap<(String, String), u32>>,
+    catalog_request: Mutex<Option<Value>>,
     emitted: Mutex<Vec<String>>,
 }
 
@@ -43,6 +45,7 @@ impl FakeHost {
     }
 
     fn catalog_lookup(&self, input: Value) -> Result<Value, HostError> {
+        *self.catalog_request.lock().unwrap_or_else(|e| e.into_inner()) = Some(input.clone());
         let provider_id = input
             .get("provider_id")
             .and_then(Value::as_str)
