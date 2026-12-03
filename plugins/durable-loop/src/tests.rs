@@ -1153,7 +1153,7 @@ fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
             images: Vec::new(),
             attachments: Vec::new(),
             visible: false,
-            drop_on_compaction: false,
+            expire_on_compact: false,
         }]);
     host.pre_model_inject
         .lock()
@@ -1163,7 +1163,7 @@ fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
             images: Vec::new(),
             attachments: Vec::new(),
             visible: true,
-            drop_on_compaction: false,
+            expire_on_compact: false,
         }]);
     host.completions
         .lock()

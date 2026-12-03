@@ -133,7 +133,7 @@ pub(crate) async fn commit_pre_model<H: Host>(
             json!({"role": "user", "content": &msg.content, "images": &msg.images})
         };
         store::append(host, &checkpoint.session_id, kind, payload).await?;
-        if !msg.visible && msg.drop_on_compaction {
+        if !msg.visible && msg.expire_on_compact {
             checkpoint
                 .drop_on_compaction_indices
                 .push(checkpoint.messages.len());
