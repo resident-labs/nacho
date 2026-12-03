@@ -214,8 +214,6 @@ pub struct PreTurnPayload {
     pub turn_id: u64,
     pub model_config: ModelConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_loop_service: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort_reason: Option<String>,
@@ -231,8 +229,6 @@ pub struct ExternalTurnReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
     pub model_config: ModelConfig,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

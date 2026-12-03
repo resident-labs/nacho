@@ -1,5 +1,5 @@
 use nacho_contracts::agent::{
-    LoopCheckpoint, LoopPhase, PreTurnPayload, PromptUsage, ResumeReq, RunTurnReq, TurnRes,
+    LoopCheckpoint, LoopPhase, PromptUsage, ResumeReq, RunTurnReq, TurnRes,
 };
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::{CompleteReq, CompleteRes, TokenUsage, ToolDef};
@@ -21,7 +21,6 @@ const MOCK_PROVIDER: &str = "mock";
 struct DriveState {
     last_pre_model_step: Option<u32>,
     compact_failed: bool,
-    account_id: Option<String>,
 }
 
 pub(crate) async fn run_turn<H: Host>(
@@ -35,16 +34,19 @@ pub(crate) async fn run_turn<H: Host>(
         .is_none_or(|checkpoint| checkpoint.messages.is_empty());
     let mut checkpoint = machine::new_turn(previous, &request);
     let pre = hooks::emit_pre_turn(host, &checkpoint).await;
-    checkpoint.model_config = pre.model_config.clone();
-    if fresh && checkpoint.model_config.provider != MOCK_PROVIDER {
+    checkpoint.model_config = pre.model_config;
+    let abort_reason = non_empty(pre.abort_reason);
+    if abort_reason.is_some() {
+        checkpoint.messages.pop();
+    } else if fresh && checkpoint.model_config.provider != MOCK_PROVIDER {
         hooks::inject_system_prompt(host, &mut checkpoint).await?;
     }
-    let external_service = non_empty(pre.external_loop_service.clone());
+    let external_service = non_empty(pre.external_loop_service);
     store::save(host, &checkpoint).await?;
-    store::start_turn_with(host, &checkpoint.session_id, external_service).await;
+    store::start_turn_with(host, &checkpoint.session_id, external_service.clone()).await;
     append_user_turn(host, &checkpoint.session_id, &request).await?;
     emit_ui(host, &checkpoint).await;
-    let result = execute_turn(host, checkpoint, &request, pre).await;
+    let result = execute_turn(host, checkpoint, &request, abort_reason, external_service).await;
     store::finish_turn(host, &request.session_id).await;
     result
 }
@@ -53,20 +55,23 @@ async fn execute_turn<H: Host>(
     host: &H,
     mut checkpoint: LoopCheckpoint,
     request: &RunTurnReq,
-    pre: PreTurnPayload,
+    abort_reason: Option<String>,
+    external_service: Option<String>,
 ) -> Result<TurnRes, HostError> {
-    if let Some(reason) = non_empty(pre.abort_reason) {
-        return external::abort(host, &mut checkpoint, reason, pre.account_id.as_deref()).await;
+    if let Some(reason) = abort_reason {
+        machine::set_failed(&mut checkpoint, &reason);
+        store::save(host, &checkpoint).await?;
+        on_failure(host, &checkpoint, &reason, Some("turn_aborted")).await?;
+        return Ok(machine::turn_response(&checkpoint, 0));
     }
-    if let Some(service) = non_empty(pre.external_loop_service) {
+    if let Some(service) = external_service {
         let params = ExternalRun {
             service: &service,
             request,
-            account_id: pre.account_id.as_deref(),
         };
         return external::run(host, &mut checkpoint, params).await;
     }
-    drive(host, checkpoint, request.step_budget, pre.account_id).await
+    drive(host, checkpoint, request.step_budget).await
 }
 
 async fn resolve_turn_attachments<H: Host>(host: &H, request: &mut RunTurnReq) {
@@ -119,7 +124,7 @@ pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Turn
     }
     store::resume_turn(host, &checkpoint.session_id, checkpoint.step).await;
     emit_ui(host, &checkpoint).await;
-    let result = drive(host, checkpoint, request.step_budget, None).await;
+    let result = drive(host, checkpoint, request.step_budget).await;
     store::finish_turn(host, &request.session_id).await;
     result
 }
@@ -128,13 +133,11 @@ async fn drive<H: Host>(
     host: &H,
     mut checkpoint: LoopCheckpoint,
     budget: Option<u32>,
-    account_id: Option<String>,
 ) -> Result<TurnRes, HostError> {
     let mut steps = 0;
     let mut state = DriveState {
         last_pre_model_step: None,
         compact_failed: false,
-        account_id,
     };
     while !machine::terminal(&checkpoint.phase) && within_budget(budget, steps) {
         if store::is_cancelled(host, &checkpoint.session_id).await {
@@ -181,7 +184,7 @@ async fn abandon_call<H: Host>(
 ) -> Result<(), HostError> {
     machine::set_failed(checkpoint, &error.message);
     store::save(host, checkpoint).await?;
-    on_failure(host, checkpoint, error.message).await
+    on_failure(host, checkpoint, &error.message, None).await
 }
 
 fn pending_exec(checkpoint: &LoopCheckpoint, call_id: &str) -> Result<ExecCall, HostError> {
@@ -255,9 +258,7 @@ async fn model_step<H: Host>(
             )
             .await
         }
-        Err(error) => {
-            recover_model_error(host, checkpoint, error, state.account_id.as_deref()).await
-        }
+        Err(error) => recover_model_error(host, checkpoint, error).await,
     }
 }
 
@@ -317,7 +318,7 @@ async fn persist_model<H: Host>(
         }
         Advance::Failed(error) => {
             append_step_usage(host, checkpoint, token_usage).await?;
-            on_failure(host, checkpoint, error).await
+            on_failure(host, checkpoint, &error, None).await
         }
     }
 }
@@ -441,18 +442,31 @@ async fn on_done<H: Host>(
     Ok(())
 }
 
-async fn on_failure<H: Host>(
+pub(crate) async fn on_failure<H: Host>(
     host: &H,
     checkpoint: &LoopCheckpoint,
-    error: String,
+    error: &str,
+    error_code: Option<&str>,
 ) -> Result<(), HostError> {
-    let event = json!({"role": "system", "content": &error});
+    let event = json!({"role": "system", "content": error});
     store::append(host, &checkpoint.session_id, "error", event).await?;
-    let payload = json!({
+    let mut payload = json!({
         "session_id": &checkpoint.session_id,
         "turn_id": checkpoint.turn_id,
         "error": error
     });
+    if let Some(code) = error_code.map(str::trim).filter(|code| !code.is_empty()) {
+        payload["error_code"] = json!(code);
+    }
+    if let Some(id) = checkpoint
+        .model_config
+        .account_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        payload["account_id"] = json!(id);
+    }
     let _ = host.emit(topics::AGENT_DONE, payload).await;
     emit_ui(host, checkpoint).await;
     Ok(())
@@ -492,7 +506,7 @@ async fn exec_step<H: Host>(
         .emit(topics::AGENT_STEP, step_payload(checkpoint))
         .await;
     if let LoopPhase::Failed { error } = next_phase {
-        return on_failure(host, checkpoint, error).await;
+        return on_failure(host, checkpoint, &error, None).await;
     }
     emit_ui(host, checkpoint).await;
     Ok(())
@@ -622,22 +636,12 @@ async fn recover_model_error<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
     host_error: HostError,
-    account_id: Option<&str>,
 ) -> Result<(), HostError> {
     let error = format!("model error: {}", host_error.message);
     machine::set_failed(checkpoint, &error);
     store::save(host, checkpoint).await?;
     store::clear_stream(host, &checkpoint.session_id).await;
-    let event = json!({"role": "system", "content": &error});
-    store::append(host, &checkpoint.session_id, "error", event).await?;
-    let payload = external::done_error_payload(
-        checkpoint,
-        &error,
-        Some(&host_error.code),
-        account_id,
-    );
-    let _ = host.emit(topics::AGENT_DONE, payload).await;
-    emit_ui(host, checkpoint).await;
+    on_failure(host, checkpoint, &error, Some(&host_error.code)).await?;
     store::finish_turn(host, &checkpoint.session_id).await;
     Ok(())
 }

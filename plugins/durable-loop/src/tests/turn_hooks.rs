@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use nacho_contracts::agent::{
-    ExternalTurnReq, ExternalTurnRes, LoopCheckpoint, LoopPhase, PreTurnPayload,
+    ExternalTurnReq, ExternalTurnRes, LoopCheckpoint, LoopPhase, PreTurnPayload, ResumeReq,
 };
 use nacho_contracts::llm::{CompleteReq, CompleteRes};
 use nacho_contracts::services;
@@ -235,7 +235,7 @@ impl Host for HookHost {
 fn pre_turn_overrides_model_config_and_reports_error_code_and_account_id() {
     let host = HookHost::default();
     host.set_pre_turn(|pre| {
-        pre.account_id = Some("acct-2".to_owned());
+        pre.model_config.account_id = Some("acct-2".to_owned());
         pre.model_config.api_key = Some("sk-selected".to_owned());
     });
     *host.llm_reply.lock().unwrap() = Some(Err(HostError::new("http_429", "rate limited")));
@@ -254,10 +254,44 @@ fn pre_turn_overrides_model_config_and_reports_error_code_and_account_id() {
 }
 
 #[test]
-fn pre_turn_abort_reason_fails_turn_before_calling_llm() {
+fn resume_reports_the_account_from_the_checkpoint() {
+    let host = HookHost::default();
+    host.set_pre_turn(|pre| pre.model_config.account_id = Some("acct-2".to_owned()));
+    let parked = block_on(driver::run_turn(&host, request(4, Some(0)))).unwrap();
+    assert_eq!(parked.phase, LoopPhase::PendingModel);
+    assert!(host.llm_requests.lock().unwrap().is_empty());
+    assert!(host.done_events().is_empty());
+
+    host.set_pre_turn(|_| panic!("resume must not run the pre-turn hook"));
+    *host.llm_reply.lock().unwrap() = Some(Err(HostError::new("http_429", "rate limited")));
+    let resumed = block_on(driver::resume(
+        &host,
+        ResumeReq {
+            session_id: parked.session_id,
+            step_budget: None,
+        },
+    ))
+    .unwrap();
+    assert!(matches!(resumed.phase, LoopPhase::Failed { .. }));
+    assert_eq!(
+        host.llm_requests.lock().unwrap()[0]
+            .config
+            .account_id
+            .as_deref(),
+        Some("acct-2")
+    );
+    let done = host.done_events();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["turn_id"], parked.turn_id);
+    assert_eq!(done[0]["account_id"], "acct-2");
+    assert_eq!(done[0]["error_code"], "http_429");
+}
+
+#[test]
+fn pre_turn_abort_defers_prompt_until_a_turn_can_run() {
     let host = HookHost::default();
     host.set_pre_turn(|pre| {
-        pre.account_id = Some("acct-1".to_owned());
+        pre.model_config.account_id = Some("acct-1".to_owned());
         pre.abort_reason = Some("all accounts cooling down".to_owned());
     });
 
@@ -275,13 +309,38 @@ fn pre_turn_abort_reason_fails_turn_before_calling_llm() {
     assert_eq!(done.len(), 1);
     assert_eq!(done[0]["error_code"], json!("turn_aborted"));
     assert_eq!(done[0]["account_id"], json!("acct-1"));
+    assert!(
+        !host
+            .emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(topic, _)| topic == topics::AGENT_SYSTEM_PROMPT)
+    );
+    assert!(
+        host.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, _)| kind == "user_message")
+    );
+
+    host.set_pre_turn(|_| {});
+    let mut next = request(4, None);
+    next.prompt = "try again".to_owned();
+    block_on(driver::run_turn(&host, next)).unwrap();
+    let requests = host.llm_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].messages.len(), 2);
+    assert_eq!(requests[0].messages[0].role, "system");
+    assert_eq!(requests[0].messages[1].content, "try again");
 }
 
 #[test]
 fn pre_turn_external_loop_service_runs_turn_and_persists_transcript() {
     let host = HookHost::default();
     host.set_pre_turn(|pre| {
-        pre.account_id = Some("cli-acct".to_owned());
+        pre.model_config.account_id = Some("cli-acct".to_owned());
         pre.external_loop_service = Some(EXT_SERVICE.to_owned());
     });
     *host.ext_reply.lock().unwrap() = Some(Ok(ExternalTurnRes {
@@ -302,7 +361,10 @@ fn pre_turn_external_loop_service_runs_turn_and_persists_transcript() {
     let ext_reqs = host.ext_requests.lock().unwrap();
     assert_eq!(ext_reqs.len(), 1);
     assert_eq!(ext_reqs[0].prompt, "hello");
-    assert_eq!(ext_reqs[0].account_id.as_deref(), Some("cli-acct"));
+    assert_eq!(
+        ext_reqs[0].model_config.account_id.as_deref(),
+        Some("cli-acct")
+    );
     assert!(
         ext_reqs[0]
             .system_prompt
@@ -328,7 +390,7 @@ fn pre_turn_external_loop_service_runs_turn_and_persists_transcript() {
 fn external_loop_error_marks_failed_and_emits_error_code() {
     let host = HookHost::default();
     host.set_pre_turn(|pre| {
-        pre.account_id = Some("cli-acct".to_owned());
+        pre.model_config.account_id = Some("cli-acct".to_owned());
         pre.external_loop_service = Some(EXT_SERVICE.to_owned());
     });
     *host.ext_reply.lock().unwrap() = Some(Ok(ExternalTurnRes {

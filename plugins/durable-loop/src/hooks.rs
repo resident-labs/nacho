@@ -56,7 +56,6 @@ pub(crate) async fn emit_pre_turn<H: Host>(
         session_id: checkpoint.session_id.clone(),
         turn_id: checkpoint.turn_id,
         model_config: checkpoint.model_config.clone(),
-        account_id: None,
         external_loop_service: None,
         abort_reason: None,
     };

@@ -3,8 +3,9 @@ use nacho_contracts::agent::{
 };
 use nacho_contracts::llm::ChatMessage;
 use nacho_contracts::topics;
-use serde_json::{Map, Value, json};
+use serde_json::json;
 
+use crate::driver::on_failure;
 use crate::host::{Host, HostError, call_json};
 use crate::machine;
 use crate::store;
@@ -12,7 +13,6 @@ use crate::store;
 pub(crate) struct ExternalRun<'a> {
     pub service: &'a str,
     pub request: &'a RunTurnReq,
-    pub account_id: Option<&'a str>,
 }
 
 pub(crate) async fn run<H: Host>(
@@ -29,7 +29,6 @@ pub(crate) async fn run<H: Host>(
         images: params.request.images.clone(),
         system_prompt: system_prompt(checkpoint),
         model_config: checkpoint.model_config.clone(),
-        account_id: params.account_id.map(str::to_owned),
     };
     let result =
         call_json::<_, _, ExternalTurnRes>(host, params.service, "run_external_turn", &ext_req)
@@ -43,39 +42,15 @@ pub(crate) async fn run<H: Host>(
     match result {
         Ok(res) => match res.error {
             Some(error) => {
-                fail(
-                    host,
-                    checkpoint,
-                    error,
-                    res.error_code.as_deref(),
-                    params.account_id,
-                )
-                .await?;
+                fail(host, checkpoint, error, res.error_code.as_deref()).await?;
             }
             None => complete(host, checkpoint, res.answer).await?,
         },
         Err(error) => {
-            fail(
-                host,
-                checkpoint,
-                error.message,
-                Some(&error.code),
-                params.account_id,
-            )
-            .await?;
+            fail(host, checkpoint, error.message, Some(&error.code)).await?;
         }
     }
     Ok(machine::turn_response(checkpoint, 1))
-}
-
-pub(crate) async fn abort<H: Host>(
-    host: &H,
-    checkpoint: &mut LoopCheckpoint,
-    reason: String,
-    account_id: Option<&str>,
-) -> Result<TurnRes, HostError> {
-    fail(host, checkpoint, reason, Some("turn_aborted"), account_id).await?;
-    Ok(machine::turn_response(checkpoint, 0))
 }
 
 pub(crate) async fn cancel<H: Host>(host: &H, session_id: &str) {
@@ -89,25 +64,6 @@ pub(crate) async fn cancel<H: Host>(host: &H, session_id: &str) {
             json!({ "session_id": session_id }),
         )
         .await;
-}
-
-pub(crate) fn done_error_payload(
-    checkpoint: &LoopCheckpoint,
-    error: &str,
-    error_code: Option<&str>,
-    account_id: Option<&str>,
-) -> Value {
-    let mut map = Map::new();
-    map.insert("session_id".to_owned(), json!(&checkpoint.session_id));
-    map.insert("turn_id".to_owned(), json!(checkpoint.turn_id));
-    map.insert("error".to_owned(), json!(error));
-    if let Some(code) = error_code.map(str::trim).filter(|code| !code.is_empty()) {
-        map.insert("error_code".to_owned(), json!(code));
-    }
-    if let Some(id) = account_id.map(str::trim).filter(|id| !id.is_empty()) {
-        map.insert("account_id".to_owned(), json!(id));
-    }
-    Value::Object(map)
 }
 
 async fn complete<H: Host>(
@@ -143,16 +99,10 @@ async fn fail<H: Host>(
     checkpoint: &mut LoopCheckpoint,
     error: String,
     error_code: Option<&str>,
-    account_id: Option<&str>,
 ) -> Result<(), HostError> {
     machine::set_failed(checkpoint, &error);
     store::save(host, checkpoint).await?;
-    let event = json!({ "role": "system", "content": &error });
-    store::append(host, &checkpoint.session_id, "error", event).await?;
-    let payload = done_error_payload(checkpoint, &error, error_code, account_id);
-    let _ = host.emit(topics::AGENT_DONE, payload).await;
-    emit_ui(host, checkpoint).await;
-    Ok(())
+    on_failure(host, checkpoint, &error, error_code).await
 }
 
 async fn cancel_completed<H: Host>(
