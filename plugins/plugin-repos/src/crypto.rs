@@ -59,6 +59,7 @@ pub(crate) fn canonical_payload_bytes(index: &SignedRepoIndex) -> Result<Vec<u8>
         repo: index.repo.clone(),
         generated_at: index.generated_at.clone(),
         plugins: index.plugins.clone(),
+        bundles: index.bundles.clone(),
     };
     serde_json::to_vec(&payload).map_err(|err| HostError::new("encode", err.to_string()))
 }
