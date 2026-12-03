@@ -19,7 +19,7 @@ async fn call(k: &Kernel, service: &str, method: &str, args: Value) -> Result<Va
         .parse_json()
 }
 
-async fn first_prompt(k: &Kernel, session: &str) -> Result<String, KernelError> {
+async fn first_prompt(k: &Kernel, session: &str) -> Result<String, Box<dyn std::error::Error>> {
     call(
         k,
         services::SESSION,
@@ -32,11 +32,15 @@ async fn first_prompt(k: &Kernel, session: &str) -> Result<String, KernelError> 
         services::LOOP,
         "run_turn",
         json!({
-            "session_id": session, "prompt": "Which procedures are available?",
-            "model_config": {"provider":"mock","model":"mock-v1"}
+            "session_id": session, "prompt": "Prepare the conversation.", "step_budget": 0,
+            "model_config": {"provider":"not-invoked","model":"not-invoked"}
         }),
     )
     .await?;
+    let reply = call(k, services::LOOP, "run_turn", json!({
+        "session_id":session, "prompt":"Hello", "model_config":{"provider":"mock","model":"mock-v1"}
+    })).await?;
+    assert_eq!(reply["phase"]["answer"], "Mock reply: Hello");
     let result = call(
         k,
         services::SESSION,
@@ -46,7 +50,10 @@ async fn first_prompt(k: &Kernel, session: &str) -> Result<String, KernelError> 
     .await?;
     let first = &result["checkpoint"]["messages"][0];
     assert_eq!(first["role"], "system");
-    Ok(first["content"].as_str().unwrap().to_owned())
+    Ok(first["content"]
+        .as_str()
+        .ok_or("missing system message content")?
+        .to_owned())
 }
 
 #[tokio::test]
