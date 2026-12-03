@@ -25,7 +25,7 @@ fn only_non_default_account_supplies_active_state_and_catalog_url() {
         &host,
         "acct:alpha:work",
         json!({
-            "api_key": "work-key", "base_url": "https://work.test/v1", "fetched_models": ["specific"],
+            "api_key": "work-key", "base_url": "https://work.example.com/v1", "fetched_models": ["specific"],
             "fetched_reasoning": {"specific": ["high"]}, "fetched_vision": {"specific": true}
         }),
     );
@@ -35,7 +35,7 @@ fn only_non_default_account_supplies_active_state_and_catalog_url() {
     assert!(state.active_supports_vision);
     assert_eq!(
         host.catalog_request.lock().unwrap().as_ref().unwrap()["base_url"],
-        "https://work.test/v1"
+        "https://work.example.com/v1"
     );
     let resolved: ResolveModelRes =
         serde_json::from_value(dispatch(&host, "resolve_model", Value::Null)).unwrap();
@@ -114,7 +114,7 @@ fn resolve_probe_and_refresh_use_only_the_requested_accounts_models() {
         &host,
         "acct:alpha:work",
         json!({
-            "api_key": "work-key", "base_url": "https://work.test/v1", "fetched_models": ["work-model"]
+            "api_key": "work-key", "base_url": "https://work.example.com/v1", "fetched_models": ["work-model"]
         }),
     );
     let target = json!({"provider_id": "alpha", "account_id": "work"});
