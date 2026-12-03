@@ -28,6 +28,17 @@ pub(crate) async fn dispatch_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
+    let mode = store::session_tool_mode(host, &request.session_id).await;
+    if !mode.allows_tool(&request.tool_name) {
+        return Err(HostError::new(
+            "tool_disabled",
+            format!(
+                "tool '{}' is disabled in {} tool mode",
+                request.tool_name,
+                mode.as_str()
+            ),
+        ));
+    }
     if !request.host_only
         && sandbox::session_sandbox(host, &request.session_id)
             .await?

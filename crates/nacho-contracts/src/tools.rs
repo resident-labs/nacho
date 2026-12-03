@@ -1,6 +1,50 @@
 use crate::llm::ToolDef;
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolMode {
+    #[default]
+    All,
+    Normal,
+    CodemodeOnly,
+}
+
+impl ToolMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Normal => "normal",
+            Self::CodemodeOnly => "codemode_only",
+        }
+    }
+
+    pub fn allows_tool(self, tool_name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Normal => tool_name != "code_exec",
+            Self::CodemodeOnly => tool_name == "code_exec",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetSessionToolModeReq {
+    pub session_id: String,
+    pub mode: ToolMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetSessionToolModeReq {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionToolModeRes {
+    pub session_id: String,
+    pub mode: ToolMode,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterToolReq {
     pub plugin_id: String,
