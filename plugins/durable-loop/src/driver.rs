@@ -33,22 +33,35 @@ pub(crate) async fn run_turn<H: Host>(
         .as_ref()
         .is_none_or(|checkpoint| checkpoint.messages.is_empty());
     let mut checkpoint = machine::new_turn(previous, &request);
-    let pre = hooks::emit_pre_turn(host, &checkpoint).await;
+    let pre = hooks::emit_pre_turn(host, &checkpoint).await?;
     checkpoint.model_config = pre.model_config;
     let abort_reason = non_empty(pre.abort_reason);
-    if abort_reason.is_some() {
-        checkpoint.messages.pop();
-    } else if fresh && checkpoint.model_config.provider != MOCK_PROVIDER {
-        hooks::inject_system_prompt(host, &mut checkpoint).await?;
-    }
+    prepare_checkpoint(host, &mut checkpoint, fresh, abort_reason.as_deref()).await?;
     let external_service = non_empty(pre.external_loop_service);
     store::save(host, &checkpoint).await?;
-    store::start_turn_with(host, &checkpoint.session_id, external_service.clone()).await;
+    if abort_reason.is_none() {
+        store::start_turn_with(host, &checkpoint.session_id, external_service.clone()).await;
+    }
     append_user_turn(host, &checkpoint.session_id, &request).await?;
     emit_ui(host, &checkpoint).await;
     let result = execute_turn(host, checkpoint, &request, abort_reason, external_service).await;
     store::finish_turn(host, &request.session_id).await;
     result
+}
+
+async fn prepare_checkpoint<H: Host>(
+    host: &H,
+    checkpoint: &mut LoopCheckpoint,
+    fresh: bool,
+    abort_reason: Option<&str>,
+) -> Result<(), HostError> {
+    if let Some(reason) = abort_reason {
+        checkpoint.messages.pop();
+        machine::set_failed(checkpoint, reason);
+    } else if fresh && checkpoint.model_config.provider != MOCK_PROVIDER {
+        hooks::inject_system_prompt(host, checkpoint).await?;
+    }
+    Ok(())
 }
 
 async fn execute_turn<H: Host>(
@@ -59,8 +72,6 @@ async fn execute_turn<H: Host>(
     external_service: Option<String>,
 ) -> Result<TurnRes, HostError> {
     if let Some(reason) = abort_reason {
-        machine::set_failed(&mut checkpoint, &reason);
-        store::save(host, &checkpoint).await?;
         on_failure(host, &checkpoint, &reason, Some("turn_aborted")).await?;
         return Ok(machine::turn_response(&checkpoint, 0));
     }

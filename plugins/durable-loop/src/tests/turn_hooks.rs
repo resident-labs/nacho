@@ -34,6 +34,8 @@ struct HookHost {
     ext_requests: Mutex<Vec<ExternalTurnReq>>,
     ext_reply: Mutex<Option<Result<ExternalTurnRes, HostError>>>,
     ext_cancels: Mutex<Vec<String>>,
+    user_append_fails: bool,
+    later_pre_turn_interceptor_fails: bool,
     pre_turn_override: Mutex<Option<PreTurnHook>>,
 }
 
@@ -107,6 +109,12 @@ impl HookHost {
             }
             "append_event" => {
                 let req: AppendEventReq = decode(input)?;
+                if self.user_append_fails && req.kind == "user_message" {
+                    return Err(HostError::new(
+                        "append_failed",
+                        "could not append user event",
+                    ));
+                }
                 self.events
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -183,6 +191,9 @@ impl HookHost {
                 .as_ref()
             {
                 hook(&mut pre);
+            }
+            if self.later_pre_turn_interceptor_fails {
+                return Err(HostError::new("pre_turn_hook", "later interceptor failed"));
             }
             return encode(&pre);
         }
@@ -429,4 +440,49 @@ fn cancel_turn_forwards_to_active_external_loop_service() {
     .expect("cancel");
     let cancels = host.ext_cancels.lock().unwrap();
     assert_eq!(cancels.as_slice(), &["session".to_owned()]);
+}
+
+#[test]
+fn resume_cannot_run_an_aborted_turn_after_user_event_append_fails() {
+    let host = HookHost {
+        user_append_fails: true,
+        ..Default::default()
+    };
+    host.set_pre_turn(|pre| {
+        pre.abort_reason = Some("no accounts".to_owned());
+        pre.external_loop_service = Some(EXT_SERVICE.to_owned());
+    });
+    let error = block_on(driver::run_turn(&host, request(4, None))).unwrap_err();
+    assert_eq!(error.code, "append_failed");
+    let resumed = block_on(driver::resume(
+        &host,
+        ResumeReq {
+            session_id: "session".to_owned(),
+            step_budget: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        resumed.phase,
+        LoopPhase::Failed {
+            error: "no accounts".to_owned()
+        }
+    );
+    assert_eq!(resumed.steps_executed, 0);
+    assert!(host.llm_requests.lock().unwrap().is_empty());
+    assert!(host.ext_requests.lock().unwrap().is_empty());
+    assert!(block_on(crate::store::active_external_service(&host, "session")).is_none());
+}
+
+#[test]
+fn an_error_after_an_abort_does_not_admit_the_original_request() {
+    let host = HookHost {
+        later_pre_turn_interceptor_fails: true,
+        ..Default::default()
+    };
+    host.set_pre_turn(|pre| pre.abort_reason = Some("no accounts".to_owned()));
+    let error = block_on(driver::run_turn(&host, request(4, None))).unwrap_err();
+    assert_eq!(error.code, "pre_turn_hook");
+    assert!(host.checkpoint.lock().unwrap().is_none());
+    assert!(host.llm_requests.lock().unwrap().is_empty());
 }

@@ -51,7 +51,7 @@ async fn emit_system_prompt<H: Host>(
 pub(crate) async fn emit_pre_turn<H: Host>(
     host: &H,
     checkpoint: &LoopCheckpoint,
-) -> PreTurnPayload {
+) -> Result<PreTurnPayload, HostError> {
     let initial = PreTurnPayload {
         session_id: checkpoint.session_id.clone(),
         turn_id: checkpoint.turn_id,
@@ -59,13 +59,8 @@ pub(crate) async fn emit_pre_turn<H: Host>(
         external_loop_service: None,
         abort_reason: None,
     };
-    let Ok(payload) = encode(&initial) else {
-        return initial;
-    };
-    match host.emit(topics::AGENT_PRE_TURN, payload).await {
-        Ok(value) => serde_json::from_value(value).unwrap_or(initial),
-        Err(_) => initial,
-    }
+    let value = host.emit(topics::AGENT_PRE_TURN, encode(&initial)?).await?;
+    serde_json::from_value(value).map_err(|error| HostError::new("deserialize", error.to_string()))
 }
 
 pub(crate) async fn collect_pre_model<H: Host>(
