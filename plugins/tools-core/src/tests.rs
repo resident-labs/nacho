@@ -28,6 +28,12 @@ use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::manifest::{ID, PROVIDES, REQUIRES};
 use crate::native::ToolsCoreNativePlugin;
 
+enum SandboxMode {
+    Local,
+    Ready(String),
+    Failing(String),
+}
+
 struct FakeHost {
     storage: Mutex<BTreeMap<(String, String), Value>>,
     files: Mutex<BTreeMap<String, String>>,
@@ -35,8 +41,7 @@ struct FakeHost {
     project: Option<ProjectInfo>,
     fs: bool,
     shell: bool,
-    sandbox_runtime: Option<String>,
-    sandbox_fail: bool,
+    sandbox: SandboxMode,
 }
 
 impl FakeHost {
@@ -51,15 +56,17 @@ impl FakeHost {
             project: Some(project()),
             fs: true,
             shell: true,
-            sandbox_runtime: None,
-            sandbox_fail: false,
+            sandbox: SandboxMode::Local,
         }
     }
 
     fn with_sandbox(runtime_id: &str, fail: bool) -> Self {
         let mut host = Self::new();
-        host.sandbox_runtime = Some(runtime_id.to_owned());
-        host.sandbox_fail = fail;
+        host.sandbox = if fail {
+            SandboxMode::Failing(runtime_id.to_owned())
+        } else {
+            SandboxMode::Ready(runtime_id.to_owned())
+        };
         host
     }
 
@@ -278,14 +285,18 @@ impl FakeHost {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        let runtime_id = match &self.sandbox {
+            SandboxMode::Local => None,
+            SandboxMode::Ready(id) | SandboxMode::Failing(id) => Some(id.clone()),
+        };
         Ok(json!({
             "session_id": session_id,
-            "runtime_id": self.sandbox_runtime,
+            "runtime_id": runtime_id,
         }))
     }
 
     fn sandbox_list_tools(&self) -> Result<Value, HostError> {
-        if self.sandbox_fail {
+        if matches!(self.sandbox, SandboxMode::Failing(_)) {
             return Err(HostError::new("sandbox_down", "sandbox unreachable"));
         }
         Ok(json!({
@@ -305,15 +316,19 @@ impl FakeHost {
     }
 
     fn sandbox_invoke_tool(&self, input: Value) -> Result<Value, HostError> {
-        if self.sandbox_fail {
-            return Err(HostError::new("sandbox_down", "sandbox unreachable"));
-        }
+        let runtime_id = match &self.sandbox {
+            SandboxMode::Failing(_) => {
+                return Err(HostError::new("sandbox_down", "sandbox unreachable"));
+            }
+            SandboxMode::Ready(id) => Some(id.clone()),
+            SandboxMode::Local => None,
+        };
         let req: InvokeToolReq = decode(input)?;
         Ok(json!({
             "ok": true,
             "summary": format!("sandbox {}", req.tool_name),
             "output": format!("sandbox ran {}", req.tool_name),
-            "backend_used": self.sandbox_runtime.clone(),
+            "backend_used": runtime_id,
             "exit_code": 0
         }))
     }
