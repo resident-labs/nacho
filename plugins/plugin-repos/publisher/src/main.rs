@@ -1,3 +1,4 @@
+mod bundles;
 mod crypto;
 mod scan;
 
@@ -62,10 +63,9 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
     let out_path = flag(args, "--out").ok_or_else(|| "missing --out".to_owned())?;
     let auth = load_auth_config(args)?;
     let (auth_asset_urls, auth_accept) = load_github_release_assets(args)?;
-    let key_hex = load_signing_key(args)?;
-    let signing_key = signing_key_from_hex(&key_hex)?;
+    let signing_key = signing_key_from_hex(&load_signing_key(args)?)?;
     let pub_bytes = signing_key.verifying_key().to_bytes();
-    let cfg = ScanConfig {
+    let plugins = scan_plugins(&ScanConfig {
         plugins_dir,
         artifacts_dir,
         release_base_url,
@@ -73,8 +73,11 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
         min_contracts_version,
         auth_asset_urls,
         auth_accept,
+    })?;
+    let bundles = match flag(args, "--bundles") {
+        Some(path) => bundles::load_bundles(&path, &plugins)?,
+        None => Vec::new(),
     };
-    let plugins = scan_plugins(&cfg)?;
     let payload = RepoIndexPayload {
         format_version: 1,
         repo: RepoMeta {
@@ -88,12 +91,13 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
         generated_at: iso_timestamp(),
         plugins,
     };
-    let signed = sign_payload(payload, &signing_key)?;
+    let signed = sign_payload(payload, bundles, &signing_key)?;
     let json = serde_json::to_string_pretty(&signed).map_err(|err| err.to_string())?;
     fs::write(&out_path, json).map_err(|err| format!("write {out_path}: {err}"))?;
     println!(
-        "signed {} plugins -> {} (fingerprint: {})",
+        "signed {} plugins, {} bundles -> {} (fingerprint: {})",
         signed.plugins.len(),
+        signed.bundles.len(),
         out_path,
         fingerprint(&pub_bytes)
     );
@@ -124,12 +128,13 @@ fn cmd_resign(args: &[String]) -> Result<(), String> {
         generated_at: iso_timestamp(),
         plugins: index.plugins,
     };
-    let signed = sign_payload(payload, &signing_key)?;
+    let signed = sign_payload(payload, index.bundles, &signing_key)?;
     let json = serde_json::to_string_pretty(&signed).map_err(|err| err.to_string())?;
     fs::write(path, json).map_err(|err| format!("write {path}: {err}"))?;
     println!(
-        "resigned {} plugins -> {} (url: {}, fingerprint: {})",
+        "resigned {} plugins, {} bundles -> {} (url: {}, fingerprint: {})",
         signed.plugins.len(),
+        signed.bundles.len(),
         path,
         signed.repo.url,
         fingerprint(&pub_bytes)
@@ -146,9 +151,10 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
         serde_json::from_str(&raw).map_err(|err| format!("parse {path}: {err}"))?;
     let fp = verify_signed(&index)?;
     println!(
-        "OK: {} ({} plugins, fingerprint: {})",
+        "OK: {} ({} plugins, {} bundles, fingerprint: {})",
         index.repo.name,
         index.plugins.len(),
+        index.bundles.len(),
         fp
     );
     Ok(())

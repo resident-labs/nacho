@@ -43,6 +43,21 @@ pub struct RepoPluginEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoBundleEntry {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoIndexPayload {
     pub format_version: u32,
     pub repo: RepoMeta,
@@ -52,13 +67,26 @@ pub struct RepoIndexPayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoBundlesPayload {
+    pub format_version: u32,
+    pub repo_url: String,
+    pub public_key: String,
+    pub generated_at: String,
+    pub bundles: Vec<RepoBundleEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedRepoIndex {
     pub format_version: u32,
     pub repo: RepoMeta,
     pub generated_at: String,
     #[serde(default)]
     pub plugins: Vec<RepoPluginEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundles: Vec<RepoBundleEntry>,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundles_signature: Option<String>,
 }
 
 pub fn generate_keypair() -> Result<(String, String, String), String> {
@@ -82,17 +110,34 @@ pub fn signing_key_from_hex(hex_str: &str) -> Result<SigningKey, String> {
 
 pub fn sign_payload(
     payload: RepoIndexPayload,
+    bundles: Vec<RepoBundleEntry>,
     key: &SigningKey,
 ) -> Result<SignedRepoIndex, String> {
     let canonical =
         serde_json::to_vec(&payload).map_err(|err| format!("canonical encode: {err}"))?;
     let sig = key.sign(&canonical);
+    let bundles_signature = if bundles.is_empty() {
+        None
+    } else {
+        let bundles_payload = RepoBundlesPayload {
+            format_version: payload.format_version,
+            repo_url: payload.repo.url.clone(),
+            public_key: payload.repo.public_key.clone(),
+            generated_at: payload.generated_at.clone(),
+            bundles: bundles.clone(),
+        };
+        let bundles_canonical = serde_json::to_vec(&bundles_payload)
+            .map_err(|err| format!("bundles canonical encode: {err}"))?;
+        Some(encode_hex(&key.sign(&bundles_canonical).to_bytes()))
+    };
     Ok(SignedRepoIndex {
         format_version: payload.format_version,
         repo: payload.repo,
         generated_at: payload.generated_at,
         plugins: payload.plugins,
+        bundles,
         signature: encode_hex(&sig.to_bytes()),
+        bundles_signature,
     })
 }
 
@@ -119,7 +164,37 @@ pub fn verify_signed(index: &SignedRepoIndex) -> Result<String, String> {
     verifying
         .verify_strict(&canonical, &signature)
         .map_err(|err| format!("signature verification failed: {err}"))?;
+    verify_bundles_sig(index, &verifying)?;
     Ok(fingerprint(&pub_arr))
+}
+
+fn verify_bundles_sig(index: &SignedRepoIndex, verifying: &VerifyingKey) -> Result<(), String> {
+    if index.bundles.is_empty() && index.bundles_signature.is_none() {
+        return Ok(());
+    }
+    let sig_hex = index
+        .bundles_signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing bundles_signature".to_owned())?;
+    let sig_bytes = decode_hex(sig_hex)?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| "bundles signature must be 64 bytes".to_owned())?;
+    let signature = Signature::from_bytes(&sig_arr);
+    let bundles_payload = RepoBundlesPayload {
+        format_version: index.format_version,
+        repo_url: index.repo.url.clone(),
+        public_key: index.repo.public_key.clone(),
+        generated_at: index.generated_at.clone(),
+        bundles: index.bundles.clone(),
+    };
+    let canonical = serde_json::to_vec(&bundles_payload)
+        .map_err(|err| format!("bundles canonical encode: {err}"))?;
+    verifying
+        .verify_strict(&canonical, &signature)
+        .map_err(|err| format!("bundles signature verification failed: {err}"))
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -190,9 +265,11 @@ mod tests {
             generated_at: "1".to_owned(),
             plugins: vec![],
         };
-        let signed_plain = sign_payload(plain, &key).expect("sign plain");
+        let signed_plain = sign_payload(plain, vec![], &key).expect("sign plain");
         let plain_json = serde_json::to_string(&signed_plain).expect("json");
         assert!(!plain_json.contains("\"auth\""));
+        assert!(!plain_json.contains("\"bundles\""));
+        assert!(!plain_json.contains("\"bundles_signature\""));
         verify_signed(&signed_plain).expect("verify plain");
 
         let authed = RepoIndexPayload {
@@ -227,7 +304,49 @@ mod tests {
                 source_url: String::new(),
             }],
         };
-        let signed_authed = sign_payload(authed, &key).expect("sign authed");
+        let signed_authed = sign_payload(authed, vec![], &key).expect("sign authed");
         verify_signed(&signed_authed).expect("verify authed");
+    }
+
+    #[test]
+    fn signs_and_verifies_bundles_preserving_pre_pr_index_signature() {
+        let key = SigningKey::from_bytes(&[4u8; 32]);
+        let pub_hex = encode_hex(key.verifying_key().as_bytes());
+        let payload = RepoIndexPayload {
+            format_version: 1,
+            repo: RepoMeta {
+                name: "Bundles".to_owned(),
+                owner: "Acme".to_owned(),
+                description: String::new(),
+                url: "https://bundles.test".to_owned(),
+                public_key: pub_hex,
+                auth: None,
+            },
+            generated_at: "1".to_owned(),
+            plugins: vec![],
+        };
+        let bundles = vec![RepoBundleEntry {
+            id: "acme.bundle".to_owned(),
+            name: "Acme Bundle".to_owned(),
+            version: "1.0.0".to_owned(),
+            summary: "Bundle".to_owned(),
+            category: "tools".to_owned(),
+            plugins: vec!["acme.p".to_owned()],
+            source_url: String::new(),
+        }];
+        let signed = sign_payload(payload.clone(), bundles, &key).expect("sign bundles");
+        let json = serde_json::to_string(&signed).expect("json");
+        assert!(json.contains("\"bundles\""));
+        assert!(json.contains("\"bundles_signature\""));
+        verify_signed(&signed).expect("verify bundles");
+
+        let pre_pr_bytes = serde_json::to_vec(&payload).expect("pre-pr bytes");
+        let sig_arr: [u8; 64] = decode_hex(&signed.signature)
+            .expect("hex")
+            .try_into()
+            .expect("64 bytes");
+        key.verifying_key()
+            .verify_strict(&pre_pr_bytes, &Signature::from_bytes(&sig_arr))
+            .expect("pre-pr client must verify index with bundles");
     }
 }
