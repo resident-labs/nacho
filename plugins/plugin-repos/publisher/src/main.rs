@@ -90,9 +90,8 @@ fn cmd_build_index(args: &[String]) -> Result<(), String> {
         },
         generated_at: iso_timestamp(),
         plugins,
-        bundles,
     };
-    let signed = sign_payload(payload, &signing_key)?;
+    let signed = sign_payload(payload, bundles, &signing_key)?;
     let json = serde_json::to_string_pretty(&signed).map_err(|err| err.to_string())?;
     fs::write(&out_path, json).map_err(|err| format!("write {out_path}: {err}"))?;
     println!(
@@ -128,9 +127,8 @@ fn cmd_resign(args: &[String]) -> Result<(), String> {
         repo,
         generated_at: iso_timestamp(),
         plugins: index.plugins,
-        bundles: index.bundles,
     };
-    let signed = sign_payload(payload, &signing_key)?;
+    let signed = sign_payload(payload, index.bundles, &signing_key)?;
     let json = serde_json::to_string_pretty(&signed).map_err(|err| err.to_string())?;
     fs::write(path, json).map_err(|err| format!("write {path}: {err}"))?;
     println!(

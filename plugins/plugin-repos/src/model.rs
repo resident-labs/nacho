@@ -174,7 +174,14 @@ pub(crate) struct RepoIndexPayload {
     pub generated_at: String,
     #[serde(default)]
     pub plugins: Vec<RepoPluginEntry>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RepoBundlesPayload {
+    pub format_version: u32,
+    pub repo_url: String,
+    pub public_key: String,
+    pub generated_at: String,
     pub bundles: Vec<RepoBundleEntry>,
 }
 
@@ -188,6 +195,8 @@ pub(crate) struct SignedRepoIndex {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bundles: Vec<RepoBundleEntry>,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundles_signature: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +260,8 @@ pub(crate) struct InstalledBundleRecord {
     pub repo_id: String,
     #[serde(default)]
     pub plugins: Vec<String>,
+    #[serde(default)]
+    pub added_plugins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
