@@ -16,13 +16,21 @@ fn input(content: &str, visible: bool) -> PreModelMessage {
     }
 }
 
-fn run_with_inputs(host: &FakeHost, prompt: &str, inputs: Vec<PreModelMessage>) {
-    host.pre_model_inject.lock().unwrap().push_back(inputs);
+fn run_with_inputs(
+    host: &FakeHost,
+    prompt: &str,
+    inputs: Vec<PreModelMessage>,
+) -> Result<(), HostError> {
+    host.pre_model_inject
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(inputs);
     queue_completions(host, &["done"]);
     let mut req = request(4, None);
     req.prompt = prompt.to_owned();
-    let turn = block_on(driver::run_turn(host, req)).unwrap();
+    let turn = block_on(driver::run_turn(host, req))?;
     assert!(matches!(turn.phase, LoopPhase::Completed { .. }));
+    Ok(())
 }
 
 #[test]
@@ -36,8 +44,9 @@ fn manual_compaction_expires_only_marked_hidden_inputs_in_summary_retry_and_tail
             input("ordinary visible input", true),
             input("older marked input", false),
         ],
-    );
-    run_with_inputs(&host, &"x".repeat(68_000), vec![]);
+    )
+    .unwrap();
+    run_with_inputs(&host, &"x".repeat(68_000), vec![]).unwrap();
     let ordinary_hidden = decode(json!({"content": repeated, "visible": false})).unwrap();
     run_with_inputs(
         &host,
@@ -47,7 +56,8 @@ fn manual_compaction_expires_only_marked_hidden_inputs_in_summary_retry_and_tail
             input("visible tail", true),
             input(repeated, false),
         ],
-    );
+    )
+    .unwrap();
     let before = stored_checkpoint(&host);
     assert_eq!(before.drop_on_compaction_indices, [3, 10]);
     let events_before = host.events.lock().unwrap().clone();
@@ -84,7 +94,7 @@ fn manual_compaction_expires_only_marked_hidden_inputs_in_summary_retry_and_tail
 fn automatic_compaction_expires_inputs_loaded_from_a_previous_host() {
     let old_host = FakeHost::default();
     let expired = format!("expired input {}", "x".repeat(30_000));
-    run_with_inputs(&old_host, "previous prompt", vec![input(&expired, false)]);
+    run_with_inputs(&old_host, "previous prompt", vec![input(&expired, false)]).unwrap();
     let saved = old_host
         .get_checkpoint(json!({"session_id": "session"}))
         .unwrap();
@@ -152,7 +162,7 @@ fn compaction_rebuilds_the_head_without_a_summary_when_all_older_inputs_expire()
 fn failed_compaction_save_leaves_history_and_expiry_marks_unchanged() {
     let host = FakeHost::default();
     seeded(&host, long_conversation(), LoopPhase::Idle);
-    run_with_inputs(&host, "recent prompt", vec![input("marked input", false)]);
+    run_with_inputs(&host, "recent prompt", vec![input("marked input", false)]).unwrap();
     let before = serde_json::to_value(stored_checkpoint(&host)).unwrap();
     *host.checkpoint_save_fails.lock().unwrap() = true;
     queue_completions(&host, &["summary"]);
@@ -170,7 +180,7 @@ fn failed_compaction_save_leaves_history_and_expiry_marks_unchanged() {
 #[test]
 fn compaction_without_a_split_preserves_expiry_marks_until_clear() {
     let host = FakeHost::default();
-    run_with_inputs(&host, "short prompt", vec![input("marked input", false)]);
+    run_with_inputs(&host, "short prompt", vec![input("marked input", false)]).unwrap();
     let before = serde_json::to_value(stored_checkpoint(&host)).unwrap();
 
     let result = block_on(compact::compact(&host, compact_request())).unwrap();
@@ -243,7 +253,7 @@ fn new_turn_appends_tool_repair_and_marks_without_shifting_positions() {
     assert!(matches!(advance, machine::Advance::Exec(_)));
     block_on(store::save(&host, &state)).unwrap();
 
-    run_with_inputs(&host, "new prompt", vec![input("new marked input", false)]);
+    run_with_inputs(&host, "new prompt", vec![input("new marked input", false)]).unwrap();
 
     let before = stored_checkpoint(&host);
     assert_eq!(before.drop_on_compaction_indices, [3, 7]);

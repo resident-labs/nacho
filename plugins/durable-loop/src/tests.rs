@@ -343,7 +343,11 @@ impl FakeHost {
     }
 
     fn save_checkpoint(&self, input: Value) -> Result<Value, HostError> {
-        if *self.checkpoint_save_fails.lock().unwrap() {
+        if *self
+            .checkpoint_save_fails
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+        {
             return Err(HostError::new("save_failed", "could not save checkpoint"));
         }
         let request: CheckpointSaveReq = decode(input)?;
