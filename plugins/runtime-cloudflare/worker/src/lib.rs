@@ -7,6 +7,7 @@ mod http_cf;
 #[cfg(target_arch = "wasm32")]
 mod kernel_control_cf;
 pub mod shell;
+pub mod vfs_sync;
 #[cfg(target_arch = "wasm32")]
 mod storage_do;
 #[cfg(target_arch = "wasm32")]

@@ -245,6 +245,34 @@ impl CfExecRouterPlugin {
         }
     }
 
+    pub async fn sync_to_container(
+        &self,
+        session_id: &str,
+        workspace_files: &BTreeMap<String, String>,
+    ) -> Result<bool, String> {
+        let (_, _, pending_deletes, synced_hashes) = self.session_ctx(session_id);
+        let delta = container_cf::dirty_workspace_delta(workspace_files, &synced_hashes);
+        let awake =
+            container_cf::sync_if_awake(&self.env, session_id, &delta, &pending_deletes).await?;
+        if awake && (!delta.is_empty() || !pending_deletes.is_empty()) {
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = guard.entry(session_id.to_owned()).or_default();
+            for path in &pending_deletes {
+                entry.pending_deletes.remove(path);
+                entry.synced_hashes.remove(path);
+            }
+            for (path, content) in &delta {
+                entry
+                    .synced_hashes
+                    .insert(path.clone(), container_cf::content_hash(content));
+            }
+        }
+        Ok(awake)
+    }
+
     async fn run_isolate(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
         let user = format!(
             "export default async function(fs, files, console) {{\n{}\n}}\n",

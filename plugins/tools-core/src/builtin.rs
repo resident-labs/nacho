@@ -190,7 +190,7 @@ fn run_definition() -> ToolDef {
 fn code_definition() -> ToolDef {
     ToolDef {
         name: CODE_EXEC.to_owned(),
-        description: "Execute JavaScript (language: \"js\", with globals fs, files, console, and internet fetch()) or shell commands (language: \"sh\") against the session workspace. Always provide a concise human-readable description."
+        description: "Execute JavaScript (language: \"js\", with globals fs = { read(path), write(path, text), remove(path), exists(path), list(prefix?) }, files[path] map, console, and internet fetch()) or shell commands (language: \"sh\") against the session workspace. Always provide a concise human-readable description."
             .to_owned(),
         parameters: json!({
             "type": "object",
