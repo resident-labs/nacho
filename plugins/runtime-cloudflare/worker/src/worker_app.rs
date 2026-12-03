@@ -200,6 +200,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
 #[durable_object]
 pub struct NachoSessionDo {
     kernel: RefCell<Option<Kernel>>,
+    exec_router: RefCell<Option<Arc<CfExecRouterPlugin>>>,
     hub: StreamHub,
     state: State,
     env: Env,
@@ -209,11 +210,13 @@ impl NachoSessionDo {
     async fn boot_kernel(&self) -> Result<Kernel, KernelError> {
         let kernel = Kernel::new();
         let storage = DoSqliteStoragePlugin::new(self.state.storage().sql(), self.hub.clone());
+        let exec_router = Arc::new(CfExecRouterPlugin::new(self.env.clone(), self.hub.clone()));
+        *self.exec_router.borrow_mut() = Some(Arc::clone(&exec_router));
         let bridge = CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone());
         let plugins: Vec<Arc<dyn PluginInstance>> = vec![
             Arc::new(storage),
             Arc::new(CfHttpPlugin::default()),
-            Arc::new(CfExecRouterPlugin::new(self.env.clone(), self.hub.clone())),
+            exec_router,
             Arc::new(bridge),
             Arc::new(kernel_control_cf::CfKernelControlPlugin::new(kernel.clone())),
             Arc::new(SessionLogNativePlugin::new()),
@@ -448,10 +451,6 @@ impl NachoSessionDo {
         kernel: &Kernel,
         session_id: &str,
     ) -> Result<Response, KernelError> {
-        if let Ok(Some(container_changes)) = container_cf::fetch_changes(&self.env, session_id).await
-        {
-            return json_response(&container_changes, 200);
-        }
         let snapshot_req = SnapshotReq {
             session_id: session_id.to_owned(),
         };
@@ -463,6 +462,16 @@ impl NachoSessionDo {
             )
             .await?;
         let snap: SnapshotRes = out.parse_json()?;
+        let router = self.exec_router.borrow().clone();
+        if let Some(router) = router
+            && let Err(err) = router.sync_to_container(session_id, &snap.files).await
+        {
+            tracing::warn!(session_id, error = %err, "container vfs sync failed before changes");
+        }
+        if let Ok(Some(container_changes)) = container_cf::fetch_changes(&self.env, session_id).await
+        {
+            return json_response(&container_changes, 200);
+        }
         json_response(
             &json!({
                 "source": "isolate_vfs",
@@ -572,6 +581,7 @@ impl DurableObject for NachoSessionDo {
     fn new(state: State, env: Env) -> Self {
         Self {
             kernel: RefCell::new(None),
+            exec_router: RefCell::new(None),
             hub: StreamHub::default(),
             state,
             env,

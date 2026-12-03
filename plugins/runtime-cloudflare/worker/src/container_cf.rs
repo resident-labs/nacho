@@ -11,6 +11,7 @@ use wasm_bindgen_futures::JsFuture;
 use worker::{Env, Headers, Method, Request, RequestInit, Response, Stub};
 
 use crate::stream_cf::StreamHub;
+pub use crate::vfs_sync::{content_hash, dirty_workspace_delta};
 
 pub const CONTAINER_BINDING: &str = "SANDBOX_CONTAINER";
 pub const CONTAINER_BACKEND: &str = "cf-container";
@@ -66,15 +67,6 @@ pub struct ExecContext<'a> {
     pub env_vars: &'a BTreeMap<String, String>,
     pub pending_deletes: &'a [String],
     pub synced_hashes: &'a BTreeMap<String, u64>,
-}
-
-pub fn content_hash(text: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in text.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
 }
 
 pub async fn is_available(env: &Env, session_id: &str) -> bool {
@@ -253,6 +245,44 @@ pub async fn fetch_changes(env: &Env, session_id: &str) -> Result<Option<Value>,
     Ok(Some(val))
 }
 
+pub async fn sync_if_awake(
+    env: &Env,
+    session_id: &str,
+    delta: &BTreeMap<String, String>,
+    deleted_files: &[String],
+) -> Result<bool, String> {
+    let current = status(env, session_id).await;
+    if current.state != ComputeState::Awake {
+        return Ok(false);
+    }
+    if delta.is_empty() && deleted_files.is_empty() {
+        return Ok(true);
+    }
+    let stub = container_stub(env, session_id)?;
+    post_sync(&stub, session_id, delta, deleted_files).await?;
+    Ok(true)
+}
+
+async fn post_sync(
+    stub: &Stub,
+    session_id: &str,
+    delta: &BTreeMap<String, String>,
+    deleted_files: &[String],
+) -> Result<(), String> {
+    let sync = SyncBody {
+        files: delta,
+        deleted_files,
+    };
+    let payload = serde_json::to_string(&sync).map_err(|e| e.to_string())?;
+    let http_req = build_request(session_id, Method::Post, "/sync", Some(payload))?;
+    let mut resp = stub_fetch(stub, http_req).await?;
+    if resp.status_code() >= 400 {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("container sync failed ({}): {text}", resp.status_code()));
+    }
+    Ok(())
+}
+
 async fn ensure_hydrated(
     env: &Env,
     req: &ExecRequest,
@@ -268,27 +298,11 @@ async fn ensure_hydrated(
     if !already_hydrated {
         return post_full_hydrate(&stub, req, ctx.pending_deletes).await;
     }
-    let delta: BTreeMap<String, String> = req
-        .workspace_files
-        .iter()
-        .filter(|(k, v)| ctx.synced_hashes.get(*k) != Some(&content_hash(v)))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let delta = dirty_workspace_delta(&req.workspace_files, ctx.synced_hashes);
     if delta.is_empty() && ctx.pending_deletes.is_empty() {
         return Ok(());
     }
-    let sync = SyncBody {
-        files: &delta,
-        deleted_files: ctx.pending_deletes,
-    };
-    let payload = serde_json::to_string(&sync).map_err(|e| e.to_string())?;
-    let http_req = build_request(&req.session_id, Method::Post, "/sync", Some(payload))?;
-    let mut resp = stub_fetch(&stub, http_req).await?;
-    if resp.status_code() >= 400 {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(format!("container sync failed ({}): {text}", resp.status_code()));
-    }
-    Ok(())
+    post_sync(&stub, &req.session_id, &delta, ctx.pending_deletes).await
 }
 
 async fn post_full_hydrate(
