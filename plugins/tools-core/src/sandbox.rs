@@ -9,7 +9,7 @@ use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
 
 use crate::builtin;
 use crate::host::{Host, HostError, call_json};
-use crate::store;
+use crate::store::{self, StoredTool};
 
 const LOCAL_RUNTIME_ID: &str = "local";
 
@@ -41,6 +41,17 @@ pub(crate) async fn session_sandbox<H: Host>(
     }))
 }
 
+pub(crate) async fn host_tools_for_sandbox<H: Host>(host: &H) -> Vec<StoredTool> {
+    let disabled = store::disabled_builtins(host).await;
+    store::list_tools(host)
+        .await
+        .into_iter()
+        .filter(|stored| {
+            !builtin::is_workspace_builtin(&stored.def.name) || disabled.contains(&stored.def.name)
+        })
+        .collect()
+}
+
 pub(crate) async fn list_merged_defs<H: Host>(
     host: &H,
     session_id: &str,
@@ -52,11 +63,7 @@ pub(crate) async fn list_merged_defs<H: Host>(
         call_json(host, services::RUNTIMES, METHOD_SANDBOX_LIST_TOOLS, &req).await?;
     let mut merged = Vec::new();
     let mut seen = BTreeSet::new();
-    let host_tools: Vec<_> = store::list_tools(host)
-        .await
-        .into_iter()
-        .filter(|stored| !builtin::is_workspace_builtin(&stored.def.name))
-        .collect();
+    let host_tools = host_tools_for_sandbox(host).await;
     let host_names: BTreeSet<String> = host_tools
         .iter()
         .map(|stored| stored.def.name.clone())

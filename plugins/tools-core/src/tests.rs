@@ -468,6 +468,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 mod disabled;
+mod sandbox_disabled;
 mod tool_mode;
 
 fn call(host: &FakeHost, method: &str, input: Value) -> Result<Value, HostError> {
