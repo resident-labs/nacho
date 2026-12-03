@@ -113,3 +113,56 @@ fn sandbox_invoke_tool_forwards_to_remote_tools_service() {
     let sent_body: Value = serde_json::from_str(reqs[0]["body"].as_str().unwrap()).unwrap();
     assert_eq!(sent_body, req);
 }
+
+#[test]
+fn sandbox_capacity_reports_healthy_only_when_configured() {
+    let unconfigured = FakeHost::default();
+    let res = dispatch(&unconfigured, "sandbox_capacity", Value::Null).expect("capacity");
+    assert_eq!(res["healthy"], false);
+    assert!(res.get("available_slots").is_none());
+
+    let configured = with_config();
+    let res = dispatch(&configured, "sandbox_capacity", Value::Null).expect("capacity");
+    assert_eq!(res["healthy"], true);
+    assert_eq!(res["active_sessions"], 0);
+}
+
+#[test]
+fn sandbox_tools_filter_out_non_workspace_worker_tools() {
+    let tools_reply = json!({
+        "tools": [
+            { "name": "read_file", "description": "Read" },
+            { "name": "code_exec", "description": "Exec" },
+            { "name": "swarm_spawn", "description": "Swarm" },
+            { "name": "delegate_task", "description": "Orch" },
+            { "name": "github_create_pr", "description": "GitHub" }
+        ]
+    });
+    let host = with_http(tools_reply);
+    let res = dispatch(
+        &host,
+        "sandbox_list_tools",
+        json!({ "session_id": "s-cf-filter" }),
+    )
+    .expect("list_tools");
+    let names: Vec<&str> = res["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, ["read_file", "code_exec"]);
+
+    let err = dispatch(
+        &host,
+        "sandbox_invoke_tool",
+        json!({
+            "session_id": "s-cf-filter",
+            "tool_name": "swarm_spawn",
+            "arguments": {}
+        }),
+    )
+    .expect_err("non-workspace tool should be rejected");
+    assert_eq!(err.code, "tool_not_allowed");
+    assert_eq!(host.http_requests().len(), 1);
+}
