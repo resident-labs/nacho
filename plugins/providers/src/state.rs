@@ -107,7 +107,7 @@ fn choose_active(
     presets: &[ProviderPreset],
 ) -> ActiveChoice {
     let reasoning = stored.and_then(|choice| choice.reasoning_effort);
-    if let Some(choice) = stored
+    if let Some(choice) = stored.filter(|choice| !choice.provider_id.is_empty())
         && let Some(base) = registered.get(&choice.provider_id)
     {
         let account_preset = choice
@@ -162,9 +162,11 @@ fn choice_for(
 
 pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
     let mut providers = loaded.presets.clone();
-    let active_model = loaded.active.model.clone();
+    let active_model = active_model(loaded);
     let cfg = loaded.active_config();
-    ensure_active_model(&mut providers, &loaded.active.provider_id, &active_model);
+    if loaded.active.account_id.is_none() {
+        ensure_active_model(&mut providers, &loaded.active.provider_id, &active_model);
+    }
     let active_preset = loaded.registered.get(&loaded.active.provider_id);
     let ready = active_preset.is_some_and(|preset| {
         presets::key_source(preset, cfg) != KeySource::Missing && !active_model.is_empty()
@@ -194,6 +196,18 @@ pub(crate) fn build(loaded: &LoadedState) -> ProviderStateRes {
         active_supports_vision,
         ready,
     }
+}
+
+fn active_model(loaded: &LoadedState) -> String {
+    if let Some(model) = presets::non_empty(Some(&loaded.active.model)) {
+        return model;
+    }
+    if loaded.active.account_id.is_none() {
+        return find(loaded, &loaded.active.provider_id)
+            .map(presets::first_model)
+            .unwrap_or_default();
+    }
+    loaded.active.model.clone()
 }
 
 fn ensure_active_model(providers: &mut [ProviderPreset], provider_id: &str, model: &str) {

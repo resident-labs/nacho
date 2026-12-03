@@ -309,7 +309,7 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
         .as_deref()
         .and_then(|id| presets::non_empty(Some(id)))
         .unwrap_or_else(|| built.active_provider_id.clone());
-    let Some(preset) = state::find_registered(&loaded, &target_provider) else {
+    let Some(preset) = state::find(&loaded, &target_provider) else {
         return Ok(unready_resolve(
             override_req.model.unwrap_or(built.active_model),
             reasoning_effort,
@@ -323,7 +323,7 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
         account_config.as_ref(),
         override_req.model.as_deref(),
         account_id.as_deref(),
-        &loaded.active,
+        &loaded,
     );
     let mut config = model_config(
         preset,
@@ -346,7 +346,8 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
         catalog_caps.as_ref().and_then(|caps| caps.vision),
         &model,
     );
-    let key_src = presets::key_source(preset, account_config.as_ref());
+    let registered = state::find_registered(&loaded, &preset.id).unwrap_or(preset);
+    let key_src = presets::key_source(registered, account_config.as_ref());
     let ready = key_src != KeySource::Missing && !model.is_empty();
     Ok(ResolveModelRes {
         config,
@@ -379,10 +380,6 @@ async fn load_account_config<H: Host>(
 ) -> Result<Option<ProviderConfig>, HostError> {
     if account_id.is_none() {
         return Ok(loaded.configs.get(provider_id).cloned());
-    }
-    if loaded.active.provider_id == provider_id && loaded.active.account_id.as_deref() == account_id
-    {
-        return Ok(loaded.active_config().cloned());
     }
     store::load_config(host, provider_id, account_id).await
 }
@@ -426,7 +423,7 @@ async fn test_provider<H: Host>(
     request: TestProviderReq,
 ) -> Result<TestProviderRes, HostError> {
     let loaded = state::load(host).await?;
-    let Some(preset) = state::find_registered(&loaded, &request.provider_id) else {
+    let Some(preset) = state::find(&loaded, &request.provider_id) else {
         return Ok(failed_test(
             format!("Unknown provider {}", request.provider_id),
             None,
@@ -440,7 +437,7 @@ async fn test_provider<H: Host>(
         account_config.as_ref(),
         request.model.as_deref(),
         account_id.as_deref(),
-        &loaded.active,
+        &loaded,
     );
     let mut config = model_config(
         preset,
@@ -681,18 +678,22 @@ fn target_model(
     config: Option<&ProviderConfig>,
     requested: Option<&str>,
     account_id: Option<&str>,
-    active: &ActiveChoice,
+    loaded: &LoadedState,
 ) -> String {
     if let Some(model) = presets::non_empty(requested) {
         return model;
     }
-    if active.provider_id == preset.id
-        && active.account_id.as_deref() == account_id
-        && !active.model.is_empty()
+    if loaded.active.provider_id == preset.id
+        && loaded.active.account_id.as_deref() == account_id
+        && let Some(model) = presets::non_empty(Some(&loaded.active.model))
     {
-        return active.model.clone();
+        return model;
     }
-    presets::models(preset, config)
+    if account_id.is_none() {
+        return presets::first_model(preset);
+    }
+    let registered = state::find_registered(loaded, &preset.id).unwrap_or(preset);
+    presets::models(registered, config)
         .into_iter()
         .next()
         .unwrap_or_default()

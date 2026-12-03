@@ -1,8 +1,8 @@
 use nacho_contracts::llm::ReasoningEffort;
 
 use super::{
-    FakeHost, ResolveModelRes, TestProviderRes, Value, dispatch, json, preset, register, reply,
-    save, state,
+    FakeHost, ResolveModelRes, TestProviderRes, Value, dispatch, find, json, preset, register,
+    reply, save, state,
 };
 
 fn put_config(host: &FakeHost, key: &str, value: Value) {
@@ -42,6 +42,36 @@ fn only_non_default_account_supplies_active_state_and_catalog_url() {
     assert!(resolved.ready);
     assert_eq!(resolved.config.model, state.active_model);
     assert_eq!(resolved.supports_vision, state.active_supports_vision);
+}
+
+#[test]
+fn active_work_model_does_not_enter_the_default_account_row() {
+    let host = FakeHost::default();
+    register(&host, preset("alpha", true));
+    put_config(
+        &host,
+        "cfg:alpha",
+        json!({"api_key": "default-key", "fetched_models": ["default-model"]}),
+    );
+    let _ = dispatch(
+        &host,
+        "save_provider",
+        json!({
+            "provider_id": "alpha", "account_id": "work", "api_key": "work-key", "model": "work-model"
+        }),
+    );
+    let active = state(&host);
+    assert_eq!(active.active_model, "work-model");
+    assert_eq!(find(&active, "alpha").models, ["default-model"]);
+    let resolved: ResolveModelRes = serde_json::from_value(dispatch(
+        &host,
+        "resolve_model",
+        json!({"provider_id": "alpha", "account_id": "default"}),
+    ))
+    .unwrap();
+    assert!(resolved.ready);
+    assert_eq!(resolved.config.account_id, None);
+    assert_eq!(resolved.config.model, "default-model");
 }
 
 #[test]
