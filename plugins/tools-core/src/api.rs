@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 
 use nacho_contracts::services;
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, RegisterToolReq};
+use nacho_contracts::tools::{
+    InvokeToolReq, InvokeToolRes, ListToolsReq, ListToolsRes, RegisterToolReq,
+};
 use nacho_contracts::topics;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -9,6 +11,7 @@ use serde_json::{Value, json};
 use crate::builtin;
 use crate::execute;
 use crate::host::{Host, HostError, decode, encode};
+use crate::sandbox;
 use crate::store::{self, StoredTool};
 
 pub(crate) async fn dispatch<H: Host>(
@@ -21,7 +24,7 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
-        "list_defs" => list_defs(host).await,
+        "list_defs" => list_defs(host, input).await,
         "register_tool" => register_tool(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
         "set_disabled_builtins" => set_disabled_builtins(host, decode(input)?).await,
@@ -30,7 +33,22 @@ pub(crate) async fn dispatch<H: Host>(
     }
 }
 
-async fn list_defs<H: Host>(host: &H) -> Result<Value, HostError> {
+async fn list_defs<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let req: ListToolsReq = if input.is_null() {
+        ListToolsReq::default()
+    } else {
+        decode(input)?
+    };
+    if !req.host_only
+        && let Some(session_id) = req.session_id.as_deref().filter(|s| !s.trim().is_empty())
+        && sandbox::session_sandbox(host, session_id).await?.is_some()
+    {
+        return encode(&sandbox::list_merged_defs(host, session_id).await?);
+    }
+    local_list_defs(host).await
+}
+
+async fn local_list_defs<H: Host>(host: &H) -> Result<Value, HostError> {
     let mut tools = builtin::definitions();
     if !has_shell_service(host).await {
         tools.retain(|tool| tool.name != builtin::RUN_COMMAND);

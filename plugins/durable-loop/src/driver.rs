@@ -3,7 +3,7 @@ use nacho_contracts::agent::{
 };
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ToolDef};
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
+use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsReq, ListToolsRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
@@ -217,10 +217,14 @@ async fn model_step<H: Host>(
     }
     emit_thinking(host, checkpoint).await;
     store::clear_stream(host, &checkpoint.session_id).await;
+    let tools = match tool_definitions(host, &checkpoint.session_id).await {
+        Ok(tools) => tools,
+        Err(error) => return abandon_call(host, checkpoint, error).await,
+    };
     let request = CompleteReq {
         config: checkpoint.model_config.clone(),
         messages: hooks::messages_for_model(checkpoint),
-        tools: tool_definitions(host).await,
+        tools,
         stream_session_id: stream_session(checkpoint),
         headers: Default::default(),
     };
@@ -247,19 +251,28 @@ fn stream_session(checkpoint: &LoopCheckpoint) -> Option<String> {
     }
 }
 
-async fn tool_definitions<H: Host>(host: &H) -> Vec<ToolDef> {
-    let tools = call_json::<_, _, ListToolsRes>(host, services::TOOLS, "list_defs", &Value::Null)
-        .await
-        .ok()
-        .map(|response| response.tools)
-        .unwrap_or_default();
+async fn tool_definitions<H: Host>(host: &H, session_id: &str) -> Result<Vec<ToolDef>, HostError> {
+    let req = ListToolsReq {
+        session_id: Some(session_id.to_owned()),
+        host_only: false,
+    };
+    let tools = match call_json::<_, _, ListToolsRes>(host, services::TOOLS, "list_defs", &req).await
+    {
+        Ok(response) => response.tools,
+        Err(error) if matches!(error.code.as_str(), "service_not_found" | "unknown_service") => {
+            Vec::new()
+        }
+        Err(error) => return Err(error),
+    };
     if !tools.is_empty() {
-        return tools;
+        return Ok(tools);
     }
-    call_json::<_, _, ToolDef>(host, services::CODEMODE, "tool_def", &Value::Null)
-        .await
-        .map(|tool| vec![tool])
-        .unwrap_or_default()
+    Ok(
+        call_json::<_, _, ToolDef>(host, services::CODEMODE, "tool_def", &Value::Null)
+            .await
+            .map(|tool| vec![tool])
+            .unwrap_or_default(),
+    )
 }
 
 async fn persist_model<H: Host>(

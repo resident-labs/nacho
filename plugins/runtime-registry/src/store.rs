@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
+use nacho_contracts::storage::{
+    KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -64,4 +66,16 @@ where
         value: encode(value)?,
     };
     call_void(host, services::STORAGE, "kv_put", &request).await
+}
+
+pub(crate) async fn delete<H: Host>(
+    host: &H,
+    namespace: &str,
+    key: &str,
+) -> Result<(), HostError> {
+    let request = KvDeleteReq {
+        namespace: namespace.to_owned(),
+        key: key.to_owned(),
+    };
+    call_void(host, services::STORAGE, "kv_delete", &request).await
 }

@@ -21,12 +21,27 @@ use crate::builtin::{
     slice_lines,
 };
 use crate::host::{Host, HostError, call_json, call_void, decode};
+use crate::sandbox;
 use crate::store;
 
 pub(crate) async fn dispatch_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
+    if sandbox::session_sandbox(host, &request.session_id)
+        .await?
+        .is_some()
+    {
+        if !crate::builtin::is_workspace_builtin(&request.tool_name)
+            && store::list_tools(host)
+                .await
+                .iter()
+                .any(|tool| tool.def.name == request.tool_name)
+        {
+            return external_tool(host, request).await;
+        }
+        return sandbox::invoke_tool(host, request).await;
+    }
     if store::disabled_builtins(host)
         .await
         .contains(&request.tool_name)

@@ -13,6 +13,8 @@ mod manifest;
 #[cfg(feature = "native")]
 mod native;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod sandbox;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod store;
 #[cfg(all(test, feature = "native"))]
 mod tests;

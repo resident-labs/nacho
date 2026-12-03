@@ -8,6 +8,14 @@ pub struct RegisterToolReq {
     pub def: ToolDef,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListToolsReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub host_only: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ListToolsRes {
     pub tools: Vec<ToolDef>,
