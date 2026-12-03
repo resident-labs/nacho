@@ -61,6 +61,22 @@ impl FakeHost {
                 "running": true,
                 "step": 0
             })),
+            ("service.runtime.cloudflare", "sandbox_ensure") => Ok(json!({
+                "session_id": input["session_id"],
+                "runtime_id": "cloudflare",
+                "ready": true
+            })),
+            ("service.runtime.cloudflare", "sandbox_list_tools") => Ok(json!({ "tools": [] })),
+            ("service.runtime.cloudflare", "sandbox_invoke_tool") => Ok(json!({
+                "ok": true,
+                "summary": "ok",
+                "output": "sandbox"
+            })),
+            ("service.runtime.cloudflare", "compute_status") => Ok(json!({
+                "session_id": input["session_id"],
+                "runtime_id": "cloudflare",
+                "state": "awake"
+            })),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -631,4 +647,80 @@ fn turn_response(input: Value) -> Value {
         "phase": { "phase": "completed", "answer": "done" },
         "steps_executed": 1
     })
+}
+
+#[test]
+fn thread_sandbox_routes_sandbox_and_compute_independently_of_turn_runtime() {
+    let host = FakeHost::default();
+    register_standard_pair(&host);
+    let _ = ok(
+        &host,
+        "set_thread_runtime",
+        json!({ "session_id": "s-split", "runtime_id": "local" }),
+    );
+    let _ = ok(
+        &host,
+        "set_thread_sandbox",
+        json!({ "session_id": "s-split", "runtime_id": "cloudflare" }),
+    );
+    let sandbox = ok(
+        &host,
+        "get_thread_sandbox",
+        json!({ "session_id": "s-split" }),
+    );
+    assert_eq!(sandbox["runtime_id"], "cloudflare");
+    let _ = ok(
+        &host,
+        "sandbox_ensure",
+        json!({ "session_id": "s-split" }),
+    );
+    let _ = ok(
+        &host,
+        "sandbox_list_tools",
+        json!({ "session_id": "s-split" }),
+    );
+    let _ = ok(
+        &host,
+        "sandbox_invoke_tool",
+        json!({ "session_id": "s-split", "tool_name": "run_command", "arguments": {} }),
+    );
+    let _ = ok(
+        &host,
+        "compute_status",
+        json!({ "session_id": "s-split" }),
+    );
+    let _ = ok(
+        &host,
+        "run_turn",
+        json!({
+            "session_id": "s-split",
+            "prompt": "hi",
+            "model_config": { "provider": "mock", "model": "test" }
+        }),
+    );
+    let calls = host.calls();
+    assert!(calls.contains(&"service.runtime.cloudflare.sandbox_ensure".to_owned()));
+    assert!(calls.contains(&"service.runtime.cloudflare.sandbox_list_tools".to_owned()));
+    assert!(calls.contains(&"service.runtime.cloudflare.sandbox_invoke_tool".to_owned()));
+    assert!(calls.contains(&"service.runtime.cloudflare.compute_status".to_owned()));
+    assert!(calls.contains(&"service.runtime.local.run_turn".to_owned()));
+    assert!(!calls.contains(&"service.runtime.cloudflare.run_turn".to_owned()));
+}
+
+#[test]
+fn unregistered_thread_sandbox_returns_error_without_local_fallback() {
+    let host = FakeHost::default();
+    register_standard_pair(&host);
+    let _ = ok(
+        &host,
+        "set_thread_sandbox",
+        json!({ "session_id": "s-ghost", "runtime_id": "ghost" }),
+    );
+    let err = call(
+        &host,
+        "sandbox_invoke_tool",
+        json!({ "session_id": "s-ghost", "tool_name": "run_command", "arguments": {} }),
+    )
+    .expect_err("must fail without local fallback");
+    assert_eq!(err.code, "sandbox_unavailable");
 }

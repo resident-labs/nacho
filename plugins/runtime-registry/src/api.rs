@@ -4,9 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, SteerReq};
 use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use nacho_contracts::runtime::{
-    ComputeSessionReq, ComputeStatus, GetThreadRuntimeReq, ListRuntimesRes, ListThreadRuntimesRes,
-    PullChangesRes, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeReadiness, RuntimeTarget,
-    SetDefaultRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes, UnregisterRuntimeReq,
+    ComputeSessionReq, ComputeStatus, GetThreadRuntimeReq, GetThreadSandboxReq, ListRuntimesRes,
+    ListThreadRuntimesRes, METHOD_SANDBOX_ENSURE, METHOD_SANDBOX_INVOKE_TOOL,
+    METHOD_SANDBOX_LIST_TOOLS, PullChangesRes, RegisterRuntimeReq, RemoteGitDiffReq,
+    RuntimeReadiness, RuntimeTarget, SandboxEnsureReq, SandboxInvokeToolReq, SandboxListToolsReq,
+    SetDefaultRuntimeReq, SetThreadRuntimeReq, SetThreadSandboxReq, ThreadRuntimeRes,
+    ThreadSandboxRes, UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq};
@@ -16,7 +19,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, decode, encode};
-use crate::manifest::{DEFAULT_KEY, ID, LOCAL, NAMESPACE, TARGETS_KEY, THREADS_NAMESPACE};
+use crate::manifest::{
+    DEFAULT_KEY, ID, LOCAL, NAMESPACE, SANDBOXES_NAMESPACE, TARGETS_KEY, THREADS_NAMESPACE,
+};
 use crate::store;
 
 pub(crate) async fn dispatch<H: Host>(
@@ -36,6 +41,8 @@ pub(crate) async fn dispatch<H: Host>(
         "get_thread_runtime" => get_thread_runtime(host, decode(input)?).await,
         "set_thread_runtime" => set_thread_runtime(host, decode(input)?).await,
         "list_thread_runtimes" => list_thread_runtimes(host).await,
+        "get_thread_sandbox" => get_thread_sandbox(host, decode(input)?).await,
+        "set_thread_sandbox" => set_thread_sandbox(host, decode(input)?).await,
         _ => dispatch_compute(host, method, input).await,
     }
 }
@@ -56,6 +63,9 @@ async fn dispatch_compute<H: Host>(
         "pull_changes" => pull_changes(host, decode(input)?).await,
         "remote_git_status" => remote_git_status(host, decode(input)?).await,
         "remote_git_diff" => remote_git_diff(host, decode(input)?).await,
+        METHOD_SANDBOX_ENSURE => sandbox_ensure(host, decode(input)?).await,
+        METHOD_SANDBOX_LIST_TOOLS => sandbox_list_tools(host, decode(input)?).await,
+        METHOD_SANDBOX_INVOKE_TOOL => sandbox_invoke_tool(host, decode(input)?).await,
         _ => Err(unknown(services::RUNTIMES, method)),
     }
 }
@@ -125,6 +135,70 @@ async fn list_thread_runtimes<H: Host>(host: &H) -> Result<Value, HostError> {
     encode(&ListThreadRuntimesRes { assignments })
 }
 
+async fn get_thread_sandbox<H: Host>(
+    host: &H,
+    request: GetThreadSandboxReq,
+) -> Result<Value, HostError> {
+    let assigned: Option<String> =
+        store::get(host, SANDBOXES_NAMESPACE, &request.session_id).await?;
+    let runtime_id = assigned.and_then(|id| {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    });
+    encode(&ThreadSandboxRes {
+        session_id: request.session_id,
+        runtime_id,
+    })
+}
+
+async fn set_thread_sandbox<H: Host>(
+    host: &H,
+    request: SetThreadSandboxReq,
+) -> Result<Value, HostError> {
+    let trimmed = request.runtime_id.trim();
+    if trimmed.is_empty() {
+        store::delete(host, SANDBOXES_NAMESPACE, &request.session_id).await?;
+    } else {
+        store::put(
+            host,
+            SANDBOXES_NAMESPACE,
+            &request.session_id,
+            &trimmed.to_owned(),
+        )
+        .await?;
+    }
+    emit_updated(host).await?;
+    Ok(Value::Null)
+}
+
+async fn sandbox_ensure<H: Host>(
+    host: &H,
+    request: SandboxEnsureReq,
+) -> Result<Value, HostError> {
+    let target = sandbox_target_for_thread(host, &request.session_id).await?;
+    forward(host, &target.service, METHOD_SANDBOX_ENSURE, &request).await
+}
+
+async fn sandbox_list_tools<H: Host>(
+    host: &H,
+    request: SandboxListToolsReq,
+) -> Result<Value, HostError> {
+    let target = sandbox_target_for_thread(host, &request.session_id).await?;
+    forward(host, &target.service, METHOD_SANDBOX_LIST_TOOLS, &request).await
+}
+
+async fn sandbox_invoke_tool<H: Host>(
+    host: &H,
+    request: SandboxInvokeToolReq,
+) -> Result<Value, HostError> {
+    let target = sandbox_target_for_thread(host, &request.session_id).await?;
+    forward(host, &target.service, METHOD_SANDBOX_INVOKE_TOOL, &request).await
+}
+
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
     let target = target_for_thread(host, &request.session_id).await?;
     store::put(host, THREADS_NAMESPACE, &request.session_id, &target.id).await?;
@@ -175,7 +249,7 @@ async fn compute_status<H: Host>(
     host: &H,
     request: ComputeSessionReq,
 ) -> Result<Value, HostError> {
-    let Ok(target) = target_for_thread(host, &request.session_id).await else {
+    let Ok(target) = sandbox_target_for_thread(host, &request.session_id).await else {
         return encode(&ComputeStatus::default());
     };
     match forward(host, &target.service, "compute_status", &request).await {
@@ -192,7 +266,7 @@ async fn sleep_compute<H: Host>(
     host: &H,
     request: ComputeSessionReq,
 ) -> Result<Value, HostError> {
-    let target = target_for_thread(host, &request.session_id).await?;
+    let target = sandbox_target_for_thread(host, &request.session_id).await?;
     forward(host, &target.service, "sleep_compute", &request).await
 }
 
@@ -200,7 +274,7 @@ async fn pull_changes<H: Host>(
     host: &H,
     request: ComputeSessionReq,
 ) -> Result<Value, HostError> {
-    let target = target_for_thread(host, &request.session_id).await?;
+    let target = sandbox_target_for_thread(host, &request.session_id).await?;
     match forward(host, &target.service, "pull_changes", &request).await {
         Ok(value) => Ok(value),
         Err(error) if error.code == "unknown_method" => encode(&PullChangesRes::default()),
@@ -212,7 +286,7 @@ async fn remote_git_status<H: Host>(
     host: &H,
     request: ComputeSessionReq,
 ) -> Result<Value, HostError> {
-    let Ok(target) = target_for_thread(host, &request.session_id).await else {
+    let Ok(target) = sandbox_target_for_thread(host, &request.session_id).await else {
         return encode(&GitStatusRes::default());
     };
     match forward(host, &target.service, "remote_git_status", &request).await {
@@ -225,7 +299,7 @@ async fn remote_git_diff<H: Host>(
     host: &H,
     request: RemoteGitDiffReq,
 ) -> Result<Value, HostError> {
-    let Ok(target) = target_for_thread(host, &request.session_id).await else {
+    let Ok(target) = sandbox_target_for_thread(host, &request.session_id).await else {
         return encode(&GitDiffRes::default());
     };
     match forward(host, &target.service, "remote_git_diff", &request).await {
@@ -261,6 +335,29 @@ async fn target_for_thread<H: Host>(
     choose_target(&runtimes, &default_id)
         .cloned()
         .ok_or_else(|| HostError::new("no_runtimes", "no runtime targets are registered"))
+}
+
+async fn sandbox_target_for_thread<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<RuntimeTarget, HostError> {
+    let assigned: Option<String> = store::get(host, SANDBOXES_NAMESPACE, session_id).await?;
+    if let Some(assigned) = assigned
+        && !assigned.trim().is_empty()
+    {
+        let (runtimes, _) = snapshot(host).await?;
+        let trimmed = assigned.trim();
+        return runtimes
+            .into_iter()
+            .find(|target| target.id == trimmed)
+            .ok_or_else(|| {
+                HostError::new(
+                    "sandbox_unavailable",
+                    format!("sandbox runtime '{trimmed}' is not registered"),
+                )
+            });
+    }
+    target_for_thread(host, session_id).await
 }
 
 async fn thread_runtime_id<H: Host>(

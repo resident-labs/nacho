@@ -28,6 +28,12 @@ use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::manifest::{ID, PROVIDES, REQUIRES};
 use crate::native::ToolsCoreNativePlugin;
 
+enum SandboxMode {
+    Local,
+    Ready(String),
+    Failing(String),
+}
+
 struct FakeHost {
     storage: Mutex<BTreeMap<(String, String), Value>>,
     files: Mutex<BTreeMap<String, String>>,
@@ -35,6 +41,7 @@ struct FakeHost {
     project: Option<ProjectInfo>,
     fs: bool,
     shell: bool,
+    sandbox: SandboxMode,
 }
 
 impl FakeHost {
@@ -49,7 +56,18 @@ impl FakeHost {
             project: Some(project()),
             fs: true,
             shell: true,
+            sandbox: SandboxMode::Local,
         }
+    }
+
+    fn with_sandbox(runtime_id: &str, fail: bool) -> Self {
+        let mut host = Self::new();
+        host.sandbox = if fail {
+            SandboxMode::Failing(runtime_id.to_owned())
+        } else {
+            SandboxMode::Ready(runtime_id.to_owned())
+        };
+        host
     }
 
     fn without_project() -> Self {
@@ -88,7 +106,16 @@ impl FakeHost {
             (services::WORKSPACE, "list_files") => self.vfs_list(input),
             (services::WORKSPACE, "snapshot") => self.vfs_snapshot(input),
             (services::CODEMODE, "run") => Ok(code_result()),
+            (services::RUNTIMES, "get_thread_sandbox") => self.get_thread_sandbox(input),
+            (services::RUNTIMES, "sandbox_list_tools") => self.sandbox_list_tools(),
+            (services::RUNTIMES, "sandbox_invoke_tool") => self.sandbox_invoke_tool(input),
             ("service.custom", "invoke_tool") => Ok(external_result()),
+            ("service.jobs", "invoke_tool") => Ok(json!({
+                "ok": true,
+                "summary": "local job",
+                "output": "local /home/pip",
+                "backend_used": "local"
+            })),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -250,6 +277,60 @@ impl FakeHost {
             stderr: String::new(),
             exit_code: 0,
         })
+    }
+
+    fn get_thread_sandbox(&self, input: Value) -> Result<Value, HostError> {
+        let session_id = input
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let runtime_id = match &self.sandbox {
+            SandboxMode::Local => None,
+            SandboxMode::Ready(id) | SandboxMode::Failing(id) => Some(id.clone()),
+        };
+        Ok(json!({
+            "session_id": session_id,
+            "runtime_id": runtime_id,
+        }))
+    }
+
+    fn sandbox_list_tools(&self) -> Result<Value, HostError> {
+        if matches!(self.sandbox, SandboxMode::Failing(_)) {
+            return Err(HostError::new("sandbox_down", "sandbox unreachable"));
+        }
+        Ok(json!({
+            "tools": [
+                {
+                    "name": "run_command",
+                    "description": "sandbox run_command",
+                    "parameters": { "type": "object" }
+                },
+                {
+                    "name": "read_file",
+                    "description": "sandbox read_file",
+                    "parameters": { "type": "object" }
+                }
+            ]
+        }))
+    }
+
+    fn sandbox_invoke_tool(&self, input: Value) -> Result<Value, HostError> {
+        let runtime_id = match &self.sandbox {
+            SandboxMode::Failing(_) => {
+                return Err(HostError::new("sandbox_down", "sandbox unreachable"));
+            }
+            SandboxMode::Ready(id) => Some(id.clone()),
+            SandboxMode::Local => None,
+        };
+        let req: InvokeToolReq = decode(input)?;
+        Ok(json!({
+            "ok": true,
+            "summary": format!("sandbox {}", req.tool_name),
+            "output": format!("sandbox ran {}", req.tool_name),
+            "backend_used": runtime_id,
+            "exit_code": 0
+        }))
     }
 
     fn vfs_read(&self, input: Value) -> Result<Value, HostError> {
@@ -668,4 +749,63 @@ fn unknown_method_is_rejected() {
     let host = FakeHost::new();
     let error = call(&host, "missing", Value::Null).expect_err("error");
     assert_eq!(error.code, "unknown_method");
+}
+
+#[test]
+fn sandbox_bound_session_merges_sandbox_and_host_tools_without_duplicate_run_command() {
+    let host = FakeHost::with_sandbox("sandbox-router", false);
+    register(&host, "dyna.jobs", "run_command", "service.jobs");
+    register(&host, "plugin.custom", "custom_tool", "service.custom");
+    let listed: ListToolsRes = decode(
+        call(
+            &host,
+            "list_defs",
+            json!({ "session_id": "s1", "host_only": false }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let names: Vec<&str> = listed.tools.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(
+        names.iter().filter(|&&name| name == "run_command").count(),
+        1
+    );
+    let run_def = listed
+        .tools
+        .iter()
+        .find(|t| t.name == "run_command")
+        .unwrap();
+    assert_eq!(run_def.description, "sandbox run_command");
+    assert!(names.contains(&"read_file"));
+    assert!(names.contains(&"custom_tool"));
+    assert!(!names.contains(&"write_file"));
+    let host_only: ListToolsRes = decode(
+        call(
+            &host,
+            "list_defs",
+            json!({ "session_id": "s1", "host_only": true }),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(host_only.tools.iter().any(|t| t.name == "write_file"));
+    let run_res = invoke(&host, "run_command", json!({ "command": "pwd" }));
+    assert!(run_res.ok);
+    assert_eq!(run_res.output, "sandbox ran run_command");
+    assert_eq!(run_res.backend_used.as_deref(), Some("sandbox-router"));
+    let custom_res = invoke(&host, "custom_tool", json!({}));
+    assert!(custom_res.ok);
+    assert_eq!(custom_res.output, "external output");
+}
+
+#[test]
+fn sandbox_error_never_falls_back_to_local_shell_or_fs() {
+    let host = FakeHost::with_sandbox("incus", true);
+    let list_err = call(&host, "list_defs", json!({ "session_id": "s1" }))
+        .expect_err("sandbox list error must propagate");
+    assert_eq!(list_err.code, "sandbox_down");
+    let run_res = invoke(&host, "run_command", json!({ "command": "pwd" }));
+    assert!(!run_res.ok);
+    assert!(run_res.output.contains("sandbox unreachable"));
+    assert!(!run_res.output.contains("ran: pwd"));
 }

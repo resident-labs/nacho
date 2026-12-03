@@ -11,6 +11,13 @@ pub(crate) const SEARCH_FILES: &str = "search_files";
 pub(crate) const RUN_COMMAND: &str = "run_command";
 pub(crate) const CODE_EXEC: &str = "code_exec";
 
+pub(crate) fn is_workspace_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        READ_FILE | WRITE_FILE | EDIT_FILE | LIST_FILES | SEARCH_FILES | RUN_COMMAND | CODE_EXEC
+    )
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReadArgs {
     pub path: String,

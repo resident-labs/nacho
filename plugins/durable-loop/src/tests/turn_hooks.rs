@@ -51,7 +51,10 @@ impl HookHost {
             services::SESSION => self.handle_session(method, input),
             services::LLM => self.handle_llm(method, input),
             EXT_SERVICE => self.handle_external(method, input),
-            _ => Err(HostError::new("unknown", format!("{service}.{method}"))),
+            _ => Err(HostError::new(
+                "service_not_found",
+                format!("service '{service}' not found"),
+            )),
         }
     }
 

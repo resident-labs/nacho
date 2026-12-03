@@ -21,9 +21,38 @@ use crate::builtin::{
     slice_lines,
 };
 use crate::host::{Host, HostError, call_json, call_void, decode};
+use crate::sandbox;
 use crate::store;
 
 pub(crate) async fn dispatch_tool<H: Host>(
+    host: &H,
+    request: &InvokeToolReq,
+) -> Result<InvokeToolRes, HostError> {
+    if sandbox::session_sandbox(host, &request.session_id)
+        .await?
+        .is_some()
+    {
+        return dispatch_sandbox_tool(host, request).await;
+    }
+    dispatch_local_tool(host, request).await
+}
+
+async fn dispatch_sandbox_tool<H: Host>(
+    host: &H,
+    request: &InvokeToolReq,
+) -> Result<InvokeToolRes, HostError> {
+    if !crate::builtin::is_workspace_builtin(&request.tool_name)
+        && store::list_tools(host)
+            .await
+            .iter()
+            .any(|tool| tool.def.name == request.tool_name)
+    {
+        return external_tool(host, request).await;
+    }
+    sandbox::invoke_tool(host, request).await
+}
+
+async fn dispatch_local_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
