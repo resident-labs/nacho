@@ -87,9 +87,15 @@ fn bundle_card(bundle: &CatalogBundleView) -> UiNode {
     } else {
         bundle.summary.clone()
     };
-    let foot = nodes::justify_row(
-        8,
-        Justify::Between,
+    let foot = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            gap: Some(8),
+            height: Some(30),
+            align: Some(Align::Center),
+            justify: Some(Justify::Between),
+            ..NodeStyle::default()
+        },
         vec![
             nodes::text(bundle_meta_label(bundle), TextSize::Xs, UiTone::Muted),
             bundle_action(bundle),
