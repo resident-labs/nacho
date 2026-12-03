@@ -8,6 +8,7 @@ members = [
     "crates/nacho-host-local",
     "crates/nacho-tui",
     "crates/nacho-web",
+    "plugins/skills",
     "plugins/file-store-local",
     "plugins/media-viewer",
 ]

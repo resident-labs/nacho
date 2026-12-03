@@ -1,0 +1,25 @@
+[package]
+name = "nacho-skills"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Discover procedural skills in a session's local project."
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+nacho-contracts = { workspace = true }
+nacho-kernel = { workspace = true }
+
+serde = { workspace = true }
+yaml_serde = "0.10"
+
+[dev-dependencies]
+nacho-host-local = { path = "../../crates/nacho-host-local" }
+serde_json = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true }
+
+[lints]
+workspace = true
