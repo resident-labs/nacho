@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 
 use nacho_contracts::services;
 use nacho_contracts::tools::{
-    InvokeToolReq, InvokeToolRes, ListToolsReq, ListToolsRes, RegisterToolReq,
+    GetSessionToolModeReq, InvokeToolReq, InvokeToolRes, ListToolsReq, ListToolsRes,
+    RegisterToolReq, SessionToolModeRes, SetSessionToolModeReq,
 };
 use nacho_contracts::topics;
 use serde::Deserialize;
@@ -28,6 +29,8 @@ pub(crate) async fn dispatch<H: Host>(
         "register_tool" => register_tool(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
         "set_disabled_builtins" => set_disabled_builtins(host, decode(input)?).await,
+        "set_session_tool_mode" => set_session_tool_mode(host, decode(input)?).await,
+        "get_session_tool_mode" => get_session_tool_mode(host, decode(input)?).await,
         "invoke" => invoke(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
@@ -39,16 +42,23 @@ async fn list_defs<H: Host>(host: &H, input: Value) -> Result<Value, HostError> 
     } else {
         decode(input)?
     };
-    if !req.host_only
-        && let Some(session_id) = req.session_id.as_deref().filter(|s| !s.trim().is_empty())
+    let session_id = req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let mut listed = if !req.host_only
+        && let Some(session_id) = session_id
         && sandbox::session_sandbox(host, session_id).await?.is_some()
     {
-        return encode(&sandbox::list_merged_defs(host, session_id).await?);
+        sandbox::list_merged_defs(host, session_id).await?
+    } else {
+        local_list_defs(host).await
+    };
+    if let Some(session_id) = session_id {
+        let mode = store::session_tool_mode(host, session_id).await;
+        listed.tools.retain(|tool| mode.allows_tool(&tool.name));
     }
-    local_list_defs(host).await
+    encode(&listed)
 }
 
-async fn local_list_defs<H: Host>(host: &H) -> Result<Value, HostError> {
+async fn local_list_defs<H: Host>(host: &H) -> ListToolsRes {
     let mut tools = builtin::definitions();
     if !has_shell_service(host).await {
         tools.retain(|tool| tool.name != builtin::RUN_COMMAND);
@@ -64,7 +74,7 @@ async fn local_list_defs<H: Host>(host: &H) -> Result<Value, HostError> {
             tools.push(stored.def);
         }
     }
-    encode(&ListToolsRes { tools })
+    ListToolsRes { tools }
 }
 
 #[derive(Deserialize)]
@@ -122,6 +132,36 @@ async fn set_disabled_builtins<H: Host>(
     }
     store::set_disabled_builtins(host, &request.names).await?;
     Ok(Value::Null)
+}
+
+async fn set_session_tool_mode<H: Host>(
+    host: &H,
+    request: SetSessionToolModeReq,
+) -> Result<Value, HostError> {
+    let session_id = request.session_id.trim();
+    if session_id.is_empty() {
+        return Err(HostError::new("invalid_input", "session_id is required"));
+    }
+    store::set_session_tool_mode(host, session_id, request.mode).await?;
+    encode(&SessionToolModeRes {
+        session_id: session_id.to_owned(),
+        mode: request.mode,
+    })
+}
+
+async fn get_session_tool_mode<H: Host>(
+    host: &H,
+    request: GetSessionToolModeReq,
+) -> Result<Value, HostError> {
+    let session_id = request.session_id.trim();
+    if session_id.is_empty() {
+        return Err(HostError::new("invalid_input", "session_id is required"));
+    }
+    let mode = store::session_tool_mode(host, session_id).await;
+    encode(&SessionToolModeRes {
+        session_id: session_id.to_owned(),
+        mode,
+    })
 }
 
 #[derive(Debug, Deserialize)]
