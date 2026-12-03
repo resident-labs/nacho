@@ -53,11 +53,10 @@ async fn dispatch_sandbox_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
-    if !crate::builtin::is_workspace_builtin(&request.tool_name)
-        && store::list_tools(host)
-            .await
-            .iter()
-            .any(|tool| tool.def.name == request.tool_name)
+    if sandbox::host_tools_for_sandbox(host)
+        .await
+        .iter()
+        .any(|tool| tool.def.name == request.tool_name)
     {
         return external_tool(host, request).await;
     }
