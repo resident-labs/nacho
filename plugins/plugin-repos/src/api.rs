@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::auth::{self, PollOutcome};
+use crate::bundles;
 use crate::catalog::{index_url, send_get, verify_response};
 use crate::crypto;
 use crate::host::{Host, HostError, decode, encode};
@@ -57,6 +58,10 @@ pub(crate) async fn dispatch<H: Host>(
         "set_auto_update" => encode(&set_auto_update(host, decode(input)?).await?),
         "refresh_repos" => encode(&refresh_repos(host, decode_or_default(input)).await?),
         "install_plugin" | "update_plugin" => encode(&install_plugin(host, decode(input)?).await?),
+        "install_bundle" | "update_bundle" => {
+            encode(&bundles::install_bundle(host, decode(input)?).await?)
+        }
+        "remove_bundle" => encode(&bundles::remove_bundle(host, decode(input)?).await?),
         "update_all" => encode(&update_all(host).await?),
         "revert_plugin" => encode(&revert_plugin(host, decode(input)?).await?),
         "ui_action" => encode(&ui_action(host, decode(input)?).await?),
@@ -103,10 +108,24 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<UiActionRes, H
             install_plugin(host, decode(req.payload)?).await,
             "Plugin installed live.",
         ),
+        "install_bundle" | "update_bundle" => run_action(
+            bundles::install_bundle(host, decode(req.payload)?).await,
+            "Bundle installed live.",
+        ),
+        "remove_bundle" => run_action(
+            bundles::remove_bundle(host, decode(req.payload)?).await,
+            "Bundle removed.",
+        ),
         "update_all" => run_action(update_all(host).await, "Plugins updated live."),
         "revert_plugin" => {
             run_action(revert_plugin(host, decode(req.payload)?).await, "Plugin override cleared.")
         }
+        _ => ui_action_auth(host, req).await,
+    }
+}
+
+async fn ui_action_auth<H: Host>(host: &H, req: UiActionReq) -> Result<UiActionRes, HostError> {
+    match req.action_id.as_str() {
         "start_auth" => run_action(
             start_auth(host, decode(req.payload)?).await,
             "Authentication started.",
@@ -212,6 +231,7 @@ async fn build_added_source<H: Host>(
                 last_synced_at: Some(index.generated_at.clone()),
                 last_error: None,
                 plugin_count: index.plugins.len(),
+                bundle_count: index.bundles.len(),
                 auth: auth_cfg,
                 auth_state,
             };
@@ -233,6 +253,7 @@ async fn build_added_source<H: Host>(
             last_synced_at: None,
             last_error: None,
             plugin_count: 0,
+            bundle_count: 0,
             auth: Some(auth_cfg),
             auth_state: RepoAuthState::SignedOut,
         }),
@@ -377,6 +398,7 @@ async fn sync_source_in_place<H: Host>(host: &H, source: &mut RepoSource) -> Res
             source.last_synced_at = Some(index.generated_at.clone());
             source.last_error = None;
             source.plugin_count = index.plugins.len();
+            source.bundle_count = index.bundles.len();
             if index.repo.auth.is_some() {
                 source.auth = index.repo.auth.clone();
             }
@@ -451,6 +473,7 @@ async fn apply_available_updates<H: Host>(host: &H) -> Result<usize, HostError> 
             count += 1;
         }
     }
+    count += bundles::apply_bundle_updates(host).await?;
     Ok(count)
 }
 
@@ -471,7 +494,7 @@ async fn revert_plugin<H: Host>(
     build_state(host).await
 }
 
-async fn load_into_kernel<H: Host>(
+pub(crate) async fn load_into_kernel<H: Host>(
     host: &H,
     plugin_id: &str,
     wasm_base64: String,
@@ -497,7 +520,7 @@ async fn load_into_kernel<H: Host>(
     Ok(())
 }
 
-async fn download_verified_wasm<H: Host>(
+pub(crate) async fn download_verified_wasm<H: Host>(
     host: &H,
     source: &RepoSource,
     entry: &RepoPluginEntry,
@@ -619,13 +642,14 @@ async fn find_catalog_entry<H: Host>(
     ))
 }
 
-async fn build_state<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError> {
+pub(crate) async fn build_state<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError> {
     let mut sources = store::load_sources(host).await?;
     for source in &mut sources {
         source.auth_state = auth::compute_auth_state(host, source).await;
     }
     let settings = store::load_settings(host).await?;
     let installed_records = store::load_installed(host).await?;
+    let installed_bundles = store::load_installed_bundles(host).await?;
     let status = read_kernel_status(host).await;
     let persisted = read_persisted_ids(host).await;
     let host_version = if status.contracts_version.trim().is_empty() {
@@ -644,24 +668,27 @@ async fn build_state<H: Host>(host: &H) -> Result<PluginReposStateRes, HostError
         host_version: host_version.clone(),
     };
     let catalog = merge_catalog(host, &sources, &ctx).await?;
+    let bundles = bundles::merge_bundles(host, &sources, &ctx, &installed_bundles).await?;
     let updates_available = catalog
         .iter()
         .filter(|item| item.status == CatalogStatus::UpdateAvailable)
-        .count();
+        .count()
+        + bundles::count_bundle_only_updates(&bundles, &installed_bundles);
     Ok(PluginReposStateRes {
         sources,
         catalog,
+        bundles,
         auto_update: settings.auto_update,
         contracts_version: host_version,
         updates_available,
     })
 }
 
-struct CatalogContext {
-    live_versions: BTreeMap<String, String>,
-    installed_records: BTreeMap<String, InstalledRecord>,
-    persisted: BTreeSet<String>,
-    host_version: String,
+pub(crate) struct CatalogContext {
+    pub(crate) live_versions: BTreeMap<String, String>,
+    pub(crate) installed_records: BTreeMap<String, InstalledRecord>,
+    pub(crate) persisted: BTreeSet<String>,
+    pub(crate) host_version: String,
 }
 
 async fn merge_catalog<H: Host>(
@@ -687,25 +714,36 @@ async fn merge_catalog<H: Host>(
     Ok(by_id.into_values().collect())
 }
 
+pub(crate) fn installed_plugin_version(plugin_id: &str, ctx: &CatalogContext) -> Option<String> {
+    ctx.installed_records
+        .get(plugin_id)
+        .map(|rec| rec.version.clone())
+        .or_else(|| ctx.live_versions.get(plugin_id).cloned())
+}
+
+pub(crate) fn plugin_has_update(
+    entry: &RepoPluginEntry,
+    current: &str,
+    ctx: &CatalogContext,
+) -> bool {
+    let sha_changed = ctx
+        .installed_records
+        .get(&entry.id)
+        .is_some_and(|rec| !rec.sha256.eq_ignore_ascii_case(&entry.sha256));
+    crypto::is_newer(&entry.version, current) || sha_changed
+}
+
 fn build_catalog_item(
     entry: RepoPluginEntry,
     source: &RepoSource,
     ctx: &CatalogContext,
 ) -> CatalogPlugin {
-    let installed_version = ctx
-        .installed_records
-        .get(&entry.id)
-        .map(|rec| rec.version.clone())
-        .or_else(|| ctx.live_versions.get(&entry.id).cloned());
+    let installed_version = installed_plugin_version(&entry.id, ctx);
     let compatible = crypto::is_compatible(&entry.min_contracts_version, &ctx.host_version);
     let status = if !compatible {
         CatalogStatus::Incompatible
     } else if let Some(current) = installed_version.as_deref() {
-        let sha_changed = ctx
-            .installed_records
-            .get(&entry.id)
-            .is_some_and(|rec| !rec.sha256.eq_ignore_ascii_case(&entry.sha256));
-        if crypto::is_newer(&entry.version, current) || sha_changed {
+        if plugin_has_update(&entry, current, ctx) {
             CatalogStatus::UpdateAvailable
         } else {
             CatalogStatus::Installed
@@ -744,7 +782,7 @@ async fn read_kernel_status<H: Host>(host: &H) -> KernelStatusSlim {
         .unwrap_or_default()
 }
 
-async fn read_contracts_version<H: Host>(host: &H) -> String {
+pub(crate) async fn read_contracts_version<H: Host>(host: &H) -> String {
     let status = read_kernel_status(host).await;
     if status.contracts_version.trim().is_empty() {
         CONTRACTS_VERSION.to_owned()
@@ -802,7 +840,7 @@ fn decode_or_default<T: serde::de::DeserializeOwned + Default>(value: Value) -> 
     serde_json::from_value(value).unwrap_or_default()
 }
 
-async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
+pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
     host.emit(topics::UI_UPDATED, json!({ "kind": "plugin_repos" }))
         .await
 }

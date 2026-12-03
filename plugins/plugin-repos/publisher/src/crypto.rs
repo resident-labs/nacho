@@ -43,12 +43,29 @@ pub struct RepoPluginEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoBundleEntry {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoIndexPayload {
     pub format_version: u32,
     pub repo: RepoMeta,
     pub generated_at: String,
     #[serde(default)]
     pub plugins: Vec<RepoPluginEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundles: Vec<RepoBundleEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +75,8 @@ pub struct SignedRepoIndex {
     pub generated_at: String,
     #[serde(default)]
     pub plugins: Vec<RepoPluginEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundles: Vec<RepoBundleEntry>,
     pub signature: String,
 }
 
@@ -92,6 +111,7 @@ pub fn sign_payload(
         repo: payload.repo,
         generated_at: payload.generated_at,
         plugins: payload.plugins,
+        bundles: payload.bundles,
         signature: encode_hex(&sig.to_bytes()),
     })
 }
@@ -113,6 +133,7 @@ pub fn verify_signed(index: &SignedRepoIndex) -> Result<String, String> {
         repo: index.repo.clone(),
         generated_at: index.generated_at.clone(),
         plugins: index.plugins.clone(),
+        bundles: index.bundles.clone(),
     };
     let canonical =
         serde_json::to_vec(&payload).map_err(|err| format!("canonical encode: {err}"))?;
@@ -189,10 +210,12 @@ mod tests {
             },
             generated_at: "1".to_owned(),
             plugins: vec![],
+            bundles: vec![],
         };
         let signed_plain = sign_payload(plain, &key).expect("sign plain");
         let plain_json = serde_json::to_string(&signed_plain).expect("json");
         assert!(!plain_json.contains("\"auth\""));
+        assert!(!plain_json.contains("\"bundles\""));
         verify_signed(&signed_plain).expect("verify plain");
 
         let authed = RepoIndexPayload {
@@ -226,8 +249,40 @@ mod tests {
                 size_bytes: 4,
                 source_url: String::new(),
             }],
+            bundles: vec![],
         };
         let signed_authed = sign_payload(authed, &key).expect("sign authed");
         verify_signed(&signed_authed).expect("verify authed");
+    }
+
+    #[test]
+    fn signs_and_verifies_bundles_in_payload() {
+        let key = SigningKey::from_bytes(&[4u8; 32]);
+        let pub_hex = encode_hex(key.verifying_key().as_bytes());
+        let payload = RepoIndexPayload {
+            format_version: 1,
+            repo: RepoMeta {
+                name: "Bundles".to_owned(),
+                owner: "Acme".to_owned(),
+                description: String::new(),
+                url: "https://bundles.test".to_owned(),
+                public_key: pub_hex,
+                auth: None,
+            },
+            generated_at: "1".to_owned(),
+            plugins: vec![],
+            bundles: vec![RepoBundleEntry {
+                id: "acme.bundle".to_owned(),
+                name: "Acme Bundle".to_owned(),
+                version: "1.0.0".to_owned(),
+                summary: "Bundle".to_owned(),
+                category: "tools".to_owned(),
+                plugins: vec!["acme.p".to_owned()],
+                source_url: String::new(),
+            }],
+        };
+        let signed = sign_payload(payload, &key).expect("sign bundles");
+        assert!(serde_json::to_string(&signed).expect("json").contains("\"bundles\""));
+        verify_signed(&signed).expect("verify bundles");
     }
 }

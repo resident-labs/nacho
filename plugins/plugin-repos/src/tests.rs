@@ -26,14 +26,15 @@ type HttpHandler = Box<dyn Fn(&HttpRequest) -> Option<HttpResponse> + Send + Syn
 type SeenAuth = (String, Option<String>, Option<String>);
 
 #[derive(Default)]
-struct FakeHost {
-    store: Mutex<BTreeMap<(String, String), Value>>,
+pub(crate) struct FakeHost {
+    pub(crate) store: Mutex<BTreeMap<(String, String), Value>>,
     http: Mutex<BTreeMap<String, (u16, String)>>,
     http_handler: Mutex<Option<HttpHandler>>,
     kernel_status: Mutex<Value>,
-    loaded: Mutex<Vec<String>>,
-    scheduled: Mutex<Vec<String>>,
-    reverted: Mutex<Vec<String>>,
+    pub(crate) loaded: Mutex<Vec<String>>,
+    pub(crate) scheduled: Mutex<Vec<String>>,
+    pub(crate) reverted: Mutex<Vec<String>>,
+    pub(crate) unloaded: Mutex<Vec<String>>,
     opened_urls: Mutex<Vec<String>>,
     loopback_code: Mutex<Option<String>>,
     accounts: Mutex<Vec<Value>>,
@@ -42,7 +43,7 @@ struct FakeHost {
 }
 
 impl FakeHost {
-    fn set_http(&self, url: &str, status: u16, body: String) {
+    pub(crate) fn set_http(&self, url: &str, status: u16, body: String) {
         self.http
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -229,6 +230,11 @@ impl FakeHost {
                 self.reverted.lock().unwrap_or_else(|e| e.into_inner()).push(id);
                 Ok(json!({ "reverted": true }))
             }
+            "unload_plugin" => {
+                let id = input["plugin_id"].as_str().unwrap_or_default().to_owned();
+                self.unloaded.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+                Ok(json!({ "unloaded": true }))
+            }
             _ => Err(HostError::new("unknown", format!("kernel.{method}"))),
         }
     }
@@ -266,7 +272,7 @@ fn extract_query_param(url: &str, name: &str) -> Option<String> {
     None
 }
 
-fn block_on<F: Future>(future: F) -> F::Output {
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     loop {
@@ -300,6 +306,7 @@ fn sign_test_index_with_auth(
         },
         generated_at: "1795970000".to_owned(),
         plugins,
+        bundles: vec![],
     };
     let canonical = serde_json::to_vec(&payload).expect("canonical");
     let sig = key.sign(&canonical);
@@ -308,6 +315,7 @@ fn sign_test_index_with_auth(
         repo: payload.repo,
         generated_at: payload.generated_at,
         plugins: payload.plugins,
+        bundles: payload.bundles,
         signature: crypto::encode_hex(&sig.to_bytes()),
     };
     (
@@ -316,7 +324,12 @@ fn sign_test_index_with_auth(
     )
 }
 
-fn plugin_entry(id: &str, version: &str, min_contracts: &str, wasm_bytes: &[u8]) -> RepoPluginEntry {
+pub(crate) fn plugin_entry(
+    id: &str,
+    version: &str,
+    min_contracts: &str,
+    wasm_bytes: &[u8],
+) -> RepoPluginEntry {
     RepoPluginEntry {
         id: id.to_owned(),
         name: id.to_owned(),
@@ -480,7 +493,7 @@ fn self_updates_via_schedule_and_allows_removing_official_repo() {
     assert!(after.sources.iter().all(|src| src.id != "nacho-official"));
 }
 
-fn dispatch_state(host: &FakeHost, method: &str, payload: Value) -> PluginReposStateRes {
+pub(crate) fn dispatch_state(host: &FakeHost, method: &str, payload: Value) -> PluginReposStateRes {
     let val = block_on(api::dispatch(host, SERVICE, method, payload)).expect(method);
     serde_json::from_value(val).expect("decode state")
 }

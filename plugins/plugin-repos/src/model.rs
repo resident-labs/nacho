@@ -153,12 +153,29 @@ pub(crate) struct RepoPluginEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RepoBundleEntry {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RepoIndexPayload {
     pub format_version: u32,
     pub repo: RepoMeta,
     pub generated_at: String,
     #[serde(default)]
     pub plugins: Vec<RepoPluginEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundles: Vec<RepoBundleEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +185,8 @@ pub(crate) struct SignedRepoIndex {
     pub generated_at: String,
     #[serde(default)]
     pub plugins: Vec<RepoPluginEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundles: Vec<RepoBundleEntry>,
     pub signature: String,
 }
 
@@ -185,6 +204,7 @@ pub(crate) struct RepoSource {
     pub last_synced_at: Option<String>,
     pub last_error: Option<String>,
     pub plugin_count: usize,
+    pub bundle_count: usize,
     pub auth: Option<RepoAuthConfig>,
     pub auth_state: RepoAuthState,
 }
@@ -203,6 +223,7 @@ impl Default for RepoSource {
             last_synced_at: None,
             last_error: None,
             plugin_count: 0,
+            bundle_count: 0,
             auth: None,
             auth_state: RepoAuthState::None,
         }
@@ -221,6 +242,15 @@ pub(crate) struct InstalledRecord {
     pub version: String,
     pub repo_id: String,
     pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct InstalledBundleRecord {
+    pub bundle_id: String,
+    pub version: String,
+    pub repo_id: String,
+    #[serde(default)]
+    pub plugins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,9 +286,30 @@ pub(crate) struct CatalogPlugin {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CatalogBundle {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub summary: String,
+    pub category: String,
+    pub plugins: Vec<String>,
+    pub total_size_bytes: u64,
+    pub source_url: String,
+    pub repo_id: String,
+    pub repo_name: String,
+    #[serde(default)]
+    pub repo_owner: String,
+    pub installed_version: Option<String>,
+    pub installed_count: usize,
+    pub status: CatalogStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PluginReposStateRes {
     pub sources: Vec<RepoSource>,
     pub catalog: Vec<CatalogPlugin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bundles: Vec<CatalogBundle>,
     pub auto_update: bool,
     pub contracts_version: String,
     pub updates_available: usize,
@@ -305,6 +356,18 @@ pub(crate) struct PluginIdReq {
 #[derive(Debug, Deserialize)]
 pub(crate) struct AutoUpdateReq {
     pub enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct InstallBundleReq {
+    pub bundle_id: String,
+    #[serde(default)]
+    pub repo_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct BundleIdReq {
+    pub bundle_id: String,
 }
 
 #[derive(Debug, Deserialize)]

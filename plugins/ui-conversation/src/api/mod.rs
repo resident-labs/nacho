@@ -77,7 +77,8 @@ async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, Hos
         "set_plugin_search" | "set_plugin_filter" | "set_plugin_tab" | "set_plugin_category"
         | "toggle_plugin" | "unload_plugin" | "load_plugin_file" | "refresh_plugin_repos"
         | "add_plugin_repo" | "remove_plugin_repo" | "toggle_plugin_repo"
-        | "set_plugin_auto_update" | "install_repo_plugin" | "update_all_plugins"
+        | "set_plugin_auto_update" | "install_repo_plugin" | "install_repo_bundle"
+        | "remove_repo_bundle" | "update_all_plugins"
         | "revert_plugin" | "start_plugin_repo_auth" | "poll_plugin_repo_auth"
         | "cancel_plugin_repo_auth" | "sign_out_plugin_repo" | "open_repo_auth_url" => {
             plugin_action(host, &request).await?
