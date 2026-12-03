@@ -1,8 +1,9 @@
 use nacho_contracts::http::{HttpRequest, HttpResponse};
-use nacho_contracts::runtime::{ComputeSessionReq, ComputeStatus};
+use nacho_contracts::runtime::{
+    ComputeStatus, METHOD_SANDBOX_ENSURE, METHOD_SANDBOX_INVOKE_TOOL, METHOD_SANDBOX_LIST_TOOLS,
+    SandboxEnsureReq, SandboxEnsureRes, SandboxInvokeToolReq, SandboxListToolsReq,
+};
 use nacho_contracts::services;
-use nacho_contracts::tools::InvokeToolReq;
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::api::{self, CloudflareConfig, auth_headers, http_status_error, post_json, worker_endpoint};
@@ -10,35 +11,26 @@ use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::manifest::RUNTIME_ID;
 use crate::sync;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct SandboxEnsureRes {
-    session_id: String,
-    runtime_id: String,
-    ready: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    detail: Option<String>,
-}
-
 pub(crate) async fn dispatch<H: Host>(
     host: &H,
     method: &str,
     input: Value,
 ) -> Option<Result<Value, HostError>> {
     match method {
-        "sandbox_ensure" => Some(match decode(input) {
+        METHOD_SANDBOX_ENSURE => Some(match decode(input) {
             Ok(req) => ensure(host, req).await,
             Err(err) => Err(err),
         }),
-        "sandbox_list_tools" => Some(match decode(input) {
+        METHOD_SANDBOX_LIST_TOOLS => Some(match decode(input) {
             Ok(req) => list_tools(host, req).await,
             Err(err) => Err(err),
         }),
-        "sandbox_invoke_tool" => Some(invoke_tool(host, input).await),
+        METHOD_SANDBOX_INVOKE_TOOL => Some(invoke_tool(host, input).await),
         _ => None,
     }
 }
 
-async fn ensure<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
+async fn ensure<H: Host>(host: &H, req: SandboxEnsureReq) -> Result<Value, HostError> {
     validate_session_id(&req.session_id)?;
     let config = api::load_config(host).await?;
     let status = fetch_compute_status(host, &config, &req.session_id).await?;
@@ -51,7 +43,7 @@ async fn ensure<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, Host
     })
 }
 
-async fn list_tools<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
+async fn list_tools<H: Host>(host: &H, req: SandboxListToolsReq) -> Result<Value, HostError> {
     validate_session_id(&req.session_id)?;
     let config = api::load_config(host).await?;
     let path = format!("service/{}/list_defs", services::TOOLS);
@@ -60,7 +52,7 @@ async fn list_tools<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, 
 }
 
 async fn invoke_tool<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
-    let req: InvokeToolReq = decode(input.clone())?;
+    let req: SandboxInvokeToolReq = decode(input.clone())?;
     validate_session_id(&req.session_id)?;
     let config = api::load_config(host).await?;
     sync::sync_project_workspace(host, &config, &req.session_id).await;
