@@ -39,6 +39,7 @@ impl Host for HeldToolLookup {
 
 #[test]
 fn stop_during_tool_lookup_prevents_dispatch() {
+    const SESSION_ID: &str = "stop-before-dispatch";
     let host = HeldToolLookup {
         fake: FakeHost {
             tools: true,
@@ -55,7 +56,9 @@ fn stop_during_tool_lookup_prevents_dispatch() {
         )],
     ));
 
-    let mut turn = std::pin::pin!(driver::run_turn(&host, request(4, None)));
+    let mut req = request(4, None);
+    req.session_id = SESSION_ID.into();
+    let mut turn = std::pin::pin!(driver::run_turn(&host, req));
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
     assert!(
@@ -70,10 +73,10 @@ fn stop_during_tool_lookup_prevents_dispatch() {
         &host,
         services::LOOP,
         "cancel_turn",
-        json!({"session_id": "session"}),
+        json!({"session_id": SESSION_ID}),
     ))
     .expect("Stop is accepted while the tool lookup is pending");
-    assert!(block_on(store::is_cancelled(&host, "session")));
+    assert!(block_on(store::is_cancelled(&host, SESSION_ID)));
     host.release.notify_one();
 
     let turn = block_on(turn).expect("turn ends");
