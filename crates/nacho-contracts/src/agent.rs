@@ -196,6 +196,12 @@ pub struct CompactRes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelRequestedPayload {
+    pub session_id: String,
+    pub turn_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostCompactPayload {
     pub session_id: String,
     pub turn_id: u64,

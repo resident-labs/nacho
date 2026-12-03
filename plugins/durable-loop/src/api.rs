@@ -1,4 +1,6 @@
-use nacho_contracts::agent::{CompactReq, ResumeReq, RunTurnReq, SteerReq, SteerRes};
+use nacho_contracts::agent::{
+    CancelRequestedPayload, CompactReq, ResumeReq, RunTurnReq, SteerReq, SteerRes,
+};
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use nacho_contracts::topics;
@@ -10,6 +12,7 @@ use crate::compact;
 use crate::driver;
 use crate::external;
 use crate::host::{Host, HostError, decode, encode};
+use crate::machine;
 use crate::store;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
@@ -77,17 +80,22 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
 }
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
-    store::cancel(host, &request.session_id).await?;
-    external::cancel(host, &request.session_id).await;
-    let _ = host
-        .call(
-            services::SHELL_LOCAL,
-            "cancel_session",
-            json!({ "session_id": &request.session_id }),
-        )
-        .await;
+    let session_id = request.session_id;
+    let turn_id = store::load(host, &session_id)
+        .await
+        .ok()
+        .flatten()
+        .filter(|checkpoint| !machine::terminal(&checkpoint.phase))
+        .map(|checkpoint| checkpoint.turn_id);
+    store::cancel(host, &session_id).await?;
+    let payload = encode(&CancelRequestedPayload {
+        session_id: session_id.clone(),
+        turn_id,
+    })?;
+    let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
+    external::cancel(host, &session_id).await;
     let payload = json!({
-        "session_id": &request.session_id,
+        "session_id": session_id,
         "action": "cancel"
     });
     let _ = host.emit(topics::UI_UPDATED, payload).await;

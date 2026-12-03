@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use nacho_contracts::agent::CancelRequestedPayload;
 use nacho_contracts::projects::{
     GitChangedFile, GitDiffReq, GitDiffRes, GitStatusReq, GitStatusRes, GitWorktreeAddReq,
     GitWorktreeAddRes, GitWorktreeRemoveReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq,
@@ -212,6 +213,7 @@ impl PluginInstance for LocalWorkspacePlugin {
             for service in self.describe().provides {
                 ctx.provide_service(service)?;
             }
+            ctx.subscribe(topics::AGENT_CANCEL_REQUESTED)?;
             *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
             Ok(())
         })
@@ -237,6 +239,20 @@ impl PluginInstance for LocalWorkspacePlugin {
                 services::GIT_LOCAL => self.dispatch_git(method, input).await,
                 _ => Err(KernelError::ServiceNotFound(service.to_owned())),
             }
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            if topic == topics::AGENT_CANCEL_REQUESTED {
+                let request: CancelRequestedPayload = data.parse_json()?;
+                self.cancel_session_shells(&request.session_id);
+            }
+            Ok(())
         })
     }
 }
