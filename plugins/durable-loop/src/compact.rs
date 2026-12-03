@@ -89,19 +89,19 @@ async fn compact_checkpoint<H: Host>(
     host: &H,
     checkpoint: &mut LoopCheckpoint,
 ) -> Result<CompactRes, HostError> {
-    let session_id = checkpoint.session_id.clone();
     let messages_before = count(&checkpoint.messages);
+    let mut result = CompactRes {
+        session_id: checkpoint.session_id.clone(),
+        compacted: false,
+        messages_before,
+        messages_after: messages_before,
+    };
     let tail_budget = checkpoint
         .context_window
         .filter(|&window| window > 0)
         .map_or(TAIL_TOKENS, |window| TAIL_TOKENS.min(window / 4));
     let Some(split) = split_messages(&checkpoint.messages, tail_budget) else {
-        return Ok(CompactRes {
-            session_id,
-            compacted: false,
-            messages_before,
-            messages_after: messages_before,
-        });
+        return Ok(result);
     };
     let expiring = &checkpoint.drop_on_compaction_indices;
     let keep = |index: usize| expiring.binary_search(&index).is_err();
@@ -109,9 +109,12 @@ async fn compact_checkpoint<H: Host>(
         .filter(|&index| keep(index))
         .map(|index| &checkpoint.messages[index])
         .collect();
+    if older.is_empty() {
+        return Ok(result);
+    }
     let summary = summarize(host, &checkpoint.model_config, &older).await?;
     let head = if split.head_end > 0 {
-        Some(hooks::build_system_prompt(host, &session_id).await?)
+        Some(hooks::build_system_prompt(host, &result.session_id).await?)
     } else {
         None
     };
@@ -122,18 +125,21 @@ async fn compact_checkpoint<H: Host>(
         .enumerate()
         .filter_map(|(offset, message)| keep(split.tail_start + offset).then_some(message))
         .collect();
-    checkpoint.messages = assemble(head, summary.as_deref(), tail);
+    checkpoint.messages = assemble(head, &summary, tail);
     checkpoint.drop_on_compaction_indices.clear();
     checkpoint.prompt_usage = None;
     store::save(host, checkpoint).await?;
-    let messages_after = count(&checkpoint.messages);
-    announce(host, checkpoint, messages_before, messages_after, summary).await;
-    Ok(CompactRes {
-        session_id,
-        compacted: true,
+    result.compacted = true;
+    result.messages_after = count(&checkpoint.messages);
+    announce(
+        host,
+        checkpoint,
         messages_before,
-        messages_after,
-    })
+        result.messages_after,
+        summary,
+    )
+    .await;
+    Ok(result)
 }
 
 pub(crate) fn busy(session_id: &str) -> HostError {
@@ -192,11 +198,8 @@ async fn summarize<H: Host>(
     host: &H,
     model: &ModelConfig,
     older: &[&ChatMessage],
-) -> Result<Option<String>, HostError> {
-    if older.is_empty() {
-        return Ok(None);
-    }
-    let summary = match request_summary(host, model, older).await {
+) -> Result<String, HostError> {
+    match request_summary(host, model, older).await {
         Err(error) if is_context_overflow(&error) => {
             let trimmed = drop_oldest_half(older);
             if trimmed.is_empty() || trimmed.len() >= older.len() {
@@ -205,8 +208,7 @@ async fn summarize<H: Host>(
             request_summary(host, model, trimmed).await
         }
         other => other,
-    }?;
-    Ok(Some(summary))
+    }
 }
 
 async fn request_summary<H: Host>(
@@ -275,21 +277,15 @@ fn drop_oldest_half<'a, 'm>(older: &'a [&'m ChatMessage]) -> &'a [&'m ChatMessag
     &older[cut..]
 }
 
-fn assemble(
-    head: Option<String>,
-    summary: Option<&str>,
-    tail: Vec<ChatMessage>,
-) -> Vec<ChatMessage> {
+fn assemble(head: Option<String>, summary: &str, tail: Vec<ChatMessage>) -> Vec<ChatMessage> {
     let mut messages = Vec::with_capacity(2 + tail.len());
     if let Some(content) = head {
         messages.push(text_message("system", content));
     }
-    if let Some(summary) = summary {
-        messages.push(text_message(
-            "user",
-            format!("[Conversation compacted: summary of earlier turns]\n\n{summary}"),
-        ));
-    }
+    messages.push(text_message(
+        "user",
+        format!("[Conversation compacted: summary of earlier turns]\n\n{summary}"),
+    ));
     messages.extend(tail);
     messages
 }
@@ -309,7 +305,7 @@ async fn announce<H: Host>(
     checkpoint: &LoopCheckpoint,
     messages_before: u32,
     messages_after: u32,
-    summary: Option<String>,
+    summary: String,
 ) {
     let event = json!({
         "turn_id": checkpoint.turn_id,
@@ -322,7 +318,7 @@ async fn announce<H: Host>(
         turn_id: checkpoint.turn_id,
         messages_before,
         messages_after,
-        summary: summary.unwrap_or_default(),
+        summary,
     };
     if let Ok(value) = encode(&payload) {
         let _ = host.emit(topics::AGENT_POST_COMPACT, value).await;

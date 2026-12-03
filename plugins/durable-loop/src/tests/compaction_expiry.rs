@@ -1,4 +1,4 @@
-use nacho_contracts::agent::ClearReq;
+use nacho_contracts::agent::{ClearReq, CompactRes, PromptUsage};
 
 use super::compact_tests::{
     compact_request, long_conversation, queue_completions, seeded, stored_checkpoint,
@@ -12,7 +12,7 @@ fn input(content: &str, visible: bool) -> PreModelMessage {
         images: Vec::new(),
         attachments: Vec::new(),
         visible,
-        drop_on_compaction: true,
+        expire_on_compact: true,
     }
 }
 
@@ -47,7 +47,15 @@ fn manual_compaction_expires_only_marked_hidden_inputs_in_summary_retry_and_tail
     )
     .unwrap();
     run_with_inputs(&host, &"x".repeat(68_000), vec![]).unwrap();
-    let ordinary_hidden = decode(json!({"content": repeated, "visible": false})).unwrap();
+    let ordinary_hidden: PreModelMessage =
+        decode(json!({"content": repeated, "visible": false})).unwrap();
+    assert!(!ordinary_hidden.expire_on_compact);
+    assert!(
+        encode(&ordinary_hidden)
+            .unwrap()
+            .get("expire_on_compact")
+            .is_none()
+    );
     run_with_inputs(
         &host,
         repeated,
@@ -128,13 +136,8 @@ fn automatic_compaction_expires_inputs_loaded_from_a_previous_host() {
 }
 
 #[test]
-fn compaction_rebuilds_the_head_without_a_summary_when_all_older_inputs_expire() {
-    let mut host = FakeHost::default();
-    host.prompt_sections.push(SystemPromptSection {
-        id: "test".to_owned(),
-        priority: 0,
-        content: "fresh section".to_owned(),
-    });
+fn compaction_skips_when_all_older_inputs_expire() {
+    let host = FakeHost::default();
     let expired = "x".repeat(68_000);
     let mut state = checkpoint(4);
     state.messages = vec![
@@ -142,20 +145,35 @@ fn compaction_rebuilds_the_head_without_a_summary_when_all_older_inputs_expire()
         json_message("user", &expired),
         json_message("user", &expired),
         json_message("assistant", "recent answer"),
+        json_message("user", "marked tail update"),
     ];
-    state.drop_on_compaction_indices = vec![1, 2];
+    state.drop_on_compaction_indices = vec![1, 2, 4];
+    state.prompt_usage = Some(PromptUsage {
+        prompt_tokens: 34_000,
+        message_count: 3,
+    });
     block_on(store::save(&host, &state)).unwrap();
+    let before = serde_json::to_value(&state).unwrap();
+    *host.checkpoint_save_fails.lock().unwrap() = true;
 
     let result = block_on(compact::compact(&host, compact_request())).unwrap();
 
-    assert!(result.compacted);
+    assert_eq!(
+        result,
+        CompactRes {
+            session_id: state.session_id,
+            compacted: false,
+            messages_before: 5,
+            messages_after: 5,
+        }
+    );
+    assert_eq!(
+        serde_json::to_value(stored_checkpoint(&host)).unwrap(),
+        before
+    );
     assert!(requests(&host).is_empty());
-    let after = stored_checkpoint(&host);
-    assert_eq!(after.messages.len(), 2);
-    assert!(after.messages[0].content.contains("fresh section"));
-    assert_eq!(after.messages[1].content, "recent answer");
-    assert!(after.drop_on_compaction_indices.is_empty());
-    assert!(emitted_topics(&host).contains(&topics::AGENT_POST_COMPACT.to_owned()));
+    assert!(emitted_topics(&host).is_empty());
+    assert!(event_kinds(&host).is_empty());
 }
 
 #[test]

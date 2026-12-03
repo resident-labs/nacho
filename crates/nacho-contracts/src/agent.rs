@@ -129,8 +129,8 @@ pub struct PreModelMessage {
     pub attachments: Vec<crate::file_store::AttachmentRef>,
     #[serde(default = "default_true")]
     pub visible: bool,
-    #[serde(default)]
-    pub drop_on_compaction: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expire_on_compact: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
