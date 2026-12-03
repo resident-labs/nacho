@@ -37,10 +37,18 @@ async fn first_prompt(k: &Kernel, session: &str) -> Result<String, Box<dyn std::
         }),
     )
     .await?;
-    let reply = call(k, services::LOOP, "run_turn", json!({
-        "session_id":session, "prompt":"Hello", "model_config":{"provider":"mock","model":"mock-v1"}
-    })).await?;
-    assert_eq!(reply["phase"]["answer"], "Mock reply: Hello");
+    let reply = call(
+        k,
+        services::LOOP,
+        "run_turn",
+        json!({
+            "session_id":session,
+            "prompt":r#"mock:exec:{"code":"echo done","language":"nacho-script","backend":"auto"}"#,
+            "model_config":{"provider":"mock","model":"mock-v1"}
+        }),
+    )
+    .await?;
+    assert_eq!(reply["phase"]["phase"], "completed");
     let result = call(
         k,
         services::SESSION,
@@ -72,13 +80,6 @@ async fn bound_project_advertises_its_procedures_without_inlining_them()
         services::PROJECTS,
         "bind_session",
         json!({"session_id":"bound","project_id":project["id"]}),
-    )
-    .await?;
-    call(
-        &k,
-        services::TOOLS,
-        "set_disabled_builtins",
-        json!({"names":["code_exec"]}),
     )
     .await?;
     let prompt = first_prompt(&k, "bound").await?;
