@@ -28,6 +28,7 @@ struct FakeHost {
     emitted: Mutex<Vec<String>>,
     cwd: Option<String>,
     git: bool,
+    thread_sandbox: Option<String>,
 }
 
 impl FakeHost {
@@ -37,6 +38,7 @@ impl FakeHost {
             emitted: Mutex::new(Vec::new()),
             cwd: Some("/work/nacho".to_owned()),
             git: true,
+            thread_sandbox: None,
         }
     }
 
@@ -50,6 +52,10 @@ impl FakeHost {
             (services::GIT_LOCAL, "status") => self.status(),
             (services::FS_LOCAL, "list") => self.fs_list(),
             (services::FS_LOCAL, "read") => self.fs_read(),
+            (services::RUNTIMES, "get_thread_sandbox") => Ok(json!({
+                "session_id": input["session_id"],
+                "runtime_id": self.thread_sandbox,
+            })),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -324,6 +330,43 @@ fn intercept_system_prompt_injects_stable_project_without_git_state() {
     let content = sections[0]["content"].as_str().unwrap();
     assert!(content.contains("Active project: Nacho at /work/nacho."));
     assert!(!content.contains("Git branch"));
+}
+
+#[test]
+fn intercept_system_prompt_uses_workspace_path_for_remote_sandbox() {
+    let mut host = FakeHost::new();
+    host.thread_sandbox = Some("cloudflare".to_owned());
+    let info = add(&host, "/tmp/bench/sympy", Some("sympy"));
+    let project_id = info["id"].as_str().unwrap().to_owned();
+    let bind = ProjectSessionReq {
+        session_id: "s-remote".to_owned(),
+        project_id,
+    };
+    call(&host, "bind_session", encode(&bind).unwrap()).unwrap();
+    let payload = json!({
+        "session_id": "s-remote",
+        "base": "Base prompt.",
+        "sections": []
+    });
+    let updated = block_on(api::intercept_system_prompt(&host, payload)).unwrap();
+    let content = updated["sections"][0]["content"].as_str().unwrap();
+    assert_eq!(
+        content,
+        "Active project: sympy (remote sandbox `cloudflare`, workspace at /workspace; use relative paths or /workspace)."
+    );
+    assert!(!content.contains("/tmp/bench/sympy"));
+
+    host.thread_sandbox = Some("local".to_owned());
+    let local_payload = json!({
+        "session_id": "s-remote",
+        "base": "Base prompt.",
+        "sections": []
+    });
+    let local_updated = block_on(api::intercept_system_prompt(&host, local_payload)).unwrap();
+    assert_eq!(
+        local_updated["sections"][0]["content"].as_str().unwrap(),
+        "Active project: sympy at /tmp/bench/sympy."
+    );
 }
 
 #[test]

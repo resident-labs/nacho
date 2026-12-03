@@ -187,3 +187,95 @@ async fn storage_export_and_import_roundtrips_persist_scope() {
         .unwrap_or_default();
     assert_eq!(restored, "survives-sleep-via-r2");
 }
+
+fn git_ok(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap_or_else(|_| unreachable!());
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[tokio::test]
+async fn hydrate_fetches_detached_commit_from_remote() {
+    let origin = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    git_ok(origin.path(), &["init", "-b", "main"]);
+    git_ok(origin.path(), &["config", "user.name", "Test"]);
+    git_ok(origin.path(), &["config", "user.email", "test@local"]);
+    git_ok(origin.path(), &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    std::fs::write(origin.path().join("app.py"), "VERSION = 1\n").unwrap_or_else(|_| unreachable!());
+    git_ok(origin.path(), &["add", "."]);
+    git_ok(origin.path(), &["commit", "-m", "first"]);
+    let first_sha = git_ok(origin.path(), &["rev-parse", "HEAD"]);
+    std::fs::write(origin.path().join("app.py"), "VERSION = 2\n").unwrap_or_else(|_| unreachable!());
+    git_ok(origin.path(), &["add", "."]);
+    git_ok(origin.path(), &["commit", "-m", "second"]);
+
+    let (dir, app) = new_test_app();
+    let remote_url = format!("file://{}", origin.path().display());
+    let (status, hydrated) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({
+            "remote_url": remote_url,
+            "branch": "HEAD",
+            "commit": first_sha,
+            "files": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hydrated["hydrated"], json!(true));
+    let content = std::fs::read_to_string(dir.path().join("workspace").join("app.py"))
+        .unwrap_or_default();
+    assert_eq!(content, "VERSION = 1\n");
+}
+
+#[tokio::test]
+async fn hydrate_fallback_after_failed_remote_supports_chunked_sync_and_changes() {
+    let (dir, app) = new_test_app();
+    let (status, _) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({
+            "remote_url": "file:///nonexistent-repo-for-fallback-test",
+            "files": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, fallback) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({ "files": {}, "deleted_files": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fallback["hydrated"], json!(true));
+
+    let (status, synced) = call_json(
+        &app,
+        Method::POST,
+        "/sync",
+        Some(json!({ "files": { "a.py": "x = 1\n" }, "deleted_files": [] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(synced["files_written"], json!(1));
+
+    let (status, before) = call_json(&app, Method::GET, "/changes", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(before["files"].as_object().is_some_and(serde_json::Map::is_empty));
+
+    std::fs::write(dir.path().join("workspace").join("a.py"), "x = 2\n")
+        .unwrap_or_else(|_| unreachable!());
+    let (status, after) = call_json(&app, Method::GET, "/changes", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after["files"]["a.py"], json!("x = 2\n"));
+}

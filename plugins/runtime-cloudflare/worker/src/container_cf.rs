@@ -11,7 +11,10 @@ use wasm_bindgen_futures::JsFuture;
 use worker::{Env, Headers, Method, Request, RequestInit, Response, Stub};
 
 use crate::stream_cf::StreamHub;
-pub use crate::vfs_sync::{content_hash, dirty_workspace_delta};
+pub use crate::vfs_sync::{
+    SYNC_CHUNK_MAX_BYTES, SYNC_CHUNK_MAX_FILES, chunk_workspace_files, content_hash,
+    dirty_workspace_delta,
+};
 
 pub const CONTAINER_BINDING: &str = "SANDBOX_CONTAINER";
 pub const CONTAINER_BACKEND: &str = "cf-container";
@@ -263,14 +266,14 @@ pub async fn sync_if_awake(
     Ok(true)
 }
 
-async fn post_sync(
+async fn post_sync_chunk(
     stub: &Stub,
     session_id: &str,
-    delta: &BTreeMap<String, String>,
+    files: &BTreeMap<String, String>,
     deleted_files: &[String],
 ) -> Result<(), String> {
     let sync = SyncBody {
-        files: delta,
+        files,
         deleted_files,
     };
     let payload = serde_json::to_string(&sync).map_err(|e| e.to_string())?;
@@ -279,6 +282,26 @@ async fn post_sync(
     if resp.status_code() >= 400 {
         let text = resp.text().await.unwrap_or_default();
         return Err(format!("container sync failed ({}): {text}", resp.status_code()));
+    }
+    Ok(())
+}
+
+async fn post_sync(
+    stub: &Stub,
+    session_id: &str,
+    delta: &BTreeMap<String, String>,
+    deleted_files: &[String],
+) -> Result<(), String> {
+    let chunks = chunk_workspace_files(delta, SYNC_CHUNK_MAX_FILES, SYNC_CHUNK_MAX_BYTES);
+    if chunks.is_empty() {
+        if deleted_files.is_empty() {
+            return Ok(());
+        }
+        return post_sync_chunk(stub, session_id, &BTreeMap::new(), deleted_files).await;
+    }
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let deletes = if idx == 0 { deleted_files } else { &[] };
+        post_sync_chunk(stub, session_id, chunk, deletes).await?;
     }
     Ok(())
 }
@@ -305,6 +328,16 @@ async fn ensure_hydrated(
     post_sync(&stub, &req.session_id, &delta, ctx.pending_deletes).await
 }
 
+async fn post_hydrate_body(
+    stub: &Stub,
+    session_id: &str,
+    body: &HydrateBody<'_>,
+) -> Result<Response, String> {
+    let payload = serde_json::to_string(body).map_err(|e| e.to_string())?;
+    let http_req = build_request(session_id, Method::Post, "/hydrate", Some(payload))?;
+    stub_fetch(stub, http_req).await
+}
+
 async fn post_full_hydrate(
     stub: &Stub,
     req: &ExecRequest,
@@ -316,6 +349,7 @@ async fn post_full_hydrate(
             merged.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
+    let empty_files = BTreeMap::new();
     let body = HydrateBody {
         session_id: &req.session_id,
         remote_url: req.hydration.as_ref().and_then(|h| h.remote_url.as_deref()),
@@ -323,15 +357,29 @@ async fn post_full_hydrate(
         commit: req.hydration.as_ref().and_then(|h| h.commit.as_deref()),
         bundle_base64: req.hydration.as_ref().and_then(|h| h.bundle_base64.as_deref()),
         patch: req.hydration.as_ref().and_then(|h| h.patch.as_deref()),
-        files: &merged,
+        files: &empty_files,
         deleted_files,
     };
-    let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-    let http_req = build_request(&req.session_id, Method::Post, "/hydrate", Some(payload))?;
-    let mut resp = stub_fetch(stub, http_req).await?;
+    let mut resp = post_hydrate_body(stub, &req.session_id, &body).await?;
+    if resp.status_code() == 422 && !merged.is_empty() {
+        let fallback = HydrateBody {
+            session_id: &req.session_id,
+            remote_url: None,
+            branch: body.branch,
+            commit: None,
+            bundle_base64: None,
+            patch: None,
+            files: &empty_files,
+            deleted_files,
+        };
+        resp = post_hydrate_body(stub, &req.session_id, &fallback).await?;
+    }
     if resp.status_code() >= 400 {
         let text = resp.text().await.unwrap_or_default();
         return Err(format!("container hydrate failed ({}): {text}", resp.status_code()));
+    }
+    if !merged.is_empty() {
+        post_sync(stub, &req.session_id, &merged, &[]).await?;
     }
     Ok(())
 }

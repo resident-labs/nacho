@@ -8,6 +8,7 @@ use nacho_contracts::projects::{
     SetSessionRootReq,
 };
 use nacho_contracts::providers::DetectEnvRes;
+use nacho_contracts::runtime::{GetThreadSandboxReq, ThreadSandboxRes};
 use nacho_contracts::services;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
@@ -33,12 +34,40 @@ pub(crate) async fn intercept_system_prompt<H: Host>(
     let Some(project) = resolve_session_project_raw(host, &payload.session_id).await? else {
         return Ok(input);
     };
+    let content = match session_remote_sandbox(host, &payload.session_id).await {
+        Some(sandbox_id) => format!(
+            "Active project: {} (remote sandbox `{sandbox_id}`, workspace at /workspace; use relative paths or /workspace).",
+            project.name
+        ),
+        None => format!("Active project: {} at {}.", project.name, project.root_path),
+    };
     payload.sections.push(SystemPromptSection {
         id: "nacho.projects".to_owned(),
         priority: 10,
-        content: format!("Active project: {} at {}.", project.name, project.root_path),
+        content,
     });
     encode(&payload)
+}
+
+async fn session_remote_sandbox<H: Host>(host: &H, session_id: &str) -> Option<String> {
+    if session_id.trim().is_empty() {
+        return None;
+    }
+    let req = GetThreadSandboxReq {
+        session_id: session_id.to_owned(),
+    };
+    let res: ThreadSandboxRes =
+        call_json(host, services::RUNTIMES, "get_thread_sandbox", &req)
+            .await
+            .ok()?;
+    res.runtime_id.and_then(|id| {
+        let trimmed = id.trim();
+        if trimmed.is_empty() || trimmed == "local" {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
 }
 
 async fn resolve_session_project_raw<H: Host>(

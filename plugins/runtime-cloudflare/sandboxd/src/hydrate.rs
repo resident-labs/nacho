@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
@@ -10,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
 use crate::state::{AppState, safe_rel_path};
+
+const GIT_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug, Deserialize)]
 pub struct HydrateReq {
@@ -237,7 +240,7 @@ async fn unpack_bundle(
     };
     let _ = fs::remove_file(&bundle_path);
     res?;
-    checkout_target(root, branch, commit).await
+    checkout_target(root, branch, commit, false).await
 }
 
 async fn clone_remote(
@@ -248,7 +251,7 @@ async fn clone_remote(
 ) -> Result<(), String> {
     if root.join(".git").exists() {
         run_git(root, &["fetch", "--depth=1", "origin"]).await?;
-        return checkout_target(root, branch, commit).await;
+        return checkout_target(root, branch, commit, true).await;
     }
     clear_workspace(root).map_err(|e| e.to_string())?;
     let mut args = vec!["clone", "--depth=1"];
@@ -259,20 +262,31 @@ async fn clone_remote(
     args.push(remote_url);
     args.push(".");
     run_git(root, &args).await?;
-    checkout_target(root, None, commit).await
+    checkout_target(root, None, commit, true).await
 }
 
 async fn checkout_target(
     root: &Path,
     branch: Option<&str>,
     commit: Option<&str>,
+    allow_fetch: bool,
 ) -> Result<(), String> {
-    if let Some(sha) = commit.filter(|s| !s.trim().is_empty())
-        && run_git(root, &["checkout", "--force", sha]).await.is_ok()
-    {
-        return Ok(());
+    if let Some(sha) = commit.map(str::trim).filter(|s| !s.is_empty()) {
+        if run_git(root, &["checkout", "--force", sha]).await.is_ok() {
+            return Ok(());
+        }
+        if allow_fetch
+            && run_git(root, &["fetch", "--depth=1", "origin", sha])
+                .await
+                .is_ok()
+            && run_git(root, &["checkout", "--force", "FETCH_HEAD"])
+                .await
+                .is_ok()
+        {
+            return Ok(());
+        }
     }
-    if let Some(b) = branch.filter(|s| !s.trim().is_empty() && *s != "HEAD") {
+    if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty() && *s != "HEAD") {
         let _ = run_git(root, &["checkout", "--force", b]).await;
     }
     Ok(())
@@ -291,12 +305,14 @@ async fn apply_patch(root: &Path, patch: &str) -> Result<(), String> {
 }
 
 async fn run_git(cwd: &Path, args: &[&str]) -> Result<(), String> {
-    let out = Command::new("git")
-        .args(args)
+    let mut cmd = Command::new("git");
+    cmd.args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(GIT_TIMEOUT_SECS), cmd.output())
         .await
+        .map_err(|_| format!("git {:?} timed out after {GIT_TIMEOUT_SECS}s", args))?
         .map_err(|e| format!("git failed: {e}"))?;
     if out.status.success() {
         Ok(())
