@@ -242,6 +242,9 @@ struct FakeHost {
     invocations: Mutex<Vec<String>>,
     tools: bool,
     extra_tools: Vec<String>,
+    session_tools: Vec<String>,
+    list_defs_results: Mutex<VecDeque<Option<HostError>>>,
+    list_defs_calls: Mutex<Vec<Value>>,
     prompt_sections: Vec<SystemPromptSection>,
     pre_model_inject: Mutex<VecDeque<Vec<PreModelMessage>>>,
     command_calls: Mutex<Vec<(String, Value)>>,
@@ -263,7 +266,7 @@ impl FakeHost {
             (services::LLM, "complete") => self.complete(input),
             (services::CODEMODE, "tool_def") => tool_definition(),
             (services::CODEMODE, "run") => self.run_code(),
-            (services::TOOLS, "list_defs") => self.list_defs(),
+            (services::TOOLS, "list_defs") => self.list_defs(input),
             (services::TOOLS, "invoke") => self.invoke_tool(input),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
@@ -401,7 +404,19 @@ impl FakeHost {
         encode(&result)
     }
 
-    fn list_defs(&self) -> Result<Value, HostError> {
+    fn list_defs(&self, input: Value) -> Result<Value, HostError> {
+        self.list_defs_calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(input.clone());
+        if let Some(Some(error)) = self
+            .list_defs_results
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pop_front()
+        {
+            return Err(error);
+        }
         if !self.tools {
             return Err(HostError::new(
                 "service_not_found",
@@ -415,6 +430,15 @@ impl FakeHost {
         ];
         for name in &self.extra_tools {
             tools.push(named_tool(name));
+        }
+        if input
+            .get("session_id")
+            .and_then(Value::as_str)
+            .is_some_and(|sid| !sid.is_empty())
+        {
+            for name in &self.session_tools {
+                tools.push(named_tool(name));
+            }
         }
         encode(&ListToolsRes { tools })
     }
@@ -1180,4 +1204,108 @@ fn non_vision_model_strips_historical_images_in_request_copy() {
     let first_user = &reqs[0].messages[0];
     assert!(first_user.images.is_empty());
     assert!(first_user.content.contains("[image omitted]"));
+}
+
+#[test]
+fn sandbox_only_tool_is_advertised_and_invoked_with_session_id() {
+    let host = FakeHost {
+        tools: true,
+        session_tools: vec!["grep".to_owned()],
+        ..FakeHost::default()
+    };
+    host.completions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend([
+            response(
+                "",
+                vec![ToolCall {
+                    id: "call_grep".to_owned(),
+                    name: "grep".to_owned(),
+                    arguments: json!({ "query": "hello" }).to_string(),
+                }],
+            ),
+            response("found it", Vec::new()),
+        ]);
+
+    let turn = block_on(driver::run_turn(&host, request(4, None))).unwrap();
+    assert_eq!(
+        turn.phase,
+        LoopPhase::Completed {
+            answer: "found it".to_owned()
+        }
+    );
+    let calls = host
+        .list_defs_calls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert!(calls.len() >= 2);
+    assert!(calls.iter().all(|c| c["session_id"] == json!("session")));
+    let invoked = host
+        .invocations
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    assert_eq!(invoked, vec!["grep".to_owned()]);
+}
+
+#[test]
+fn failing_list_defs_on_code_exec_never_falls_back_to_local_codemode() {
+    let host = FakeHost {
+        tools: true,
+        extra_tools: vec!["code_exec".to_owned()],
+        ..FakeHost::default()
+    };
+    host.list_defs_results
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend([
+            None,
+            Some(HostError::new("sandbox_down", "sandbox unreachable")),
+        ]);
+    host.execs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(CodeModeRunRes {
+            exit_code: 0,
+            stdout: "local codemode ran".to_owned(),
+            stderr: String::new(),
+            backend_used: "local".to_owned(),
+            files_modified: Vec::new(),
+            files_deleted: Vec::new(),
+        });
+    host.completions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend([
+            response(
+                "",
+                vec![ToolCall {
+                    id: "call_code".to_owned(),
+                    name: "code_exec".to_owned(),
+                    arguments: json!({ "code": "1+1", "language": "js" }).to_string(),
+                }],
+            ),
+            response("handled error", Vec::new()),
+        ]);
+
+    let turn = block_on(driver::run_turn(&host, request(4, None))).unwrap();
+    assert_eq!(
+        turn.phase,
+        LoopPhase::Completed {
+            answer: "handled error".to_owned()
+        }
+    );
+    assert_eq!(
+        host.execs.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        1
+    );
+    let reqs = requests(&host);
+    assert!(
+        reqs[1]
+            .messages
+            .iter()
+            .any(|m| m.role == "tool" && m.content.contains("sandbox unreachable"))
+    );
 }
