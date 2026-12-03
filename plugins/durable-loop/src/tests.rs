@@ -1241,7 +1241,7 @@ fn sandbox_only_tool_is_advertised_and_invoked_with_session_id() {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     assert!(calls.len() >= 2);
-    assert!(calls.iter().all(|c| c["session_id"] == json!("s1")));
+    assert!(calls.iter().all(|c| c["session_id"] == json!("session")));
     let invoked = host
         .invocations
         .lock()
