@@ -17,6 +17,8 @@ mod native;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod provision;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod sandbox;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod store;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod sync;
