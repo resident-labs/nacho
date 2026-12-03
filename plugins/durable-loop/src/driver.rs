@@ -259,9 +259,7 @@ async fn tool_definitions<H: Host>(host: &H, session_id: &str) -> Result<Vec<Too
     let tools = match call_json::<_, _, ListToolsRes>(host, services::TOOLS, "list_defs", &req).await
     {
         Ok(response) => response.tools,
-        Err(error) if matches!(error.code.as_str(), "service_not_found" | "unknown_service") => {
-            Vec::new()
-        }
+        Err(error) if service_unavailable(&error, services::TOOLS) => Vec::new(),
         Err(error) => return Err(error),
     };
     if !tools.is_empty() {
@@ -273,6 +271,11 @@ async fn tool_definitions<H: Host>(host: &H, session_id: &str) -> Result<Vec<Too
             .map(|tool| vec![tool])
             .unwrap_or_default(),
     )
+}
+
+fn service_unavailable(error: &HostError, service: &str) -> bool {
+    matches!(error.code.as_str(), "service_not_found" | "unknown_service")
+        || (error.message.contains("not found") && error.message.contains(service))
 }
 
 async fn persist_model<H: Host>(

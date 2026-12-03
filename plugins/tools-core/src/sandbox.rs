@@ -26,12 +26,7 @@ pub(crate) async fn session_sandbox<H: Host>(
     let res: ThreadSandboxRes =
         match call_json(host, services::RUNTIMES, "get_thread_sandbox", &req).await {
             Ok(res) => res,
-            Err(error)
-                if matches!(
-                    error.code.as_str(),
-                    "service_not_found" | "unknown_service" | "unknown_method"
-                ) =>
-            {
+            Err(error) if runtimes_unavailable(&error) => {
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -82,4 +77,12 @@ pub(crate) async fn invoke_tool<H: Host>(
         request,
     )
     .await
+}
+
+fn runtimes_unavailable(error: &HostError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "service_not_found" | "unknown_service" | "unknown_method"
+    ) || (error.message.contains("not found") && error.message.contains(services::RUNTIMES))
+        || error.message.contains("unsupported call")
 }
