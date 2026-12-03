@@ -1,5 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -35,6 +37,19 @@ pub(crate) trait Host: Sync {
     ) -> HostFuture<'a, Result<Value, HostError>>;
 
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<Value, HostError>>;
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn now_ms(&self) -> Option<u64> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    fn now_ms(&self) -> Option<u64> {
+        None
+    }
 }
 
 pub(crate) async fn call_json<H, Req, Res>(

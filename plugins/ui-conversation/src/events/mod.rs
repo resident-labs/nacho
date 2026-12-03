@@ -59,7 +59,7 @@ pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, usize>) ->
             }
             continue;
         }
-        if event.kind == "tool_result" {
+        if matches!(event.kind.as_str(), "tool_result" | "model_usage") {
             continue;
         }
         flush_tool_run(&mut pending_tools, &results, &mut turn_items);
