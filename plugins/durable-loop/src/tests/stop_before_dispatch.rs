@@ -10,6 +10,7 @@ use super::*;
 struct HeldToolLookup {
     fake: FakeHost,
     release: Notify,
+    dispatches: Mutex<Vec<&'static str>>,
 }
 
 impl Host for HeldToolLookup {
@@ -20,6 +21,14 @@ impl Host for HeldToolLookup {
         input: Value,
     ) -> HostFuture<'a, Result<Value, HostError>> {
         Box::pin(async move {
+            let dispatch = match (service, method) {
+                (services::TOOLS, "invoke") => Some("service.tools/invoke"),
+                (services::CODEMODE, "run") => Some("service.codemode/run"),
+                _ => None,
+            };
+            if let Some(dispatch) = dispatch {
+                self.dispatches.lock().unwrap().push(dispatch);
+            }
             let result = self.fake.call(service, method, input).await;
             if (service, method) == (services::TOOLS, "list_defs")
                 && event_kinds(&self.fake)
@@ -37,27 +46,25 @@ impl Host for HeldToolLookup {
     }
 }
 
-#[test]
-fn stop_during_tool_lookup_prevents_dispatch() {
-    const SESSION_ID: &str = "stop-before-dispatch";
+fn assert_stop_prevents_dispatch(call: ToolCall, tools: bool) {
+    let sid = format!("stop-before-dispatch-{}", call.name);
     let host = HeldToolLookup {
         fake: FakeHost {
-            tools: true,
+            tools,
             ..FakeHost::default()
         },
         release: Notify::new(),
+        dispatches: Mutex::default(),
     };
-    host.fake.completions.lock().unwrap().push_back(response(
-        "",
-        vec![named_call(
-            "c1",
-            "run_command",
-            json!({"command": "echo test"}),
-        )],
-    ));
+    host.fake
+        .completions
+        .lock()
+        .unwrap()
+        .push_back(response("", vec![call]));
+    host.fake.execs.lock().unwrap().push_back(exec_result());
 
     let mut req = request(4, None);
-    req.session_id = SESSION_ID.into();
+    req.session_id.clone_from(&sid);
     let mut turn = std::pin::pin!(driver::run_turn(&host, req));
     let mut context = Context::from_waker(Waker::noop());
     assert!(matches!(turn.as_mut().poll(&mut context), Poll::Pending));
@@ -67,16 +74,16 @@ fn stop_during_tool_lookup_prevents_dispatch() {
             .any(|kind| kind == "tool_call")
     );
     assert_eq!(host.fake.list_defs_calls.lock().unwrap().len(), 2);
-    assert!(invocations(&host.fake).is_empty());
+    assert!(host.dispatches.lock().unwrap().is_empty());
 
     block_on(api::dispatch(
         &host,
         services::LOOP,
         "cancel_turn",
-        json!({"session_id": SESSION_ID}),
+        json!({"session_id": sid}),
     ))
     .expect("Stop is accepted while the tool lookup is pending");
-    assert!(block_on(store::is_cancelled(&host, SESSION_ID)));
+    assert!(block_on(store::is_cancelled(&host, &sid)));
     host.release.notify_one();
 
     let turn = block_on(turn).expect("turn ends");
@@ -93,9 +100,22 @@ fn stop_during_tool_lookup_prevents_dispatch() {
             .count(),
         1
     );
-    assert_eq!(
-        invocations(&host.fake),
-        Vec::<String>::new(),
-        "Stop must prevent tool dispatch"
+    let dispatches = host.dispatches.lock().unwrap();
+    assert!(
+        dispatches.is_empty(),
+        "Stop must prevent tool dispatch: {dispatches:?}"
     );
+}
+
+#[test]
+fn stop_during_tool_lookup_prevents_dispatch() {
+    assert_stop_prevents_dispatch(
+        named_call("c1", "run_command", json!({"command": "echo test"})),
+        true,
+    );
+}
+
+#[test]
+fn stop_during_tool_lookup_prevents_codemode_fallback() {
+    assert_stop_prevents_dispatch(tool_call("c1", r#"{"code":"1+1"}"#), false);
 }
