@@ -354,10 +354,12 @@ fn source_row_title(src: &RepoSourceView) -> UiNode {
             "#c4b5fd",
         ));
     }
-    items.push(nodes::badge(
-        format!("{} plugins", src.plugin_count),
-        UiTone::Muted,
-    ));
+    let count_label = if src.bundle_count > 0 {
+        format!("{} plugins · {} bundles", src.plugin_count, src.bundle_count)
+    } else {
+        format!("{} plugins", src.plugin_count)
+    };
+    items.push(nodes::badge(count_label, UiTone::Muted));
     if let Some(badge) = source_auth_badge(src) {
         items.push(badge);
     }
