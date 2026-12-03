@@ -1220,7 +1220,7 @@ fn sandbox_only_tool_is_advertised_and_invoked_with_session_id() {
                 vec![ToolCall {
                     id: "call_grep".to_owned(),
                     name: "grep".to_owned(),
-                    arguments: json!({ "query": "hello" }),
+                    arguments: json!({ "query": "hello" }).to_string(),
                 }],
             ),
             response("found it", Vec::new()),
@@ -1268,8 +1268,8 @@ fn failing_list_defs_on_code_exec_never_falls_back_to_local_codemode() {
             stdout: "local codemode ran".to_owned(),
             stderr: String::new(),
             backend_used: "local".to_owned(),
-            file_changes: Vec::new(),
-            duration_ms: 1,
+            files_modified: Vec::new(),
+            files_deleted: Vec::new(),
         });
     host.completions
         .lock()
@@ -1280,7 +1280,7 @@ fn failing_list_defs_on_code_exec_never_falls_back_to_local_codemode() {
                 vec![ToolCall {
                     id: "call_code".to_owned(),
                     name: "code_exec".to_owned(),
-                    arguments: json!({ "code": "1+1", "language": "js" }),
+                    arguments: json!({ "code": "1+1", "language": "js" }).to_string(),
                 }],
             ),
             response("handled error", Vec::new()),
