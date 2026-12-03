@@ -8,8 +8,8 @@ members = [
     "crates/nacho-host-local",
     "crates/nacho-tui",
     "crates/nacho-web",
-    "plugins/file-store-local",
     "plugins/skills",
+    "plugins/file-store-local",
 ]
 exclude = [
     "plugins/runtime-cloudflare/worker",
