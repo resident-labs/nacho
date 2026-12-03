@@ -18,6 +18,8 @@ serde = { workspace = true }
 yaml_serde = "0.10"
 
 [dev-dependencies]
+nacho-host-local = { path = "../../crates/nacho-host-local" }
+serde_json = { workspace = true }
 tempfile = "3"
 tokio = { workspace = true }
 

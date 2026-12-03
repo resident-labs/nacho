@@ -2336,9 +2336,11 @@ name = "nacho-skills"
 version = "0.1.0"
 dependencies = [
  "nacho-contracts",
+ "nacho-host-local",
  "nacho-kernel",
  "rustix 1.1.6",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "yaml_serde",
