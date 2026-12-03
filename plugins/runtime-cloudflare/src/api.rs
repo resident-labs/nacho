@@ -22,6 +22,7 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::inventory;
 use crate::manifest::{CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE};
 use crate::provision;
+use crate::sandbox;
 use crate::store;
 use crate::sync;
 
@@ -118,6 +119,9 @@ async fn dispatch_runtime<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    if let Some(result) = sandbox::dispatch(host, method, input.clone()).await {
+        return result;
+    }
     match method {
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
@@ -534,7 +538,7 @@ where
     }
 }
 
-fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
+pub(crate) fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
     let snippet: String = body.trim().chars().take(240).collect();
     let msg = if snippet.is_empty() {
         format!("POST {url} returned status {status}")
