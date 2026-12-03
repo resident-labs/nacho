@@ -49,8 +49,8 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
     let prompt_usage = previous
         .as_ref()
         .and_then(|checkpoint| checkpoint.prompt_usage);
-    let mut messages = previous
-        .map(|checkpoint| checkpoint.messages)
+    let (mut messages, drop_on_compaction_indices) = previous
+        .map(|checkpoint| (checkpoint.messages, checkpoint.drop_on_compaction_indices))
         .unwrap_or_default();
     answer_pending_calls(&mut messages, NO_RESULT_INTERRUPTED);
     let mut checkpoint = LoopCheckpoint {
@@ -60,6 +60,7 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
         max_steps: request.max_steps,
         phase: LoopPhase::PendingModel,
         messages,
+        drop_on_compaction_indices,
         model_config: request.model_config.clone(),
         supports_vision: request.supports_vision,
         context_window: request.context_window,

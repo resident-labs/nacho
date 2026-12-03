@@ -123,6 +123,9 @@ fn an_unknown_window_never_compacts() {
 fn a_failing_summary_lets_the_step_run_on_the_untouched_messages() {
     let host = FakeHost::default();
     seeded(&host, None);
+    let mut previous = stored(&host);
+    previous.drop_on_compaction_indices = vec![9];
+    block_on(store::save(&host, &previous)).unwrap();
     host.complete_errors
         .lock()
         .unwrap()
@@ -136,8 +139,12 @@ fn a_failing_summary_lets_the_step_run_on_the_untouched_messages() {
         }
     );
     assert_eq!(request_count(&host), 2);
-    assert_eq!(sent_messages(&host, 1).len(), 12);
-    assert_eq!(stored(&host).messages.len(), 13);
+    let sent = sent_messages(&host, 1);
+    assert_eq!(sent.len(), 12);
+    assert!(sent[9].content.starts_with("m8-"));
+    let after = stored(&host);
+    assert_eq!(after.messages.len(), 13);
+    assert_eq!(after.drop_on_compaction_indices, [9]);
 }
 
 #[test]

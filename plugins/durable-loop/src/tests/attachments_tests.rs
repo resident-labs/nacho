@@ -270,6 +270,7 @@ fn steer_queues_refs_and_pre_model_resolves_and_consumes_them() {
         images: Vec::new(),
         attachments: vec![hook_att],
         visible: true,
+        drop_on_compaction: false,
     }]);
     host.completions
         .lock()

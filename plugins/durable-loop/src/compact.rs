@@ -103,20 +103,27 @@ async fn compact_checkpoint<H: Host>(
             messages_after: messages_before,
         });
     };
-    let head_end = split.head_end;
-    let summary = summarize(
-        host,
-        &checkpoint.model_config,
-        &checkpoint.messages[head_end..split.tail_start],
-    )
-    .await?;
-    let head = if head_end > 0 {
+    let expiring = &checkpoint.drop_on_compaction_indices;
+    let keep = |index: usize| expiring.binary_search(&index).is_err();
+    let older: Vec<_> = (split.head_end..split.tail_start)
+        .filter(|&index| keep(index))
+        .map(|index| &checkpoint.messages[index])
+        .collect();
+    let summary = summarize(host, &checkpoint.model_config, &older).await?;
+    let head = if split.head_end > 0 {
         Some(hooks::build_system_prompt(host, &session_id).await?)
     } else {
         None
     };
-    let tail = checkpoint.messages.split_off(split.tail_start);
-    checkpoint.messages = assemble(head, &summary, tail);
+    let tail = checkpoint
+        .messages
+        .split_off(split.tail_start)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(offset, message)| keep(split.tail_start + offset).then_some(message))
+        .collect();
+    checkpoint.messages = assemble(head, summary.as_deref(), tail);
+    checkpoint.drop_on_compaction_indices.clear();
     checkpoint.prompt_usage = None;
     store::save(host, checkpoint).await?;
     let messages_after = count(&checkpoint.messages);
@@ -184,9 +191,12 @@ fn estimate_tokens(message: &ChatMessage) -> u32 {
 async fn summarize<H: Host>(
     host: &H,
     model: &ModelConfig,
-    older: &[ChatMessage],
-) -> Result<String, HostError> {
-    match request_summary(host, model, older).await {
+    older: &[&ChatMessage],
+) -> Result<Option<String>, HostError> {
+    if older.is_empty() {
+        return Ok(None);
+    }
+    let summary = match request_summary(host, model, older).await {
         Err(error) if is_context_overflow(&error) => {
             let trimmed = drop_oldest_half(older);
             if trimmed.is_empty() {
@@ -195,13 +205,14 @@ async fn summarize<H: Host>(
             request_summary(host, model, trimmed).await
         }
         other => other,
-    }
+    }?;
+    Ok(Some(summary))
 }
 
 async fn request_summary<H: Host>(
     host: &H,
     model: &ModelConfig,
-    older: &[ChatMessage],
+    older: &[&ChatMessage],
 ) -> Result<String, HostError> {
     let mut config = model.clone();
     config.max_tokens = Some(SUMMARY_MAX_TOKENS);
@@ -227,7 +238,7 @@ async fn request_summary<H: Host>(
     Ok(summary.to_owned())
 }
 
-fn transcript(messages: &[ChatMessage]) -> String {
+fn transcript(messages: &[&ChatMessage]) -> String {
     let mut lines = Vec::with_capacity(messages.len());
     for message in messages {
         if message.tool_calls.is_empty() {
@@ -256,7 +267,7 @@ fn is_context_overflow(error: &HostError) -> bool {
         .any(|phrase| message.contains(phrase))
 }
 
-fn drop_oldest_half(older: &[ChatMessage]) -> &[ChatMessage] {
+fn drop_oldest_half<'a, 'm>(older: &'a [&'m ChatMessage]) -> &'a [&'m ChatMessage] {
     let mut cut = older.len() / 2;
     while cut < older.len() && older[cut].role == "tool" {
         cut += 1;
@@ -264,15 +275,21 @@ fn drop_oldest_half(older: &[ChatMessage]) -> &[ChatMessage] {
     &older[cut..]
 }
 
-fn assemble(head: Option<String>, summary: &str, tail: Vec<ChatMessage>) -> Vec<ChatMessage> {
+fn assemble(
+    head: Option<String>,
+    summary: Option<&str>,
+    tail: Vec<ChatMessage>,
+) -> Vec<ChatMessage> {
     let mut messages = Vec::with_capacity(2 + tail.len());
     if let Some(content) = head {
         messages.push(text_message("system", content));
     }
-    messages.push(text_message(
-        "user",
-        format!("[Conversation compacted: summary of earlier turns]\n\n{summary}"),
-    ));
+    if let Some(summary) = summary {
+        messages.push(text_message(
+            "user",
+            format!("[Conversation compacted: summary of earlier turns]\n\n{summary}"),
+        ));
+    }
     messages.extend(tail);
     messages
 }
@@ -292,7 +309,7 @@ async fn announce<H: Host>(
     checkpoint: &LoopCheckpoint,
     messages_before: u32,
     messages_after: u32,
-    summary: String,
+    summary: Option<String>,
 ) {
     let event = json!({
         "turn_id": checkpoint.turn_id,
@@ -305,7 +322,7 @@ async fn announce<H: Host>(
         turn_id: checkpoint.turn_id,
         messages_before,
         messages_after,
-        summary,
+        summary: summary.unwrap_or_default(),
     };
     if let Ok(value) = encode(&payload) {
         let _ = host.emit(topics::AGENT_POST_COMPACT, value).await;

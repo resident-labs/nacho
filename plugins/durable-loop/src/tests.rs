@@ -27,6 +27,7 @@ mod auto_compact_tests;
 mod clear_tests;
 mod command_tests;
 mod compact_tests;
+mod compaction_expiry;
 
 use crate::api;
 use crate::driver;
@@ -76,6 +77,7 @@ fn checkpoint(max_steps: u32) -> LoopCheckpoint {
         max_steps,
         phase: LoopPhase::Idle,
         messages: Vec::new(),
+        drop_on_compaction_indices: Vec::new(),
         model_config: model_config(),
         supports_vision: None,
         context_window: None,
@@ -233,6 +235,7 @@ fn terminal_phases() {
 #[derive(Default)]
 struct FakeHost {
     checkpoint: Mutex<Option<LoopCheckpoint>>,
+    checkpoint_save_fails: Mutex<bool>,
     events: Mutex<Vec<(String, Value)>>,
     emitted: Mutex<Vec<String>>,
     completions: Mutex<VecDeque<CompleteRes>>,
@@ -340,6 +343,9 @@ impl FakeHost {
     }
 
     fn save_checkpoint(&self, input: Value) -> Result<Value, HostError> {
+        if *self.checkpoint_save_fails.lock().unwrap() {
+            return Err(HostError::new("save_failed", "could not save checkpoint"));
+        }
         let request: CheckpointSaveReq = decode(input)?;
         let state = serde_json::from_value(request.checkpoint)
             .map_err(|error| HostError::new("decode", error.to_string()))?;
@@ -1142,6 +1148,7 @@ fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
             images: Vec::new(),
             attachments: Vec::new(),
             visible: false,
+            drop_on_compaction: false,
         }]);
     host.pre_model_inject
         .lock()
@@ -1151,6 +1158,7 @@ fn steer_queues_and_drains_into_pre_model_and_pre_done_continues_turn() {
             images: Vec::new(),
             attachments: Vec::new(),
             visible: true,
+            drop_on_compaction: false,
         }]);
     host.completions
         .lock()

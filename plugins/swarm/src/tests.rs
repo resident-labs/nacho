@@ -454,6 +454,7 @@ fn unready_providers_inherits_coordinator_checkpoint_for_workers() {
             account_id: None,
         },
         messages: Vec::new(),
+        drop_on_compaction_indices: Vec::new(),
         supports_vision: None,
         context_window: None,
         prompt_usage: None,
