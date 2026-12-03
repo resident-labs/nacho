@@ -19,6 +19,7 @@ fn sandbox_ensure_roundtrip_preserves_fields() {
         session_id: "s-1".to_owned(),
         runtime_id: "remote".to_owned(),
         ready: true,
+        instance_id: Some("box-1".to_owned()),
         detail: Some("ready".to_owned()),
     };
     let raw_res = serde_json::to_value(&res).unwrap();
@@ -31,9 +32,11 @@ fn sandbox_ensure_roundtrip_preserves_fields() {
         session_id: "s-2".to_owned(),
         runtime_id: "remote".to_owned(),
         ready: false,
+        instance_id: None,
         detail: None,
     };
     let raw_min = serde_json::to_value(&minimal).unwrap();
+    assert!(raw_min.get("instance_id").is_none());
     assert!(raw_min.get("detail").is_none());
     assert_eq!(
         serde_json::from_value::<SandboxEnsureRes>(raw_min).unwrap(),

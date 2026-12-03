@@ -242,6 +242,8 @@ pub struct SandboxEnsureRes {
     pub runtime_id: String,
     pub ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
 
