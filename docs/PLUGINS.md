@@ -163,11 +163,11 @@ All standard topic names live in `nacho_contracts::topics`:
 - `exec.output` — live command output chunks.
 - `orchestration.updated`, `swarm.updated`, `github.updated` — subsystem updates.
 
-### Project skills (opt-in, local Unix hosts)
+### Project skills (opt-in, local hosts)
 
 A native host can register `nacho_skills::SkillsNativePlugin::default()` to list a trusted project's `.agents/skills/<name>/SKILL.md` in the system prompt on turn 1 and after compaction. The session must be explicitly bound through `service.projects`; a selected project alone is not enough. The section contains names, descriptions and relative paths, not instructions from the files. The ordinary `read_file` tool can read a procedure and its companion files on demand. Hosts that do not register the plugin do not scan for skills.
 
-Use YAML frontmatter between `---` lines. `name` must match the directory name (up to 64 lowercase ASCII letters, digits and internal single hyphens); `description` must resolve to one nonempty line of at most 512 bytes. Folded descriptions are supported. The scanner visits at most 64 entries, reads at most 4 KiB of frontmatter per file, skips symlinks and malformed headers, and limits the sorted section to 8 KiB. It uses directory-relative, no-follow opens on the local host; it does not discover remote worktrees or run scripts.
+Use YAML frontmatter between `---` lines. `name` must match the directory name (up to 64 lowercase ASCII letters, digits and internal single hyphens); `description` must resolve to one nonempty line of at most 512 bytes. Folded descriptions are supported. The scanner visits at most 64 entries, reads at most 4 KiB of frontmatter per file, skips symlinks and malformed headers, and limits the sorted section to 8 KiB. This is discovery in a trusted local checkout, not a filesystem sandbox. It does not discover remote worktrees or run scripts.
 
 ### Background Polling & OS Notifications (Plugin Patterns)
 - **Recurring polling / cron via `service.timer`:** Subscribe to a custom topic in `mount()`, call `service.timer` → `"schedule"` with `{ "delay_ms": 30000, "topic": "my_plugin.poll", "payload": {}, "owner_plugin_id": ID }`, and re-schedule inside `on_event` after each poll. When your plugin is disabled, unloaded, or hot-swapped, the host automatically cancels all active timers for `owner_plugin_id`.

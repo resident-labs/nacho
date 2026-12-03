@@ -1,14 +1,11 @@
-#[cfg(unix)]
 mod discover;
-#[cfg(unix)]
 mod header;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;
 
 use std::sync::Mutex;
 
 use nacho_contracts::agent::{SystemPromptPayload, SystemPromptSection};
-#[cfg(unix)]
 use nacho_contracts::projects::{GetSessionProjectReq, ListSessionProjectsRes, SessionProjectRes};
 use nacho_contracts::{services, topics};
 use nacho_kernel::{
@@ -85,7 +82,6 @@ impl PluginInstance for SkillsNativePlugin {
     }
 }
 
-#[cfg(unix)]
 async fn project_skills(ctx: Context, session_id: String) -> Option<String> {
     let assignments: ListSessionProjectsRes = ctx
         .call_service(
@@ -107,9 +103,4 @@ async fn project_skills(ctx: Context, session_id: String) -> Option<String> {
         .ok()?;
     let project = response.project.filter(|project| &project.id == bound)?;
     discover::section(&project.root_path)
-}
-
-#[cfg(not(unix))]
-async fn project_skills(_ctx: Context, _session_id: String) -> Option<String> {
-    None
 }

@@ -12,8 +12,6 @@ crate-type = ["rlib"]
 nacho-contracts = { workspace = true }
 nacho-kernel = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
 serde = { workspace = true }
 yaml_serde = "0.10"
 

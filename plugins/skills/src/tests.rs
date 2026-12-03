@@ -1,6 +1,5 @@
 use std::fs;
 use std::io;
-use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use tempfile::tempdir;
@@ -34,8 +33,11 @@ fn lists_only_valid_skills_in_name_order() -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 #[test]
 fn skips_symlinks_at_each_component() -> io::Result<()> {
+    use std::os::unix::fs::symlink;
+
     let fixture = tempdir()?;
     put_skill(fixture.path(), "sample", "fixture")?;
     for component in [
