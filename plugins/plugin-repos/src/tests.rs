@@ -33,6 +33,8 @@ pub(crate) struct FakeHost {
     pub(crate) scheduled: Mutex<Vec<String>>,
     pub(crate) reverted: Mutex<Vec<String>>,
     pub(crate) unloaded: Mutex<Vec<String>>,
+    pub(crate) fail_load_on_call: Mutex<Option<usize>>,
+    pub(crate) fail_unload_ids: Mutex<Vec<String>>,
     opened_urls: Mutex<Vec<String>>,
     loopback_code: Mutex<Option<String>>,
     accounts: Mutex<Vec<Value>>,
@@ -55,7 +57,7 @@ impl FakeHost {
         *self.http_handler.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(handler));
     }
 
-    fn set_kernel_status(&self, status: Value) {
+    pub(crate) fn set_kernel_status(&self, status: Value) {
         *self.kernel_status.lock().unwrap_or_else(|e| e.into_inner()) = status;
     }
 
@@ -215,7 +217,14 @@ impl FakeHost {
             "list_persisted" => Ok(json!({ "contracts_version": "0.1.0", "plugins": [] })),
             "load_plugin" => {
                 let b64 = input["wasm_base64"].as_str().unwrap_or_default().to_owned();
-                self.loaded.lock().unwrap_or_else(|e| e.into_inner()).push(b64);
+                let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+                let call_num = loaded.len() + 1;
+                if *self.fail_load_on_call.lock().unwrap_or_else(|e| e.into_inner())
+                    == Some(call_num)
+                {
+                    return Err(HostError::new("load_failed", "simulated load failure"));
+                }
+                loaded.push(b64);
                 Ok(json!({ "plugin_id": "loaded", "reloaded": false }))
             }
             "schedule_reload_plugin" => {
@@ -230,6 +239,14 @@ impl FakeHost {
             }
             "unload_plugin" => {
                 let id = input["plugin_id"].as_str().unwrap_or_default().to_owned();
+                if self
+                    .fail_unload_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&id)
+                {
+                    return Err(HostError::new("unload_failed", format!("cannot unload {id}")));
+                }
                 self.unloaded.lock().unwrap_or_else(|e| e.into_inner()).push(id);
                 Ok(json!({ "unloaded": true }))
             }
@@ -304,7 +321,6 @@ fn sign_test_index_with_auth(
         },
         generated_at: "1795970000".to_owned(),
         plugins,
-        bundles: vec![],
     };
     let canonical = serde_json::to_vec(&payload).expect("canonical");
     let sig = key.sign(&canonical);
@@ -313,8 +329,9 @@ fn sign_test_index_with_auth(
         repo: payload.repo,
         generated_at: payload.generated_at,
         plugins: payload.plugins,
-        bundles: payload.bundles,
+        bundles: vec![],
         signature: crypto::encode_hex(&sig.to_bytes()),
+        bundles_signature: None,
     };
     (
         serde_json::to_string(&signed).expect("json"),

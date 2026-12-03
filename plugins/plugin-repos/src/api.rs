@@ -26,17 +26,17 @@ use crate::store;
 const USER_AGENT: &str = "nacho-plugin-repos/0.1.0";
 
 #[derive(Debug, Default, Deserialize)]
-struct KernelStatusSlim {
+pub(crate) struct KernelStatusSlim {
     #[serde(default)]
-    contracts_version: String,
+    pub(crate) contracts_version: String,
     #[serde(default)]
-    plugins: Vec<KernelPluginSlim>,
+    pub(crate) plugins: Vec<KernelPluginSlim>,
 }
 
 #[derive(Debug, Deserialize)]
-struct KernelPluginSlim {
-    id: String,
-    version: String,
+pub(crate) struct KernelPluginSlim {
+    pub(crate) id: String,
+    pub(crate) version: String,
 }
 
 pub(crate) async fn dispatch<H: Host>(
@@ -806,7 +806,7 @@ fn build_catalog_item(
     }
 }
 
-async fn read_kernel_status<H: Host>(host: &H) -> KernelStatusSlim {
+pub(crate) async fn read_kernel_status<H: Host>(host: &H) -> KernelStatusSlim {
     host.call(services::KERNEL_CONTROL, "status", Value::Null)
         .await
         .ok()

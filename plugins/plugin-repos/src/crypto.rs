@@ -2,7 +2,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::host::HostError;
-use crate::model::{RepoIndexPayload, SignedRepoIndex};
+use crate::model::{RepoBundlesPayload, RepoIndexPayload, SignedRepoIndex};
 
 pub(crate) fn verify_index(
     index: &SignedRepoIndex,
@@ -50,7 +50,40 @@ pub(crate) fn verify_index(
     verifying
         .verify_strict(&canonical, &signature)
         .map_err(|err| HostError::new("bad_signature", format!("signature rejected: {err}")))?;
+    verify_bundles_signature(index, &verifying)?;
     Ok((pub_hex, fp))
+}
+
+fn verify_bundles_signature(
+    index: &SignedRepoIndex,
+    verifying: &VerifyingKey,
+) -> Result<(), HostError> {
+    if index.bundles.is_empty() && index.bundles_signature.is_none() {
+        return Ok(());
+    }
+    let Some(sig_hex) = index
+        .bundles_signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(HostError::new(
+            "missing_bundles_signature",
+            "repository index with bundles is missing bundles_signature",
+        ));
+    };
+    let sig_bytes = decode_hex(sig_hex)?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| HostError::new("invalid_signature", "bundles signature must be 64 bytes"))?;
+    let signature = Signature::from_bytes(&sig_arr);
+    let canonical = canonical_bundles_payload_bytes(index)?;
+    verifying
+        .verify_strict(&canonical, &signature)
+        .map_err(|err| {
+            HostError::new("bad_signature", format!("bundles signature rejected: {err}"))
+        })?;
+    Ok(())
 }
 
 pub(crate) fn canonical_payload_bytes(index: &SignedRepoIndex) -> Result<Vec<u8>, HostError> {
@@ -59,6 +92,18 @@ pub(crate) fn canonical_payload_bytes(index: &SignedRepoIndex) -> Result<Vec<u8>
         repo: index.repo.clone(),
         generated_at: index.generated_at.clone(),
         plugins: index.plugins.clone(),
+    };
+    serde_json::to_vec(&payload).map_err(|err| HostError::new("encode", err.to_string()))
+}
+
+pub(crate) fn canonical_bundles_payload_bytes(
+    index: &SignedRepoIndex,
+) -> Result<Vec<u8>, HostError> {
+    let payload = RepoBundlesPayload {
+        format_version: index.format_version,
+        repo_url: index.repo.url.clone(),
+        public_key: index.repo.public_key.clone(),
+        generated_at: index.generated_at.clone(),
         bundles: index.bundles.clone(),
     };
     serde_json::to_vec(&payload).map_err(|err| HostError::new("encode", err.to_string()))

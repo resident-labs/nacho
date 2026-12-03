@@ -163,11 +163,22 @@ pub(crate) async fn install_bundle<H: Host>(
 ) -> Result<PluginReposStateRes, HostError> {
     let (source, bundle, members) =
         find_bundle_members(host, &req.bundle_id, req.repo_id.as_deref()).await?;
-    let host_version = api::read_contracts_version(host).await;
+    let status = api::read_kernel_status(host).await;
+    let host_version = if status.contracts_version.trim().is_empty() {
+        nacho_contracts::CONTRACTS_VERSION.to_owned()
+    } else {
+        status.contracts_version
+    };
     validate_member_compatibility(&members, &host_version)?;
     let verified = download_all_members(host, &source, &members).await?;
+    let pre_existing = collect_existing_plugins(host, &status.plugins).await?;
     load_verified_members(host, &source.id, verified).await?;
     let mut installed_bundles = store::load_installed_bundles(host).await?;
+    let added_plugins = compute_added_plugins(
+        &bundle.plugins,
+        &pre_existing,
+        installed_bundles.get(&bundle.id),
+    );
     installed_bundles.insert(
         bundle.id.clone(),
         InstalledBundleRecord {
@@ -175,6 +186,7 @@ pub(crate) async fn install_bundle<H: Host>(
             version: bundle.version,
             repo_id: source.id,
             plugins: bundle.plugins,
+            added_plugins,
         },
     );
     store::save_installed_bundles(host, &installed_bundles).await?;
@@ -187,22 +199,35 @@ pub(crate) async fn remove_bundle<H: Host>(
     req: BundleIdReq,
 ) -> Result<PluginReposStateRes, HostError> {
     let mut installed_bundles = store::load_installed_bundles(host).await?;
-    let members = resolve_removable_members(host, &req.bundle_id, &installed_bundles).await?;
+    let Some(record) = installed_bundles.get(&req.bundle_id).cloned() else {
+        return Err(HostError::new(
+            "bundle_not_installed",
+            format!("Bundle {} is not installed.", req.bundle_id),
+        ));
+    };
     let shared = shared_member_ids(&req.bundle_id, &installed_bundles);
+    let live_ids: BTreeSet<String> = api::read_kernel_status(host)
+        .await
+        .plugins
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
     let mut installed = store::load_installed(host).await?;
-    for plugin_id in members {
-        if plugin_id == ID || shared.contains(&plugin_id) {
+    for plugin_id in &record.added_plugins {
+        if plugin_id == ID || shared.contains(plugin_id) {
             continue;
         }
-        let unload = PluginUnloadReq {
-            plugin_id: plugin_id.clone(),
-        };
-        let _ = host
-            .call(services::KERNEL_CONTROL, "unload_plugin", encode(&unload)?)
-            .await;
-        installed.remove(&plugin_id);
+        if live_ids.contains(plugin_id) {
+            let unload = PluginUnloadReq {
+                plugin_id: plugin_id.clone(),
+            };
+            let _ = host
+                .call(services::KERNEL_CONTROL, "unload_plugin", encode(&unload)?)
+                .await?;
+        }
+        installed.remove(plugin_id);
+        store::save_installed(host, &installed).await?;
     }
-    store::save_installed(host, &installed).await?;
     installed_bundles.remove(&req.bundle_id);
     store::save_installed_bundles(host, &installed_bundles).await?;
     api::emit_updated(host).await?;
@@ -329,6 +354,31 @@ async fn download_all_members<H: Host>(
     Ok(verified)
 }
 
+async fn collect_existing_plugins<H: Host>(
+    host: &H,
+    live: &[api::KernelPluginSlim],
+) -> Result<BTreeSet<String>, HostError> {
+    let mut existing: BTreeSet<String> = live.iter().map(|p| p.id.clone()).collect();
+    let installed = store::load_installed(host).await?;
+    existing.extend(installed.into_keys());
+    Ok(existing)
+}
+
+fn compute_added_plugins(
+    members: &[String],
+    pre_existing: &BTreeSet<String>,
+    previous: Option<&InstalledBundleRecord>,
+) -> Vec<String> {
+    let prev_added: BTreeSet<&str> = previous
+        .map(|rec| rec.added_plugins.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    members
+        .iter()
+        .filter(|id| prev_added.contains(id.as_str()) || !pre_existing.contains(id.as_str()))
+        .cloned()
+        .collect()
+}
+
 async fn load_verified_members<H: Host>(
     host: &H,
     repo_id: &str,
@@ -341,42 +391,32 @@ async fn load_verified_members<H: Host>(
             deferred_self = Some((entry, wasm_b64));
             continue;
         }
-        api::load_into_kernel(host, &entry.id, wasm_b64).await?;
-        installed.insert(
-            entry.id.clone(),
-            InstalledRecord {
-                plugin_id: entry.id,
-                version: entry.version,
-                repo_id: repo_id.to_owned(),
-                sha256: entry.sha256,
-            },
-        );
+        load_and_record_member(host, repo_id, entry, wasm_b64, &mut installed).await?;
     }
     if let Some((entry, wasm_b64)) = deferred_self {
-        api::load_into_kernel(host, &entry.id, wasm_b64).await?;
-        installed.insert(
-            entry.id.clone(),
-            InstalledRecord {
-                plugin_id: entry.id,
-                version: entry.version,
-                repo_id: repo_id.to_owned(),
-                sha256: entry.sha256,
-            },
-        );
+        load_and_record_member(host, repo_id, entry, wasm_b64, &mut installed).await?;
     }
-    store::save_installed(host, &installed).await
+    Ok(())
 }
 
-async fn resolve_removable_members<H: Host>(
+async fn load_and_record_member<H: Host>(
     host: &H,
-    bundle_id: &str,
-    installed_bundles: &BTreeMap<String, InstalledBundleRecord>,
-) -> Result<Vec<String>, HostError> {
-    if let Some(rec) = installed_bundles.get(bundle_id) {
-        return Ok(rec.plugins.clone());
-    }
-    let (_, bundle, _) = find_bundle_members(host, bundle_id, None).await?;
-    Ok(bundle.plugins)
+    repo_id: &str,
+    entry: RepoPluginEntry,
+    wasm_b64: String,
+    installed: &mut BTreeMap<String, InstalledRecord>,
+) -> Result<(), HostError> {
+    api::load_into_kernel(host, &entry.id, wasm_b64).await?;
+    installed.insert(
+        entry.id.clone(),
+        InstalledRecord {
+            plugin_id: entry.id,
+            version: entry.version,
+            repo_id: repo_id.to_owned(),
+            sha256: entry.sha256,
+        },
+    );
+    store::save_installed(host, installed).await
 }
 
 fn shared_member_ids(
