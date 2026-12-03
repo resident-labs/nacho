@@ -52,14 +52,22 @@ pub(crate) async fn list_merged_defs<H: Host>(
         call_json(host, services::RUNTIMES, METHOD_SANDBOX_LIST_TOOLS, &req).await?;
     let mut merged = Vec::new();
     let mut seen = BTreeSet::new();
+    let host_tools: Vec<_> = store::list_tools(host)
+        .await
+        .into_iter()
+        .filter(|stored| !builtin::is_workspace_builtin(&stored.def.name))
+        .collect();
+    let host_names: BTreeSet<String> = host_tools
+        .iter()
+        .map(|stored| stored.def.name.clone())
+        .collect();
     for def in sandbox_listed.tools {
-        if seen.insert(def.name.clone()) {
+        if !host_names.contains(&def.name) && seen.insert(def.name.clone()) {
             merged.push(def);
         }
     }
-    for stored in store::list_tools(host).await {
-        if !builtin::is_workspace_builtin(&stored.def.name) && seen.insert(stored.def.name.clone())
-        {
+    for stored in host_tools {
+        if seen.insert(stored.def.name.clone()) {
             merged.push(stored.def);
         }
     }

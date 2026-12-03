@@ -310,6 +310,11 @@ impl FakeHost {
                     "name": "read_file",
                     "description": "sandbox read_file",
                     "parameters": { "type": "object" }
+                },
+                {
+                    "name": "custom_tool",
+                    "description": "sandbox colliding custom_tool",
+                    "parameters": { "type": "object" }
                 }
             ]
         }))
@@ -778,6 +783,12 @@ fn sandbox_bound_session_merges_sandbox_and_host_tools_without_duplicate_run_com
     assert_eq!(run_def.description, "sandbox run_command");
     assert!(names.contains(&"read_file"));
     assert!(names.contains(&"custom_tool"));
+    let custom_def = listed
+        .tools
+        .iter()
+        .find(|t| t.name == "custom_tool")
+        .unwrap();
+    assert_eq!(custom_def.description, "external");
     assert!(!names.contains(&"write_file"));
     let host_only: ListToolsRes = decode(
         call(

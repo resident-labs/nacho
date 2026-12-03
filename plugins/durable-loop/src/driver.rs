@@ -445,28 +445,53 @@ fn failure_value(message: &str) -> Value {
     json!({"ok": false, "summary": "tool failed", "output": message})
 }
 
+enum ToolLookup {
+    Exposed,
+    FallbackCodemode,
+    Unavailable,
+}
+
 async fn execute_call<H: Host>(
     host: &H,
     checkpoint: &LoopCheckpoint,
     call: &ExecCall,
 ) -> Result<Value, HostError> {
-    if tools_expose(host, &call.name).await {
-        return invoke_tool(host, checkpoint, call).await;
+    match lookup_tool(host, &checkpoint.session_id, &call.name).await? {
+        ToolLookup::Exposed => invoke_tool(host, checkpoint, call).await,
+        ToolLookup::FallbackCodemode if call.name == CODE_EXEC => {
+            run_code(host, checkpoint, call).await
+        }
+        ToolLookup::FallbackCodemode | ToolLookup::Unavailable => Err(HostError::new(
+            "tool_unavailable",
+            format!("tool {} is not available", call.name),
+        )),
     }
-    if call.name == CODE_EXEC {
-        return run_code(host, checkpoint, call).await;
-    }
-    Err(HostError::new(
-        "tool_unavailable",
-        format!("tool {} is not available", call.name),
-    ))
 }
 
-async fn tools_expose<H: Host>(host: &H, name: &str) -> bool {
-    call_json::<_, _, ListToolsRes>(host, services::TOOLS, "list_defs", &Value::Null)
-        .await
-        .map(|response| response.tools.iter().any(|tool| tool.name == name))
-        .unwrap_or(false)
+async fn lookup_tool<H: Host>(
+    host: &H,
+    session_id: &str,
+    name: &str,
+) -> Result<ToolLookup, HostError> {
+    let req = ListToolsReq {
+        session_id: Some(session_id.to_owned()),
+        host_only: false,
+    };
+    let tools =
+        match call_json::<_, _, ListToolsRes>(host, services::TOOLS, "list_defs", &req).await {
+            Ok(response) => response.tools,
+            Err(error) if service_unavailable(&error, services::TOOLS) => {
+                return Ok(ToolLookup::FallbackCodemode);
+            }
+            Err(error) => return Err(error),
+        };
+    if tools.iter().any(|tool| tool.name == name) {
+        Ok(ToolLookup::Exposed)
+    } else if tools.is_empty() {
+        Ok(ToolLookup::FallbackCodemode)
+    } else {
+        Ok(ToolLookup::Unavailable)
+    }
 }
 
 async fn invoke_tool<H: Host>(
