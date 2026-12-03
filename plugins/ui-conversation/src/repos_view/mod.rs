@@ -209,9 +209,31 @@ pub(crate) fn browse_section(view: &PluginsViewState, repos: &ReposState) -> Vec
     if items.is_empty() && matched_bundles.is_empty() {
         sections.push(empty_box("No plugins match the current search or category."));
     } else if !items.is_empty() {
-        sections.push(catalog_grid(&items));
+        if matched_bundles.is_empty() {
+            sections.push(catalog_grid(&items));
+        } else {
+            sections.push(plugins_section(&items));
+        }
     }
     sections
+}
+
+fn plugins_section(items: &[&CatalogItemView]) -> UiNode {
+    let header = nodes::row(
+        8,
+        vec![
+            nodes::bold("Plugins", TextSize::Sm, UiTone::Default),
+            nodes::badge(format!("{}", items.len()), UiTone::Muted),
+        ],
+    );
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(10),
+            ..NodeStyle::default()
+        },
+        vec![header, catalog_grid(items)],
+    )
 }
 
 pub(crate) fn repos_section(repos: &ReposState) -> Vec<UiNode> {

@@ -31,6 +31,8 @@ pub(crate) struct CatalogBundleView {
     #[serde(default)]
     pub repo_owner: String,
     #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
     pub installed_count: usize,
     #[serde(default)]
     pub status: String,
@@ -96,7 +98,7 @@ fn bundle_card(bundle: &CatalogBundleView) -> UiNode {
     nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
-            gap: Some(10),
+            gap: Some(11),
             padding_x: Some(15),
             padding_y: Some(14),
             radius: Some(14),
@@ -116,7 +118,16 @@ fn bundle_card(bundle: &CatalogBundleView) -> UiNode {
         vec![
             bundle_card_head(bundle),
             nodes::text(summary, TextSize::Xs, UiTone::Muted),
-            nodes::text(format_members(&bundle.plugins), TextSize::Xs, UiTone::Muted),
+            UiNode::RichText {
+                value: format_members(&bundle.plugins),
+                size: TextSize::Xs,
+                tone: UiTone::Muted,
+                bold: false,
+                mono: true,
+                color: None,
+                size_px: Some(11),
+                weight: None,
+            },
             UiNode::Spacer,
             foot,
         ],
@@ -194,9 +205,8 @@ fn bundle_action(bundle: &CatalogBundleView) -> UiNode {
     let remove_payload = json!({ "bundle_id": &bundle.id });
     match bundle.status.as_str() {
         "incompatible" => nodes::badge("Incompatible", UiTone::Warning),
-        "update_available" => nodes::row(
-            6,
-            vec![
+        "update_available" => {
+            let mut controls = vec![
                 Action::new(
                     &format!("repo-bundle-update-{}", bundle.id),
                     SERVICE,
@@ -207,12 +217,14 @@ fn bundle_action(bundle: &CatalogBundleView) -> UiNode {
                 .variant(ButtonVariant::Primary)
                 .payload(install_payload)
                 .build(),
-                remove_bundle_button(&bundle.id, remove_payload),
-            ],
-        ),
-        "installed" => nodes::row(
-            6,
-            vec![
+            ];
+            if bundle.installed_version.is_some() {
+                controls.push(remove_bundle_button(&bundle.id, remove_payload));
+            }
+            nodes::row(6, controls)
+        }
+        "installed" => {
+            let mut controls = vec![
                 nodes::badge("Installed", UiTone::Success),
                 Action::new(
                     &format!("repo-bundle-reinstall-{}", bundle.id),
@@ -224,9 +236,12 @@ fn bundle_action(bundle: &CatalogBundleView) -> UiNode {
                 .variant(ButtonVariant::Icon)
                 .payload(install_payload)
                 .build(),
-                remove_bundle_button(&bundle.id, remove_payload),
-            ],
-        ),
+            ];
+            if bundle.installed_version.is_some() {
+                controls.push(remove_bundle_button(&bundle.id, remove_payload));
+            }
+            nodes::row(6, controls)
+        }
         _ => Action::new(
             &format!("repo-bundle-install-{}", bundle.id),
             SERVICE,
