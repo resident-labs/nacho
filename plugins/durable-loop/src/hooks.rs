@@ -9,21 +9,13 @@ use crate::attachments;
 use crate::host::{Host, HostError, encode};
 use crate::store;
 
-const BASE_SYSTEM_PROMPT: &str = "You are Nacho, an autonomous coding agent. Inspect the project \
-before changing it, prefer edit_file for surgical changes, and use available tools to verify your \
-work.";
-
 pub(crate) async fn build_system_prompt<H: Host>(
     host: &H,
     session_id: &str,
 ) -> Result<String, HostError> {
-    let initial = SystemPromptPayload {
-        session_id: session_id.to_owned(),
-        base: BASE_SYSTEM_PROMPT.to_owned(),
-        sections: Vec::new(),
-    };
+    let initial = SystemPromptPayload::initial(session_id);
     let resolved = emit_system_prompt(host, initial).await?;
-    Ok(compose_system_prompt(resolved))
+    Ok(resolved.render())
 }
 
 pub(crate) async fn inject_system_prompt<H: Host>(
@@ -54,22 +46,6 @@ async fn emit_system_prompt<H: Host>(
             .map_err(|error| HostError::new("deserialize", error.to_string())),
         Err(error) => Err(error),
     }
-}
-
-fn compose_system_prompt(mut payload: SystemPromptPayload) -> String {
-    payload.sections.sort_by_key(|section| section.priority);
-    let mut parts = Vec::new();
-    let base = payload.base.trim();
-    if !base.is_empty() {
-        parts.push(base.to_owned());
-    }
-    for section in payload.sections {
-        let text = section.content.trim();
-        if !text.is_empty() {
-            parts.push(text.to_owned());
-        }
-    }
-    parts.join("\n\n")
 }
 
 pub(crate) async fn emit_pre_turn<H: Host>(

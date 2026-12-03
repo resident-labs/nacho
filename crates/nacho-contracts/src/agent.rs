@@ -79,12 +79,43 @@ pub struct SystemPromptSection {
     pub content: String,
 }
 
+pub const DEFAULT_SYSTEM_PROMPT_BASE: &str = "You are Nacho, an autonomous coding agent. Inspect \
+the project before changing it, prefer edit_file for surgical changes, and use available tools to \
+verify your work.";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemPromptPayload {
     pub session_id: String,
     pub base: String,
     #[serde(default)]
     pub sections: Vec<SystemPromptSection>,
+}
+
+impl SystemPromptPayload {
+    pub fn initial(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            base: DEFAULT_SYSTEM_PROMPT_BASE.to_owned(),
+            sections: Vec::new(),
+        }
+    }
+
+    pub fn render(&self) -> String {
+        let mut sections: Vec<&SystemPromptSection> = self.sections.iter().collect();
+        sections.sort_by_key(|section| section.priority);
+        let mut parts = Vec::new();
+        let base = self.base.trim();
+        if !base.is_empty() {
+            parts.push(base);
+        }
+        for section in sections {
+            let text = section.content.trim();
+            if !text.is_empty() {
+                parts.push(text);
+            }
+        }
+        parts.join("\n\n")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
