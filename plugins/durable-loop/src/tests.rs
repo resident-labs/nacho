@@ -1208,9 +1208,11 @@ fn non_vision_model_strips_historical_images_in_request_copy() {
 
 #[test]
 fn sandbox_only_tool_is_advertised_and_invoked_with_session_id() {
-    let mut host = FakeHost::default();
-    host.tools = true;
-    host.session_tools = vec!["grep".to_owned()];
+    let host = FakeHost {
+        tools: true,
+        session_tools: vec!["grep".to_owned()],
+        ..FakeHost::default()
+    };
     host.completions
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1250,9 +1252,11 @@ fn sandbox_only_tool_is_advertised_and_invoked_with_session_id() {
 
 #[test]
 fn failing_list_defs_on_code_exec_never_falls_back_to_local_codemode() {
-    let mut host = FakeHost::default();
-    host.tools = true;
-    host.extra_tools = vec!["code_exec".to_owned()];
+    let host = FakeHost {
+        tools: true,
+        extra_tools: vec!["code_exec".to_owned()],
+        ..FakeHost::default()
+    };
     host.list_defs_results
         .lock()
         .unwrap_or_else(|e| e.into_inner())
