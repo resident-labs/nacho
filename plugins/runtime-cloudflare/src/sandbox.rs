@@ -64,6 +64,7 @@ async fn ensure<H: Host>(host: &H, req: SandboxEnsureReq) -> Result<Value, HostE
         session_id: req.session_id,
         runtime_id: RUNTIME_ID.to_owned(),
         ready: true,
+        instance_id: None,
         detail: Some(ensure_detail(&config, &status)),
     })
 }
