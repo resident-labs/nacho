@@ -1,3 +1,4 @@
+mod bundles;
 mod sources;
 
 use nacho_contracts::services;
@@ -13,6 +14,7 @@ use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 use crate::state::PluginsViewState;
 
+use self::bundles::{CatalogBundleView, bundles_section, matches_bundle};
 use self::sources::{add_repo_card, auto_update_card, sources_card};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -21,6 +23,8 @@ pub(crate) struct ReposState {
     pub sources: Vec<RepoSourceView>,
     #[serde(default)]
     pub catalog: Vec<CatalogItemView>,
+    #[serde(default)]
+    pub bundles: Vec<CatalogBundleView>,
     #[serde(default)]
     pub auto_update: bool,
     #[serde(default)]
@@ -84,6 +88,8 @@ pub(crate) struct RepoSourceView {
     pub last_error: Option<String>,
     #[serde(default)]
     pub plugin_count: usize,
+    #[serde(default)]
+    pub bundle_count: usize,
     #[serde(default)]
     pub auth: Option<RepoAuthView>,
     #[serde(default)]
@@ -174,19 +180,60 @@ pub(crate) fn active_tab(view: &PluginsViewState) -> &str {
 }
 
 pub(crate) fn browse_section(view: &PluginsViewState, repos: &ReposState) -> Vec<UiNode> {
+    let mut sections = vec![storefront_banner(repos), browse_toolbar(view, repos)];
+    if repos.catalog.is_empty() && repos.bundles.is_empty() {
+        sections.push(empty_catalog_card());
+        return sections;
+    }
+    let matched_bundles: Vec<&CatalogBundleView> = repos
+        .bundles
+        .iter()
+        .filter(|bundle| matches_bundle(bundle, view))
+        .collect();
+    if view.category.trim() == "bundles" {
+        if matched_bundles.is_empty() {
+            sections.push(empty_box("No bundles match the current search."));
+        } else {
+            sections.push(bundles_section(&matched_bundles));
+        }
+        return sections;
+    }
+    if !matched_bundles.is_empty() {
+        sections.push(bundles_section(&matched_bundles));
+    }
     let items: Vec<&CatalogItemView> = repos
         .catalog
         .iter()
         .filter(|item| matches_browse(item, view))
         .collect();
-    let list = if repos.catalog.is_empty() {
-        empty_catalog_card()
-    } else if items.is_empty() {
-        empty_box("No plugins match the current search or category.")
-    } else {
-        catalog_grid(&items)
-    };
-    vec![storefront_banner(repos), browse_toolbar(view, repos), list]
+    if items.is_empty() && matched_bundles.is_empty() {
+        sections.push(empty_box("No plugins match the current search or category."));
+    } else if !items.is_empty() {
+        if matched_bundles.is_empty() {
+            sections.push(catalog_grid(&items));
+        } else {
+            sections.push(plugins_section(&items));
+        }
+    }
+    sections
+}
+
+fn plugins_section(items: &[&CatalogItemView]) -> UiNode {
+    let header = nodes::row(
+        8,
+        vec![
+            nodes::bold("Plugins", TextSize::Sm, UiTone::Default),
+            nodes::badge(format!("{}", items.len()), UiTone::Muted),
+        ],
+    );
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            gap: Some(10),
+            ..NodeStyle::default()
+        },
+        vec![header, catalog_grid(items)],
+    )
 }
 
 pub(crate) fn repos_section(repos: &ReposState) -> Vec<UiNode> {
@@ -229,7 +276,11 @@ fn browse_toolbar(view: &PluginsViewState, repos: &ReposState) -> UiNode {
             submit_action: Some("set_plugin_search".to_owned()),
         }],
     );
-    let categories = ["all", "providers", "ui", "runtimes", "tools", "core", "themes"];
+    let mut categories = vec!["all"];
+    if !repos.bundles.is_empty() {
+        categories.push("bundles");
+    }
+    categories.extend(["providers", "ui", "runtimes", "tools", "core", "themes"]);
     let pills: Vec<UiNode> = categories
         .iter()
         .map(|cat| category_button(cat, &view.category))
@@ -254,6 +305,7 @@ fn browse_toolbar(view: &PluginsViewState, repos: &ReposState) -> UiNode {
 fn category_button(cat: &str, current: &str) -> UiNode {
     let active = current == cat || (cat == "all" && current.is_empty());
     let label = match cat {
+        "bundles" => "Bundles",
         "providers" => "Providers",
         "runtimes" => "Runtimes",
         "ui" => "UI",
@@ -400,13 +452,26 @@ fn category_theme(category: &str) -> CategoryTheme {
     }
 }
 
-fn storefront_banner(repos: &ReposState) -> UiNode {
+fn banner_subtitle(repos: &ReposState) -> String {
     let active_repos = repos.sources.iter().filter(|s| s.enabled).count();
-    let subtitle = format!(
-        "{} signed WASM plugins across {} active repositories · Ed25519 verified",
-        repos.catalog.len(),
-        active_repos
-    );
+    if repos.bundles.is_empty() {
+        format!(
+            "{} signed WASM plugins across {} active repositories · Ed25519 verified",
+            repos.catalog.len(),
+            active_repos
+        )
+    } else {
+        format!(
+            "{} signed WASM plugins · {} bundles across {} active repositories · Ed25519 verified",
+            repos.catalog.len(),
+            repos.bundles.len(),
+            active_repos
+        )
+    }
+}
+
+fn storefront_banner(repos: &ReposState) -> UiNode {
+    let subtitle = banner_subtitle(repos);
     let badge = color_pill("OFFICIAL STORE", "#ff6b2c2a", "#ff6b2c66", "#ffb088");
     let title = UiNode::RichText {
         value: "Discover Plugins".to_owned(),
