@@ -12,6 +12,7 @@ use nacho_contracts::projects::{
     LocalFsListRes, LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes,
     LocalFsWriteReq, SearchHit, ShellCancelReq, ShellRunReq, ShellRunRes,
 };
+use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::ui::{DiffLine, DiffLineKind};
 use nacho_contracts::{services, topics};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
@@ -212,6 +213,7 @@ impl PluginInstance for LocalWorkspacePlugin {
             for service in self.describe().provides {
                 ctx.provide_service(service)?;
             }
+            ctx.subscribe(topics::AGENT_CANCEL_REQUESTED)?;
             *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
             Ok(())
         })
@@ -237,6 +239,20 @@ impl PluginInstance for LocalWorkspacePlugin {
                 services::GIT_LOCAL => self.dispatch_git(method, input).await,
                 _ => Err(KernelError::ServiceNotFound(service.to_owned())),
             }
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            if topic == topics::AGENT_CANCEL_REQUESTED {
+                let request: CancelTurnReq = data.parse_json()?;
+                self.cancel_session_shells(&request.session_id);
+            }
+            Ok(())
         })
     }
 }

@@ -47,6 +47,7 @@ pub mod topics {
     pub const AGENT_TOOL_RESULT: &str = "agent.tool_result";
     pub const EXEC_OUTPUT: &str = "exec.output";
     pub const AGENT_DONE: &str = "agent.done";
+    pub const AGENT_CANCEL_REQUESTED: &str = "agent.cancel_requested";
     pub const AGENT_CANCELLED: &str = "agent.cancelled";
     pub const UI_UPDATED: &str = "ui.updated";
     pub const ORCHESTRATION_UPDATED: &str = "orchestration.updated";

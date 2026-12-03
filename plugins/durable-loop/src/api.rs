@@ -78,16 +78,11 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
     store::cancel(host, &request.session_id).await?;
+    let payload = encode(&request)?;
+    let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
     external::cancel(host, &request.session_id).await;
-    let _ = host
-        .call(
-            services::SHELL_LOCAL,
-            "cancel_session",
-            json!({ "session_id": &request.session_id }),
-        )
-        .await;
     let payload = json!({
-        "session_id": &request.session_id,
+        "session_id": request.session_id,
         "action": "cancel"
     });
     let _ = host.emit(topics::UI_UPDATED, payload).await;
