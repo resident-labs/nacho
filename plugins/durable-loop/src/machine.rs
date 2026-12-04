@@ -4,7 +4,7 @@ use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, RunTurnReq, TurnRes};
 #[cfg(test)]
 use nacho_contracts::exec::CodeModeRunRes;
 use nacho_contracts::exec::ExecBackendHint;
-use nacho_contracts::llm::{ChatMessage, CompleteRes, ToolCall};
+use nacho_contracts::llm::{ChatMessage, CompleteRes, ModelConfig, ToolCall};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -42,10 +42,12 @@ struct ToolArgs {
     backend: Option<ExecBackendHint>,
 }
 
+pub(crate) fn next_turn_id(previous: Option<&LoopCheckpoint>) -> u64 {
+    previous.map_or(1, |checkpoint| checkpoint.turn_id + 1)
+}
+
 pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -> LoopCheckpoint {
-    let turn_id = previous
-        .as_ref()
-        .map_or(1, |checkpoint| checkpoint.turn_id + 1);
+    let turn_id = next_turn_id(previous.as_ref());
     let prompt_usage = previous
         .as_ref()
         .and_then(|checkpoint| checkpoint.prompt_usage);
@@ -74,6 +76,42 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
         tool_call_id: None,
     });
     checkpoint
+}
+
+pub(crate) fn denied_turn(
+    previous: Option<LoopCheckpoint>,
+    session_id: &str,
+    turn_id: u64,
+    reason: &str,
+) -> LoopCheckpoint {
+    LoopCheckpoint {
+        turn_id,
+        step: 0,
+        phase: LoopPhase::Failed {
+            error: reason.to_owned(),
+        },
+        ..previous.unwrap_or_else(|| LoopCheckpoint {
+            session_id: session_id.to_owned(),
+            turn_id,
+            step: 0,
+            max_steps: 0,
+            phase: LoopPhase::Idle,
+            messages: Vec::new(),
+            drop_on_compaction_indices: Vec::new(),
+            model_config: ModelConfig {
+                provider: String::new(),
+                model: String::new(),
+                base_url: None,
+                api_key: None,
+                max_tokens: None,
+                reasoning_effort: None,
+                account_id: None,
+            },
+            supports_vision: None,
+            context_window: None,
+            prompt_usage: None,
+        })
+    }
 }
 
 pub(crate) fn terminal(phase: &LoopPhase) -> bool {

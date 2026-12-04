@@ -14,10 +14,10 @@ use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
-use super::{block_on, request};
-use crate::api;
-use crate::driver;
+use super::compact_tests::{compact_request, long_conversation};
+use super::{block_on, checkpoint, request, response};
 use crate::host::{Host, HostError, HostFuture, decode, encode};
+use crate::{api, compact, driver};
 
 const EXT_SERVICE: &str = "service.external_loop";
 
@@ -319,7 +319,7 @@ fn pre_turn_abort_defers_prompt_until_a_turn_can_run() {
     let done = host.done_events();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0]["error_code"], json!("turn_aborted"));
-    assert_eq!(done[0]["account_id"], json!("acct-1"));
+    assert!(done[0].get("account_id").is_none());
     assert!(
         !host
             .emitted
@@ -440,6 +440,46 @@ fn cancel_turn_forwards_to_active_external_loop_service() {
     .expect("cancel");
     let cancels = host.ext_cancels.lock().unwrap();
     assert_eq!(cancels.as_slice(), &["session".to_owned()]);
+}
+
+#[test]
+fn denying_a_pin_leaves_the_admitted_history_and_its_config_for_compaction() {
+    let host = HookHost::default();
+    let mut previous = checkpoint(4);
+    previous.messages = long_conversation();
+    previous.model_config.account_id = Some("account-a".to_owned());
+    previous.model_config.model = "admitted-model".to_owned();
+    *host.checkpoint.lock().unwrap() = Some(encode(&previous).unwrap());
+    host.set_pre_turn(|pre| {
+        pre.model_config.account_id = Some("account-b".to_owned());
+        pre.model_config.model = "denied-model".to_owned();
+        pre.abort_reason = Some("account unavailable".to_owned());
+    });
+
+    let mut denied = request(4, None);
+    denied.prompt = "denied input".to_owned();
+    let turn = block_on(driver::run_turn(&host, denied)).unwrap();
+    assert!(matches!(turn.phase, LoopPhase::Failed { .. }));
+    assert_eq!(turn.turn_id, previous.turn_id + 1);
+    let checkpoint = host.stored_checkpoint();
+    assert_eq!(checkpoint.messages, previous.messages);
+    assert_eq!(
+        encode(&checkpoint.model_config).unwrap(),
+        encode(&previous.model_config).unwrap()
+    );
+    assert_eq!(host.done_events()[0]["account_id"], "account-a");
+    assert!(host.llm_requests.lock().unwrap().is_empty());
+
+    *host.llm_reply.lock().unwrap() = Some(Ok(response("summary", Vec::new())));
+    assert!(
+        block_on(compact::compact(&host, compact_request()))
+            .unwrap()
+            .compacted
+    );
+    let requests = host.llm_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].config.account_id.as_deref(), Some("account-a"));
+    assert_eq!(requests[0].config.model, "admitted-model");
 }
 
 #[test]

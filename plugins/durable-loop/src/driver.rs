@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::attachments;
 use crate::compact;
 use crate::external::{self, ExternalRun};
-use crate::hooks;
+use crate::hooks::{self, TurnAdmission};
 use crate::host::{Host, HostError, call_json};
 use crate::machine::{self, Advance, ExecCall};
 use crate::store;
@@ -29,52 +29,55 @@ pub(crate) async fn run_turn<H: Host>(
 ) -> Result<TurnRes, HostError> {
     resolve_turn_attachments(host, &mut request).await;
     let previous = store::load(host, &request.session_id).await?;
+    let turn_id = machine::next_turn_id(previous.as_ref());
+    let external_service = match hooks::emit_pre_turn(host, &request, turn_id).await? {
+        TurnAdmission::Admit {
+            model_config,
+            external_service,
+        } => {
+            request.model_config = model_config;
+            external_service
+        }
+        TurnAdmission::Deny(reason) => {
+            return deny_turn(host, previous, &request, turn_id, reason).await;
+        }
+    };
     let fresh = previous
         .as_ref()
         .is_none_or(|checkpoint| checkpoint.messages.is_empty());
     let mut checkpoint = machine::new_turn(previous, &request);
-    let pre = hooks::emit_pre_turn(host, &checkpoint).await?;
-    checkpoint.model_config = pre.model_config;
-    let abort_reason = non_empty(pre.abort_reason);
-    prepare_checkpoint(host, &mut checkpoint, fresh, abort_reason.as_deref()).await?;
-    let external_service = non_empty(pre.external_loop_service);
-    store::save(host, &checkpoint).await?;
-    if abort_reason.is_none() {
-        store::start_turn_with(host, &checkpoint.session_id, external_service.clone()).await;
+    if fresh && checkpoint.model_config.provider != MOCK_PROVIDER {
+        hooks::inject_system_prompt(host, &mut checkpoint).await?;
     }
+    store::save(host, &checkpoint).await?;
+    store::start_turn_with(host, &checkpoint.session_id, external_service.clone()).await;
     append_user_turn(host, &checkpoint.session_id, &request).await?;
     emit_ui(host, &checkpoint).await;
-    let result = execute_turn(host, checkpoint, &request, abort_reason, external_service).await;
+    let result = execute_turn(host, checkpoint, &request, external_service).await;
     store::finish_turn(host, &request.session_id).await;
     result
 }
 
-async fn prepare_checkpoint<H: Host>(
+async fn deny_turn<H: Host>(
     host: &H,
-    checkpoint: &mut LoopCheckpoint,
-    fresh: bool,
-    abort_reason: Option<&str>,
-) -> Result<(), HostError> {
-    if let Some(reason) = abort_reason {
-        checkpoint.messages.pop();
-        machine::set_failed(checkpoint, reason);
-    } else if fresh && checkpoint.model_config.provider != MOCK_PROVIDER {
-        hooks::inject_system_prompt(host, checkpoint).await?;
-    }
-    Ok(())
+    previous: Option<LoopCheckpoint>,
+    request: &RunTurnReq,
+    turn_id: u64,
+    reason: String,
+) -> Result<TurnRes, HostError> {
+    let checkpoint = machine::denied_turn(previous, &request.session_id, turn_id, &reason);
+    store::save(host, &checkpoint).await?;
+    append_user_turn(host, &checkpoint.session_id, request).await?;
+    on_failure(host, &checkpoint, &reason, Some("turn_aborted")).await?;
+    Ok(machine::turn_response(&checkpoint, 0))
 }
 
 async fn execute_turn<H: Host>(
     host: &H,
     mut checkpoint: LoopCheckpoint,
     request: &RunTurnReq,
-    abort_reason: Option<String>,
     external_service: Option<String>,
 ) -> Result<TurnRes, HostError> {
-    if let Some(reason) = abort_reason {
-        on_failure(host, &checkpoint, &reason, Some("turn_aborted")).await?;
-        return Ok(machine::turn_response(&checkpoint, 0));
-    }
     if let Some(service) = external_service {
         let params = ExternalRun {
             service: &service,
@@ -113,12 +116,6 @@ async fn append_user_turn<H: Host>(
         json!({"role": "user", "content": request.prompt, "images": request.images})
     };
     store::append(host, session_id, "user_message", payload).await
-}
-
-fn non_empty(value: Option<String>) -> Option<String> {
-    value
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty())
 }
 
 pub(crate) async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<TurnRes, HostError> {
