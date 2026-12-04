@@ -39,6 +39,17 @@ pub trait PluginInstance: Send + Sync {
         })
     }
 
+    fn invoke_service_from<'a>(
+        &'a self,
+        caller: Option<&'a str>,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        let _ = caller;
+        self.invoke_service(service, method, input)
+    }
+
     fn on_event<'a>(
         &'a self,
         topic: &'a str,

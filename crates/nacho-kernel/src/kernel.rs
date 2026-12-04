@@ -232,8 +232,9 @@ impl KernelInner {
         }
     }
 
-    pub(crate) async fn call_service(
+    pub(crate) async fn call_service_from(
         &self,
+        caller: Option<&str>,
         service: &str,
         method: &str,
         input: Payload,
@@ -244,7 +245,9 @@ impl KernelInner {
             .get(service)
             .map(|e| Arc::clone(&e.instance))
             .ok_or_else(|| KernelError::ServiceNotFound(service.to_owned()))?;
-        instance.invoke_service(service, method, input).await
+        instance
+            .invoke_service_from(caller, service, method, input)
+            .await
     }
 
     pub(crate) async fn emit(
@@ -494,7 +497,9 @@ impl Kernel {
         method: &str,
         input: Payload,
     ) -> Result<Payload, KernelError> {
-        self.inner.call_service(service, method, input).await
+        self.inner
+            .call_service_from(None, service, method, input)
+            .await
     }
 
     pub async fn emit(&self, topic: &str, data: Payload) -> Result<Payload, KernelError> {

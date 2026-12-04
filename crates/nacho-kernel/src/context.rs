@@ -47,7 +47,9 @@ impl Context {
         method: &str,
         input: Payload,
     ) -> Result<Payload, KernelError> {
-        self.inner.call_service(service, method, input).await
+        self.inner
+            .call_service_from(Some(&self.owner), service, method, input)
+            .await
     }
 
     pub fn subscribe(&self, topic: impl Into<String>) -> Result<Handle, KernelError> {
