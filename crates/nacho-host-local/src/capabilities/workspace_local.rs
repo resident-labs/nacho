@@ -649,21 +649,32 @@ async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
 
 async fn terminate_process_group(pid: Option<u32>, child: &mut tokio::process::Child) {
     #[cfg(unix)]
-    if let Some(pgid) = pid {
-        let target = format!("-{pgid}");
-        let _ = Command::new("kill").args(["-TERM", &target]).status().await;
+    if let Some(pgid) = pid
+        .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        .filter(|pgid| *pgid > 1)
+    {
+        signal_process_group(pgid, libc::SIGTERM);
         if tokio::time::timeout(Duration::from_millis(250), child.wait())
             .await
             .is_ok()
         {
             return;
         }
-        let _ = Command::new("kill").args(["-KILL", &target]).status().await;
+        signal_process_group(pgid, libc::SIGKILL);
     }
     #[cfg(not(unix))]
     let _ = pid;
     let _ = child.kill().await;
     let _ = child.wait().await;
+}
+
+#[cfg(unix)]
+#[expect(
+    unsafe_code,
+    reason = "killpg takes the validated positive child process group ID"
+)]
+fn signal_process_group(pgid: libc::pid_t, signal: libc::c_int) {
+    let _ = unsafe { libc::killpg(pgid, signal) };
 }
 
 async fn git_worktree_add(req: GitWorktreeAddReq) -> Result<Payload, KernelError> {
@@ -915,6 +926,10 @@ fn truncate_text(raw: &str) -> String {
 fn io_err(error: std::io::Error) -> KernelError {
     KernelError::plugin("fs_io", error.to_string())
 }
+
+#[cfg(all(test, unix))]
+#[path = "workspace_local_process_tests.rs"]
+mod process_tests;
 
 #[cfg(test)]
 mod tests {
