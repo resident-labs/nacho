@@ -150,6 +150,8 @@ All service keys are defined in `nacho_contracts::services`:
 | `service.media_viewer` | `open`, `close`, `select`, `toggle_source`, `register_previewer`, `unregister_plugin`, `render_ui`, `ui_action` | Standalone modal media viewer rendering `UiNode::FilePreview` in `ui-shell`'s `overlay` slot (`nacho.media-viewer`). |
 | `service.devtools` | `get_permissions`, `set_permission`, `reset_overrides`, `invoke_tool`, `ui_action` | Self-editing devtools & scoped agent permissions. |
 
+A native plugin that only displays the official catalog can call `nacho_plugin_repos::read_official_index(&ctx)` with the `native` feature and declare `service.http` in its manifest. The reader returns the verified index as JSON using the built-in official URL and signing key. It does not require `service.plugin_repos` or use repository settings, credentials, or lifecycle methods.
+
 ---
 
 ## 5. Event Topics & Waterfall Interceptors
