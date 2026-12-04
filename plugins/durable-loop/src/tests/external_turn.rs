@@ -1,14 +1,13 @@
+use std::sync::Mutex;
+
 use nacho_contracts::agent::{
     ExternalTurnReq, ExternalTurnRes, LoopPhase, PreTurnPayload, ResumeReq,
 };
 use nacho_contracts::tools::CancelTurnReq;
-
-use super::compact_tests::stored_checkpoint;
-use std::sync::Mutex;
-
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
+use super::compact_tests::stored_checkpoint;
 use super::{FakeHost, block_on, model_config, request, requests};
 use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::{api, driver};
@@ -33,12 +32,23 @@ impl Host for ExternalHost {
         Box::pin(async move {
             match (service, method) {
                 (EXT_SERVICE, "run_external_turn") => {
-                    self.ext_requests.lock().unwrap().push(decode(input)?);
-                    encode(&*self.ext_reply.lock().unwrap())
+                    self.ext_requests
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(decode(input)?);
+                    encode(
+                        &*self
+                            .ext_reply
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner()),
+                    )
                 }
                 (EXT_SERVICE, "cancel_external_turn") => {
                     let req: CancelTurnReq = decode(input)?;
-                    self.ext_cancels.lock().unwrap().push(req.session_id);
+                    self.ext_cancels
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(req.session_id);
                     Ok(Value::Null)
                 }
                 _ => self.fake.call(service, method, input).await,
