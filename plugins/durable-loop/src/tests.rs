@@ -3,8 +3,8 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use nacho_contracts::agent::{
-    LoopCheckpoint, LoopPhase, PreModelMessage, PreModelPayload, ResumeReq, RunTurnReq, SteerRes,
-    SystemPromptPayload, SystemPromptSection, TurnRes,
+    LoopCheckpoint, LoopPhase, PreModelMessage, PreModelPayload, PreTurnPayload, ResumeReq,
+    RunTurnReq, SteerRes, SystemPromptPayload, SystemPromptSection, TurnRes,
 };
 use nacho_contracts::exec::{CodeModeRunRes, ExecBackendHint};
 use nacho_contracts::file_store::{
@@ -35,6 +35,7 @@ use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::machine;
 use crate::store;
 
+mod external_turn;
 mod healing;
 mod midstream_stop;
 mod pairing;
@@ -252,6 +253,10 @@ struct FakeHost {
     list_defs_calls: Mutex<Vec<Value>>,
     prompt_sections: Vec<SystemPromptSection>,
     pre_model_inject: Mutex<VecDeque<Vec<PreModelMessage>>>,
+    user_append_fails: Mutex<bool>,
+    later_pre_turn_interceptor_fails: Mutex<bool>,
+    pre_turn_override: Mutex<Option<(ModelConfig, Option<String>)>>,
+    done_events: Mutex<Vec<Value>>,
     command_calls: Mutex<Vec<(String, Value)>>,
     commands_fail: bool,
     cancel_in_complete: Mutex<bool>,
@@ -313,7 +318,10 @@ impl FakeHost {
             .cloned()
             .ok_or_else(|| HostError::new("not_found", "unknown file"))?;
         if bytes.size_bytes > req.max_bytes {
-            return Err(HostError::new("payload_too_large", "file exceeds max_bytes"));
+            return Err(HostError::new(
+                "payload_too_large",
+                "file exceeds max_bytes",
+            ));
         }
         encode(&bytes)
     }
@@ -363,6 +371,11 @@ impl FakeHost {
 
     fn append_event(&self, input: Value) -> Result<Value, HostError> {
         let request: AppendEventReq = decode(input)?;
+        if request.kind == "user_message"
+            && *self.user_append_fails.lock().unwrap_or_else(|error| error.into_inner())
+        {
+            return Err(HostError::new("append_failed", "could not append user event"));
+        }
         self.events
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -546,12 +559,35 @@ impl Host for FakeHost {
             return Box::pin(async { Ok(json!("not a payload")) });
         }
         let out = self.intercept_event(topic, data);
+        if topic == topics::AGENT_PRE_TURN
+            && *self.later_pre_turn_interceptor_fails.lock().unwrap_or_else(|error| error.into_inner())
+        {
+            return Box::pin(async { Err(HostError::new("pre_turn_hook", "later interceptor failed")) });
+        }
         Box::pin(async move { Ok(out) })
     }
 }
 
 impl FakeHost {
     fn intercept_event(&self, topic: &str, data: Value) -> Value {
+        if topic == topics::AGENT_DONE {
+            self.done_events
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(data.clone());
+        }
+        if topic == topics::AGENT_PRE_TURN
+            && let Some((model_config, abort_reason)) = self
+                .pre_turn_override
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take()
+            && let Ok(mut payload) = serde_json::from_value::<PreTurnPayload>(data.clone())
+        {
+            payload.model_config = model_config;
+            payload.abort_reason = abort_reason;
+            return serde_json::to_value(payload).unwrap_or(data);
+        }
         if topic == topics::AGENT_SYSTEM_PROMPT
             && !self.prompt_sections.is_empty()
             && let Ok(mut payload) = serde_json::from_value::<SystemPromptPayload>(data.clone())
