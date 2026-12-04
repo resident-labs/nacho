@@ -52,17 +52,22 @@ fn clear_empties_the_conversation_and_the_next_turn_starts_fresh() {
 }
 
 #[test]
-fn clear_refuses_while_a_turn_is_running_or_pending() {
+fn clear_refuses_while_status_is_running() {
     let host = FakeHost::default();
     seeded(&host, long_conversation(), LoopPhase::Idle);
     block_on(store::start_turn(&host, "session"));
     let running = block_on(clear::clear(&host, clear_request())).unwrap_err();
     assert_eq!(running.code, "session_busy");
-    block_on(store::finish_turn(&host, "session"));
-    seeded(&host, long_conversation(), LoopPhase::PendingModel);
-    let pending = block_on(clear::clear(&host, clear_request())).unwrap_err();
-    assert_eq!(pending.code, "session_busy");
     assert_eq!(stored_checkpoint(&host).messages.len(), 11);
+}
+
+#[test]
+fn clearing_an_empty_pending_checkpoint_counts_as_cleared() {
+    let host = FakeHost::default();
+    seeded(&host, Vec::new(), LoopPhase::PendingModel);
+    let result = block_on(clear::clear(&host, clear_request())).unwrap();
+    assert!(result.cleared);
+    assert_eq!(stored_checkpoint(&host).phase, LoopPhase::Idle);
 }
 
 #[test]

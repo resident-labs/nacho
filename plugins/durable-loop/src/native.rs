@@ -13,6 +13,7 @@ use crate::api;
 use crate::compact;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
+use crate::store;
 
 pub struct DurableLoopNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -125,9 +126,10 @@ impl PluginInstance for DurableLoopNativePlugin {
         _config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            let _ = ctx.provide_service(services::LOOP)?;
-            *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
             let host = ContextHost { ctx };
+            store::reset_stale_running(&host).await;
+            *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(host.ctx.clone());
+            let _ = host.ctx.provide_service(services::LOOP)?;
             api::mount(&host).await.map_err(kernel_error)
         })
     }

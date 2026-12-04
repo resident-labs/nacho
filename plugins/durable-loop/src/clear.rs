@@ -15,13 +15,13 @@ pub(crate) async fn clear<H: Host>(host: &H, request: ClearReq) -> Result<ClearR
             cleared: false,
         });
     };
-    if matches!(
-        checkpoint.phase,
-        LoopPhase::PendingModel | LoopPhase::PendingExec { .. }
-    ) {
-        return Err(compact::busy(&session_id));
-    }
-    let cleared = !checkpoint.messages.is_empty();
+    let cleared = !checkpoint.messages.is_empty()
+        || matches!(
+            checkpoint.phase,
+            LoopPhase::PendingModel | LoopPhase::PendingExec { .. }
+        );
+    checkpoint.phase = LoopPhase::Idle;
+    checkpoint.step = 0;
     checkpoint.messages.clear();
     checkpoint.drop_on_compaction_indices.clear();
     checkpoint.prompt_usage = None;

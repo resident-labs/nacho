@@ -8,7 +8,7 @@ use nacho_contracts::services;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
 };
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
 use nacho_contracts::tools::TurnStatusRes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -220,6 +220,27 @@ async fn put_status<H: Host>(
         value,
     };
     call_void(host, services::STORAGE, "kv_put", &request).await
+}
+
+pub(crate) async fn reset_stale_running<H: Host>(host: &H) {
+    let request = KvListReq {
+        namespace: STATUS_NS.to_owned(),
+        prefix: String::new(),
+    };
+    let Ok(response): Result<KvListRes, _> =
+        call_json(host, services::STORAGE, "kv_list", &request).await
+    else {
+        return;
+    };
+    for entry in response.entries {
+        if let Ok(mut status) = serde_json::from_value::<LoopStatus>(entry.value)
+            && status.running
+            && status.detail.is_none()
+        {
+            status.running = false;
+            let _ = put_status(host, &entry.key, &status).await;
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

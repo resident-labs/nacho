@@ -49,10 +49,13 @@ impl PluginInstance for Stub {
     fn invoke_service<'a>(
         &'a self,
         _service: &'a str,
-        _method: &'a str,
+        method: &'a str,
         _input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
+            if method == "kv_list" {
+                return Err(KernelError::plugin("unknown_method", method));
+            }
             self.calls.fetch_add(1, Ordering::SeqCst);
             Payload::json(&json!({ "value": null, "checkpoint": null }))
         })
