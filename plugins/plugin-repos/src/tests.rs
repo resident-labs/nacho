@@ -20,6 +20,8 @@ use crate::model::{
     RepoAuthState, RepoIndexPayload, RepoMeta, RepoPluginEntry, SignedRepoIndex,
 };
 
+mod official_catalog;
+
 type HttpHandler = Box<dyn Fn(&HttpRequest) -> Option<HttpResponse> + Send + Sync>;
 type SeenAuth = (String, Option<String>, Option<String>);
 

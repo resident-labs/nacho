@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::http::HttpResponse;
 use nacho_contracts::protocol::{
     PersistedPluginsRes, PluginLoadReq, PluginReloadReq, PluginRevertReq,
 };
@@ -13,8 +13,9 @@ use serde_json::{Value, json};
 
 use crate::auth::{self, PollOutcome};
 use crate::bundles;
+use crate::catalog::{index_url, send_get, verify_response};
 use crate::crypto;
-use crate::host::{Host, HostError, call_json, decode, encode};
+use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::model::{
     AddRepoReq, AutoUpdateReq, CatalogPlugin, CatalogStatus, InstallPluginReq, InstalledRecord,
@@ -22,8 +23,6 @@ use crate::model::{
     RepoSource, SignedRepoIndex, StartAuthReq, ToggleRepoReq,
 };
 use crate::store;
-
-const USER_AGENT: &str = "nacho-plugin-repos/0.1.0";
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct KernelStatusSlim {
@@ -579,7 +578,7 @@ async fn fetch_index_outcome<H: Host>(
     pinned_key: Option<&str>,
     expected_fp: Option<&str>,
 ) -> Result<IndexFetch, HostError> {
-    let index_url = format!("{}/index.json", repo_url.trim_end_matches('/'));
+    let index_url = index_url(repo_url);
     let resp = http_get_with_auth(host, repo_id, &index_url, Some("application/json")).await?;
     if resp.status == 401 {
         if let Some(cfg) = auth::discover_from_401(host, repo_url, &resp.headers).await {
@@ -590,15 +589,7 @@ async fn fetch_index_outcome<H: Host>(
             format!("HTTP 401 fetching {index_url} (no RFC 9728 auth metadata found)."),
         ));
     }
-    if !(200..300).contains(&resp.status) {
-        return Err(HostError::new(
-            "http_status",
-            format!("HTTP {} fetching {index_url}", resp.status),
-        ));
-    }
-    let index: SignedRepoIndex = serde_json::from_str(&resp.body)
-        .map_err(|err| HostError::new("invalid_index", format!("invalid index.json: {err}")))?;
-    let (pub_hex, fp) = crypto::verify_index(&index, pinned_key, expected_fp)?;
+    let (index, pub_hex, fp) = verify_response(&index_url, resp, pinned_key, expected_fp)?;
     Ok(IndexFetch::Verified {
         index: Box::new(index),
         pub_hex,
@@ -625,29 +616,6 @@ async fn http_get_with_auth<H: Host>(
         return send_get(host, url, accept, refreshed.as_deref()).await;
     }
     Ok(resp)
-}
-
-async fn send_get<H: Host>(
-    host: &H,
-    url: &str,
-    accept: Option<&str>,
-    auth_header: Option<&str>,
-) -> Result<HttpResponse, HostError> {
-    let mut headers = BTreeMap::new();
-    headers.insert("user-agent".to_owned(), USER_AGENT.to_owned());
-    if let Some(acc) = accept.filter(|s| !s.trim().is_empty()) {
-        headers.insert("accept".to_owned(), acc.to_owned());
-    }
-    if let Some(auth) = auth_header {
-        headers.insert("authorization".to_owned(), auth.to_owned());
-    }
-    let req = HttpRequest {
-        method: "GET".to_owned(),
-        url: url.to_owned(),
-        headers,
-        body: None,
-    };
-    call_json(host, services::HTTP, "request", &req).await
 }
 
 async fn find_catalog_entry<H: Host>(

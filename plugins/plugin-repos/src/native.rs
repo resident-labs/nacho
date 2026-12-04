@@ -4,9 +4,9 @@ use nacho_contracts::services;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
-use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
+use crate::{api, catalog};
 
 pub struct PluginReposNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -34,6 +34,11 @@ impl Default for PluginReposNativePlugin {
     fn default() -> Self {
         Self::new()
     }
+}
+
+pub async fn read_official_index(ctx: &Context) -> Result<Value, KernelError> {
+    let host = ContextHost { ctx: ctx.clone() };
+    catalog::read_official_index(&host).await.map_err(kernel_error)
 }
 
 struct ContextHost {
