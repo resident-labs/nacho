@@ -5,6 +5,7 @@ use serde_json::Value;
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, block_on};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
+use crate::store;
 
 #[derive(Clone, Copy)]
 struct WasmHost {
@@ -51,8 +52,9 @@ impl NachoPlugin for DurableLoopPlugin {
     }
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
-        let _ = ctx.provide_service(services::LOOP)?;
         let host = WasmHost { ctx };
+        block_on(store::reset_stale_running(&host));
+        let _ = ctx.provide_service(services::LOOP)?;
         block_on(api::mount(&host)).map_err(plugin_error)?;
         Ok(())
     }

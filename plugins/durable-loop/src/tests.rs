@@ -17,7 +17,9 @@ use nacho_contracts::services;
 use nacho_contracts::session::{
     AppendEventReq, CheckpointGetReq, CheckpointGetRes, CheckpointSaveReq,
 };
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{
+    KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
+};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, TurnStatusRes};
 use nacho_contracts::topics;
 use serde_json::{Value, json};
@@ -37,6 +39,7 @@ use crate::store;
 
 mod external_turn;
 mod healing;
+mod interrupted;
 mod midstream_stop;
 mod pairing;
 mod prompt_hook;
@@ -279,6 +282,7 @@ impl FakeHost {
             (services::TOOLS, "list_defs") => self.list_defs(input),
             (services::TOOLS, "invoke") => self.invoke_tool(input),
             (services::STORAGE, "kv_get") => self.kv_get(input),
+            (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::STORAGE, "kv_put") => self.kv_put(input),
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::COMMANDS, _) => self.record_command(method, input),
@@ -500,6 +504,22 @@ impl FakeHost {
             .get(&(request.namespace, request.key))
             .cloned();
         encode(&KvGetRes { value })
+    }
+
+    fn kv_list(&self, input: Value) -> Result<Value, HostError> {
+        let request: KvListReq = decode(input)?;
+        let entries = self
+            .storage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .filter(|((ns, key), _)| *ns == request.namespace && key.starts_with(&request.prefix))
+            .map(|((_, key), value)| KvEntry {
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect();
+        encode(&KvListRes { entries })
     }
 
     fn kv_delete(&self, input: Value) -> Result<Value, HostError> {
