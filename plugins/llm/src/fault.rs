@@ -36,7 +36,10 @@ impl From<serde_json::Error> for Fault {
 #[cfg(feature = "native")]
 impl From<nacho_kernel::KernelError> for Fault {
     fn from(error: nacho_kernel::KernelError) -> Self {
-        Self::new("kernel", error.to_string())
+        match error {
+            nacho_kernel::KernelError::Plugin { code, message } => Self::new(code, message),
+            other => Self::new("kernel", other.to_string()),
+        }
     }
 }
 
