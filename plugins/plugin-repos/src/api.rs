@@ -15,7 +15,7 @@ use crate::auth::{self, PollOutcome};
 use crate::bundles;
 use crate::catalog::{index_url, send_get, verify_response};
 use crate::crypto;
-use crate::host::{Host, HostError, call_json, decode, encode};
+use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::{ID, SERVICE};
 use crate::model::{
     AddRepoReq, AutoUpdateReq, CatalogPlugin, CatalogStatus, InstallPluginReq, InstalledRecord,
