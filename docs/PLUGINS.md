@@ -111,7 +111,7 @@ Every plugin imports `host` and exports `lifecycle` (generated automatically by 
 
 | `PluginCtx` method | Purpose |
 |---|---|
-| `provide_service(service)` | Expose `service` routed to `invoke_service`. |
+| `provide_service(service)` | Expose `service` routed to `invoke_service` (native `PluginInstance` receivers can override `invoke_service_from(caller, ...)` to inspect the immediate calling plugin ID from `Context::call_service`, or `None` for direct `Kernel::call_service` calls; WIT receivers are unchanged). |
 | `call_service(service, method, payload)` / `call_json(...)` | Call any active kernel or plugin service. |
 | `subscribe(topic)` | Subscribe to broadcast events dispatched to `on_event`. |
 | `intercept(topic, priority)` | Register a waterfall interceptor dispatched to `on_intercept` (lower priority runs first; return `InterceptOutcome::Pass(payload)` or `InterceptOutcome::Halt(payload)`). |

@@ -75,22 +75,16 @@ impl PluginInstance for LegacyPlugin {
     }
 }
 
-struct CallerPlugin {
-    id: &'static str,
-    ctx: Mutex<Option<Context>>,
+#[derive(Default)]
+struct ObservedCalls {
+    direct: Option<Value>,
+    forked: Option<Value>,
+    legacy: Option<Value>,
 }
 
-impl CallerPlugin {
-    fn new(id: &'static str) -> Self {
-        Self {
-            id,
-            ctx: Mutex::new(None),
-        }
-    }
-
-    fn context(&self) -> Context {
-        self.ctx.lock().unwrap().clone().unwrap()
-    }
+struct CallerPlugin {
+    id: &'static str,
+    observed: Arc<Mutex<ObservedCalls>>,
 }
 
 impl PluginInstance for CallerPlugin {
@@ -108,13 +102,33 @@ impl PluginInstance for CallerPlugin {
         ctx: Context,
         _config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
-        *self.ctx.lock().unwrap() = Some(ctx);
-        Box::pin(async { Ok(()) })
+        let observed = Arc::clone(&self.observed);
+        Box::pin(async move {
+            let direct: Value = ctx
+                .call_service(ECHO_SERVICE, "who", Payload::empty())
+                .await?
+                .parse_json()?;
+            let forked_ctx = ctx.fork()?;
+            let forked: Value = forked_ctx
+                .call_service(ECHO_SERVICE, "who", Payload::empty())
+                .await?
+                .parse_json()?;
+            let legacy: Value = ctx
+                .call_service(LEGACY_SERVICE, "ping", Payload::empty())
+                .await?
+                .parse_json()?;
+            if let Ok(mut guard) = observed.lock() {
+                guard.direct = Some(direct);
+                guard.forked = Some(forked);
+                guard.legacy = Some(legacy);
+            }
+            Ok(())
+        })
     }
 }
 
 #[tokio::test]
-async fn service_receives_trusted_plugin_caller_or_none_for_host() {
+async fn service_receives_immediate_plugin_context_or_none_for_host() {
     let kernel = Kernel::new();
     kernel
         .register_plugin(Arc::new(EchoCallerPlugin), Payload::empty())
@@ -124,9 +138,13 @@ async fn service_receives_trusted_plugin_caller_or_none_for_host() {
         .register_plugin(Arc::new(LegacyPlugin), Payload::empty())
         .await
         .unwrap();
-    let alpha = Arc::new(CallerPlugin::new("test.alpha"));
+    let observed = Arc::new(Mutex::new(ObservedCalls::default()));
+    let alpha = Arc::new(CallerPlugin {
+        id: "test.alpha",
+        observed: Arc::clone(&observed),
+    });
     kernel
-        .register_plugin(Arc::clone(&alpha) as Arc<dyn PluginInstance>, Payload::empty())
+        .register_plugin(alpha, Payload::empty())
         .await
         .unwrap();
 
@@ -138,29 +156,8 @@ async fn service_receives_trusted_plugin_caller_or_none_for_host() {
         .unwrap();
     assert_eq!(from_host["caller"], Value::Null);
 
-    let ctx = alpha.context();
-    let from_plugin: Value = ctx
-        .call_service(ECHO_SERVICE, "who", Payload::empty())
-        .await
-        .unwrap()
-        .parse_json()
-        .unwrap();
-    assert_eq!(from_plugin["caller"], json!("test.alpha"));
-
-    let forked = ctx.fork().unwrap();
-    let from_fork: Value = forked
-        .call_service(ECHO_SERVICE, "who", Payload::empty())
-        .await
-        .unwrap()
-        .parse_json()
-        .unwrap();
-    assert_eq!(from_fork["caller"], json!("test.alpha"));
-
-    let legacy_from_plugin: Value = ctx
-        .call_service(LEGACY_SERVICE, "ping", Payload::empty())
-        .await
-        .unwrap()
-        .parse_json()
-        .unwrap();
-    assert_eq!(legacy_from_plugin["method"], json!("ping"));
+    let guard = observed.lock().unwrap();
+    assert_eq!(guard.direct.as_ref().unwrap()["caller"], json!("test.alpha"));
+    assert_eq!(guard.forked.as_ref().unwrap()["caller"], json!("test.alpha"));
+    assert_eq!(guard.legacy.as_ref().unwrap()["method"], json!("ping"));
 }
