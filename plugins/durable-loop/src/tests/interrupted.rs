@@ -113,32 +113,27 @@ fn status(kernel: &Kernel) -> TurnStatusRes {
         .unwrap()
 }
 
-#[test]
-fn clear_after_restart_discards_pending_exec_but_keeps_log_and_steers() {
-    let persisted = Arc::new(scripted_host());
-    let before = {
-        let kernel = start_kernel(&persisted, Some(Arc::new(Notify::new())));
-        let mut turn = std::pin::pin!(run(&kernel, "old prompt", None));
-        let mut cx = TaskContext::from_waker(Waker::noop());
-        assert!(turn.as_mut().poll(&mut cx).is_pending());
-        assert!(status(&kernel).running);
-        call(
-            &kernel,
-            "steer",
-            &json!({"session_id": "session", "content": "queued"}),
-        )
-        .unwrap();
-        stored_checkpoint(&persisted)
-    };
-    assert!(matches!(before.phase, LoopPhase::PendingExec { .. }));
-    assert_eq!(before.step, 1);
-    let log = persisted.events.lock().unwrap().clone();
-    assert!(!log.is_empty());
-
-    let kernel = start_kernel(&persisted, None);
-    assert!(!status(&kernel).running);
-    let outcome: CommandOutcome = call(
+fn interrupt_pending_exec(persisted: &Arc<FakeHost>) -> LoopCheckpoint {
+    let kernel = start_kernel(persisted, Some(Arc::new(Notify::new())));
+    let mut turn = std::pin::pin!(run(&kernel, "old prompt", None));
+    let mut cx = TaskContext::from_waker(Waker::noop());
+    assert!(turn.as_mut().poll(&mut cx).is_pending());
+    assert!(status(&kernel).running);
+    call(
         &kernel,
+        "steer",
+        &json!({"session_id": "session", "content": "queued"}),
+    )
+    .unwrap();
+    let checkpoint = stored_checkpoint(persisted);
+    assert!(matches!(checkpoint.phase, LoopPhase::PendingExec { .. }));
+    assert_eq!(checkpoint.step, 1);
+    checkpoint
+}
+
+fn clear_via_command(kernel: &Kernel) {
+    let outcome: CommandOutcome = call(
+        kernel,
         "run_command",
         &json!({"session_id": "session", "name": "clear", "args": ""}),
     )
@@ -150,6 +145,18 @@ fn clear_after_restart_discards_pending_exec_but_keeps_log_and_steers() {
         Some("Started a new conversation")
     );
     assert_eq!(outcome.prompt, None);
+}
+
+#[test]
+fn clear_after_restart_discards_pending_exec_but_keeps_log_and_steers() {
+    let persisted = Arc::new(scripted_host());
+    let before = interrupt_pending_exec(&persisted);
+    let log = persisted.events.lock().unwrap().clone();
+    assert!(!log.is_empty());
+
+    let kernel = start_kernel(&persisted, None);
+    assert!(!status(&kernel).running);
+    clear_via_command(&kernel);
     assert_eq!(*persisted.events.lock().unwrap(), log);
     let cleared = stored_checkpoint(&persisted);
     assert_eq!(cleared.phase, LoopPhase::Idle);
