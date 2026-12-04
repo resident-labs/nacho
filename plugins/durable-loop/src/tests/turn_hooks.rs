@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use nacho_contracts::agent::{
-    ExternalTurnReq, ExternalTurnRes, LoopCheckpoint, LoopPhase, PreTurnPayload,
+    ExternalTurnReq, ExternalTurnRes, LoopCheckpoint, LoopPhase, PreTurnPayload, ResumeReq,
 };
 use nacho_contracts::llm::{CompleteReq, CompleteRes};
 use nacho_contracts::services;
@@ -14,10 +14,10 @@ use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
-use super::{block_on, request};
-use crate::api;
-use crate::driver;
+use super::compact_tests::{compact_request, long_conversation};
+use super::{block_on, checkpoint, request, response};
 use crate::host::{Host, HostError, HostFuture, decode, encode};
+use crate::{api, compact, driver};
 
 const EXT_SERVICE: &str = "service.external_loop";
 
@@ -34,6 +34,8 @@ struct HookHost {
     ext_requests: Mutex<Vec<ExternalTurnReq>>,
     ext_reply: Mutex<Option<Result<ExternalTurnRes, HostError>>>,
     ext_cancels: Mutex<Vec<String>>,
+    user_append_fails: bool,
+    later_pre_turn_interceptor_fails: bool,
     pre_turn_override: Mutex<Option<PreTurnHook>>,
 }
 
@@ -107,6 +109,12 @@ impl HookHost {
             }
             "append_event" => {
                 let req: AppendEventReq = decode(input)?;
+                if self.user_append_fails && req.kind == "user_message" {
+                    return Err(HostError::new(
+                        "append_failed",
+                        "could not append user event",
+                    ));
+                }
                 self.events
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -184,6 +192,9 @@ impl HookHost {
             {
                 hook(&mut pre);
             }
+            if self.later_pre_turn_interceptor_fails {
+                return Err(HostError::new("pre_turn_hook", "later interceptor failed"));
+            }
             return encode(&pre);
         }
         Ok(payload)
@@ -235,7 +246,7 @@ impl Host for HookHost {
 fn pre_turn_overrides_model_config_and_reports_error_code_and_account_id() {
     let host = HookHost::default();
     host.set_pre_turn(|pre| {
-        pre.account_id = Some("acct-2".to_owned());
+        pre.model_config.account_id = Some("acct-2".to_owned());
         pre.model_config.api_key = Some("sk-selected".to_owned());
     });
     *host.llm_reply.lock().unwrap() = Some(Err(HostError::new("http_429", "rate limited")));
@@ -254,10 +265,44 @@ fn pre_turn_overrides_model_config_and_reports_error_code_and_account_id() {
 }
 
 #[test]
-fn pre_turn_abort_reason_fails_turn_before_calling_llm() {
+fn resume_reports_the_account_from_the_checkpoint() {
+    let host = HookHost::default();
+    host.set_pre_turn(|pre| pre.model_config.account_id = Some("acct-2".to_owned()));
+    let parked = block_on(driver::run_turn(&host, request(4, Some(0)))).unwrap();
+    assert_eq!(parked.phase, LoopPhase::PendingModel);
+    assert!(host.llm_requests.lock().unwrap().is_empty());
+    assert!(host.done_events().is_empty());
+
+    host.set_pre_turn(|_| panic!("resume must not run the pre-turn hook"));
+    *host.llm_reply.lock().unwrap() = Some(Err(HostError::new("http_429", "rate limited")));
+    let resumed = block_on(driver::resume(
+        &host,
+        ResumeReq {
+            session_id: parked.session_id,
+            step_budget: None,
+        },
+    ))
+    .unwrap();
+    assert!(matches!(resumed.phase, LoopPhase::Failed { .. }));
+    assert_eq!(
+        host.llm_requests.lock().unwrap()[0]
+            .config
+            .account_id
+            .as_deref(),
+        Some("acct-2")
+    );
+    let done = host.done_events();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0]["turn_id"], parked.turn_id);
+    assert_eq!(done[0]["account_id"], "acct-2");
+    assert_eq!(done[0]["error_code"], "http_429");
+}
+
+#[test]
+fn pre_turn_abort_defers_prompt_until_a_turn_can_run() {
     let host = HookHost::default();
     host.set_pre_turn(|pre| {
-        pre.account_id = Some("acct-1".to_owned());
+        pre.model_config.account_id = Some("acct-1".to_owned());
         pre.abort_reason = Some("all accounts cooling down".to_owned());
     });
 
@@ -274,14 +319,39 @@ fn pre_turn_abort_reason_fails_turn_before_calling_llm() {
     let done = host.done_events();
     assert_eq!(done.len(), 1);
     assert_eq!(done[0]["error_code"], json!("turn_aborted"));
-    assert_eq!(done[0]["account_id"], json!("acct-1"));
+    assert!(done[0].get("account_id").is_none());
+    assert!(
+        !host
+            .emitted
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(topic, _)| topic == topics::AGENT_SYSTEM_PROMPT)
+    );
+    assert!(
+        host.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(kind, _)| kind == "user_message")
+    );
+
+    host.set_pre_turn(|_| {});
+    let mut next = request(4, None);
+    next.prompt = "try again".to_owned();
+    block_on(driver::run_turn(&host, next)).unwrap();
+    let requests = host.llm_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].messages.len(), 2);
+    assert_eq!(requests[0].messages[0].role, "system");
+    assert_eq!(requests[0].messages[1].content, "try again");
 }
 
 #[test]
 fn pre_turn_external_loop_service_runs_turn_and_persists_transcript() {
     let host = HookHost::default();
     host.set_pre_turn(|pre| {
-        pre.account_id = Some("cli-acct".to_owned());
+        pre.model_config.account_id = Some("cli-acct".to_owned());
         pre.external_loop_service = Some(EXT_SERVICE.to_owned());
     });
     *host.ext_reply.lock().unwrap() = Some(Ok(ExternalTurnRes {
@@ -302,7 +372,10 @@ fn pre_turn_external_loop_service_runs_turn_and_persists_transcript() {
     let ext_reqs = host.ext_requests.lock().unwrap();
     assert_eq!(ext_reqs.len(), 1);
     assert_eq!(ext_reqs[0].prompt, "hello");
-    assert_eq!(ext_reqs[0].account_id.as_deref(), Some("cli-acct"));
+    assert_eq!(
+        ext_reqs[0].model_config.account_id.as_deref(),
+        Some("cli-acct")
+    );
     assert!(
         ext_reqs[0]
             .system_prompt
@@ -328,7 +401,7 @@ fn pre_turn_external_loop_service_runs_turn_and_persists_transcript() {
 fn external_loop_error_marks_failed_and_emits_error_code() {
     let host = HookHost::default();
     host.set_pre_turn(|pre| {
-        pre.account_id = Some("cli-acct".to_owned());
+        pre.model_config.account_id = Some("cli-acct".to_owned());
         pre.external_loop_service = Some(EXT_SERVICE.to_owned());
     });
     *host.ext_reply.lock().unwrap() = Some(Ok(ExternalTurnRes {
@@ -367,4 +440,89 @@ fn cancel_turn_forwards_to_active_external_loop_service() {
     .expect("cancel");
     let cancels = host.ext_cancels.lock().unwrap();
     assert_eq!(cancels.as_slice(), &["session".to_owned()]);
+}
+
+#[test]
+fn denying_a_pin_leaves_the_admitted_history_and_its_config_for_compaction() {
+    let host = HookHost::default();
+    let mut previous = checkpoint(4);
+    previous.messages = long_conversation();
+    previous.model_config.account_id = Some("account-a".to_owned());
+    previous.model_config.model = "admitted-model".to_owned();
+    *host.checkpoint.lock().unwrap() = Some(encode(&previous).unwrap());
+    host.set_pre_turn(|pre| {
+        pre.model_config.account_id = Some("account-b".to_owned());
+        pre.model_config.model = "denied-model".to_owned();
+        pre.abort_reason = Some("account unavailable".to_owned());
+    });
+
+    let mut denied = request(4, None);
+    denied.prompt = "denied input".to_owned();
+    let turn = block_on(driver::run_turn(&host, denied)).unwrap();
+    assert!(matches!(turn.phase, LoopPhase::Failed { .. }));
+    assert_eq!(turn.turn_id, previous.turn_id + 1);
+    let checkpoint = host.stored_checkpoint();
+    assert_eq!(checkpoint.messages, previous.messages);
+    assert_eq!(
+        encode(&checkpoint.model_config).unwrap(),
+        encode(&previous.model_config).unwrap()
+    );
+    assert_eq!(host.done_events()[0]["account_id"], "account-a");
+    assert!(host.llm_requests.lock().unwrap().is_empty());
+
+    *host.llm_reply.lock().unwrap() = Some(Ok(response("summary", Vec::new())));
+    assert!(
+        block_on(compact::compact(&host, compact_request()))
+            .unwrap()
+            .compacted
+    );
+    let requests = host.llm_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].config.account_id.as_deref(), Some("account-a"));
+    assert_eq!(requests[0].config.model, "admitted-model");
+}
+
+#[test]
+fn resume_cannot_run_an_aborted_turn_after_user_event_append_fails() {
+    let host = HookHost {
+        user_append_fails: true,
+        ..Default::default()
+    };
+    host.set_pre_turn(|pre| {
+        pre.abort_reason = Some("no accounts".to_owned());
+        pre.external_loop_service = Some(EXT_SERVICE.to_owned());
+    });
+    let error = block_on(driver::run_turn(&host, request(4, None))).unwrap_err();
+    assert_eq!(error.code, "append_failed");
+    let resumed = block_on(driver::resume(
+        &host,
+        ResumeReq {
+            session_id: "session".to_owned(),
+            step_budget: None,
+        },
+    ))
+    .unwrap();
+    assert_eq!(
+        resumed.phase,
+        LoopPhase::Failed {
+            error: "no accounts".to_owned()
+        }
+    );
+    assert_eq!(resumed.steps_executed, 0);
+    assert!(host.llm_requests.lock().unwrap().is_empty());
+    assert!(host.ext_requests.lock().unwrap().is_empty());
+    assert!(block_on(crate::store::active_external_service(&host, "session")).is_none());
+}
+
+#[test]
+fn an_error_after_an_abort_does_not_admit_the_original_request() {
+    let host = HookHost {
+        later_pre_turn_interceptor_fails: true,
+        ..Default::default()
+    };
+    host.set_pre_turn(|pre| pre.abort_reason = Some("no accounts".to_owned()));
+    let error = block_on(driver::run_turn(&host, request(4, None))).unwrap_err();
+    assert_eq!(error.code, "pre_turn_hook");
+    assert!(host.checkpoint.lock().unwrap().is_none());
+    assert!(host.llm_requests.lock().unwrap().is_empty());
 }
