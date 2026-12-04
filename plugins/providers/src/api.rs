@@ -150,7 +150,13 @@ async fn refresh_models<H: Host>(
         let changed = sync_provider_models(host, preset, &mut config, force).await;
         store::save_config(host, &preset.id, account_id.as_deref(), &config).await?;
         refresh_catalog(host, &loaded, force).await;
-        migrate_stale_active(host, &preset.id, &config.fetched_models).await?;
+        migrate_stale_active(
+            host,
+            &preset.id,
+            account_id.as_deref(),
+            &config.fetched_models,
+        )
+        .await?;
         if changed || force {
             emit(host).await?;
         }
@@ -180,6 +186,7 @@ async fn refresh_catalog<H: Host>(host: &H, loaded: &LoadedState, force: bool) {
 async fn migrate_stale_active<H: Host>(
     host: &H,
     provider_id: &str,
+    account_id: Option<&str>,
     live_models: &[String],
 ) -> Result<(), HostError> {
     let Some(first) = live_models.first() else {
@@ -189,6 +196,7 @@ async fn migrate_stale_active<H: Host>(
         return Ok(());
     };
     if active.provider_id == provider_id
+        && active.account_id.as_deref() == account_id
         && !live_models.iter().any(|known| known == &active.model)
     {
         store::save_active(
@@ -308,9 +316,22 @@ async fn resolve_model<H: Host>(host: &H, input: Value) -> Result<ResolveModelRe
         ));
     };
     let account_id = resolve_account_id(&override_req, &loaded, &preset.id);
-    let account_config = load_account_config(host, &loaded, &preset.id, account_id.as_deref()).await?;
-    let model = resolve_target_model(&override_req, &loaded, &built, preset);
-    let mut config = model_config(preset, account_config.as_ref(), &model, account_id, reasoning_effort);
+    let account_config =
+        load_account_config(host, &loaded, &preset.id, account_id.as_deref()).await?;
+    let model = target_model(
+        preset,
+        account_config.as_ref(),
+        override_req.model.as_deref(),
+        account_id.as_deref(),
+        &loaded,
+    );
+    let mut config = model_config(
+        preset,
+        account_config.as_ref(),
+        &model,
+        account_id,
+        reasoning_effort,
+    );
     let catalog_caps = resolve_catalog_caps(host, &loaded, &built, &preset.id, &config).await;
     let supported = reasoning::levels_for(
         preset,
@@ -351,25 +372,6 @@ fn resolve_account_id(
     None
 }
 
-fn resolve_target_model(
-    override_req: &ResolveModelReq,
-    loaded: &LoadedState,
-    built: &ProviderStateRes,
-    preset: &ProviderPreset,
-) -> String {
-    override_req
-        .model
-        .as_deref()
-        .and_then(|m| presets::non_empty(Some(m)))
-        .unwrap_or_else(|| {
-            if preset.id == built.active_provider_id && !built.active_model.is_empty() {
-                built.active_model.clone()
-            } else {
-                test_model(preset, loaded, None)
-            }
-        })
-}
-
 async fn load_account_config<H: Host>(
     host: &H,
     loaded: &LoadedState,
@@ -407,7 +409,10 @@ async fn resolve_catalog_caps<H: Host>(
     provider_id: &str,
     config: &ModelConfig,
 ) -> Option<ModelCapabilities> {
-    if provider_id == built.active_provider_id && config.model == built.active_model {
+    if provider_id == built.active_provider_id
+        && config.account_id == built.active_account_id
+        && config.model == built.active_model
+    {
         return loaded.active_caps.clone();
     }
     state::lookup_catalog_caps(host, provider_id, &config.model, config.base_url.clone()).await
@@ -425,8 +430,15 @@ async fn test_provider<H: Host>(
         ));
     };
     let account_id = non_default_account_id(request.account_id.as_deref());
-    let account_config = load_account_config(host, &loaded, &preset.id, account_id.as_deref()).await?;
-    let model = test_model(preset, &loaded, request.model.as_deref());
+    let account_config =
+        load_account_config(host, &loaded, &preset.id, account_id.as_deref()).await?;
+    let model = target_model(
+        preset,
+        account_config.as_ref(),
+        request.model.as_deref(),
+        account_id.as_deref(),
+        &loaded,
+    );
     let mut config = model_config(
         preset,
         account_config.as_ref(),
@@ -551,18 +563,29 @@ async fn clear_key<H: Host>(
     config.custom_model = None;
     store::save_config(host, &preset.id, account_id.as_deref(), &config).await?;
     if loaded.active.provider_id == preset.id && loaded.active.account_id == account_id {
-        let fallback = next_connected_choice(&loaded, &preset.id);
+        let fallback = next_connected_choice(&loaded, &preset.id, account_id.is_some());
         store::save_active(host, &fallback).await?;
     }
     emit(host).await?;
     reload(host).await
 }
 
-fn next_connected_choice(loaded: &LoadedState, excluded_id: &str) -> ActiveChoice {
-    loaded
-        .presets
-        .iter()
-        .find(|preset| preset.id != excluded_id && preset.key_source != KeySource::Missing)
+fn next_connected_choice(
+    loaded: &LoadedState,
+    cleared_provider: &str,
+    cleared_non_default: bool,
+) -> ActiveChoice {
+    let same_provider_default = loaded.presets.iter().find(|preset| {
+        cleared_non_default
+            && preset.id == cleared_provider
+            && preset.key_source != KeySource::Missing
+    });
+    same_provider_default
+        .or_else(|| {
+            loaded.presets.iter().find(|preset| {
+                preset.id != cleared_provider && preset.key_source != KeySource::Missing
+            })
+        })
         .map(|preset| ActiveChoice {
             provider_id: preset.id.clone(),
             model: presets::first_model(preset),
@@ -650,20 +673,30 @@ fn base_url(preset: &ProviderPreset, config: Option<&ProviderConfig>) -> String 
         .unwrap_or_else(|| preset.default_base_url.clone())
 }
 
-fn test_model(
+fn target_model(
     preset: &ProviderPreset,
-    loaded: &LoadedState,
+    config: Option<&ProviderConfig>,
     requested: Option<&str>,
+    account_id: Option<&str>,
+    loaded: &LoadedState,
 ) -> String {
-    if let Some(model) = requested.and_then(|model| presets::non_empty(Some(model))) {
+    if let Some(model) = presets::non_empty(requested) {
         return model;
     }
     if loaded.active.provider_id == preset.id
-        && let Some(model) = presets::non_empty(Some(loaded.active.model.as_str()))
+        && loaded.active.account_id.as_deref() == account_id
+        && let Some(model) = presets::non_empty(Some(&loaded.active.model))
     {
         return model;
     }
-    presets::first_model(preset)
+    if account_id.is_none() {
+        return presets::first_model(preset);
+    }
+    let registered = state::find_registered(loaded, &preset.id).unwrap_or(preset);
+    presets::models(registered, config)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
 async fn probe_completion<H: Host>(host: &H, config: ModelConfig) -> Result<(), HostError> {
