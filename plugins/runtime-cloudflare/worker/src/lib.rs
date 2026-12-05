@@ -1,9 +1,16 @@
 #[cfg(target_arch = "wasm32")]
+mod cf_tools;
+#[cfg(target_arch = "wasm32")]
+mod compute_cf_container;
+#[cfg(target_arch = "wasm32")]
+mod compute_cf_isolate;
+#[cfg(target_arch = "wasm32")]
 mod container_cf;
 #[cfg(target_arch = "wasm32")]
-mod exec_cf;
-#[cfg(target_arch = "wasm32")]
 mod http_cf;
+#[cfg(target_arch = "wasm32")]
+mod isolate_loader;
+pub mod isolate_shell;
 #[cfg(target_arch = "wasm32")]
 mod kernel_control_cf;
 pub mod shell;
