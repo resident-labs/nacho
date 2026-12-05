@@ -229,7 +229,10 @@ fn a_new_turn_keeps_the_last_reported_prompt_size() {
 
 #[test]
 fn a_failed_attempt_is_not_repeated_in_the_same_turn() {
-    let host = FakeHost::default();
+    let host = FakeHost {
+        tools: true,
+        ..FakeHost::default()
+    };
     seeded(&host, None);
     host.complete_errors
         .lock()
