@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 
 use crate::api::{self, CloudflareConfig};
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::{ID, RUNTIME_ID, SERVICE};
+use crate::manifest::{
+    CONTAINER_SERVICE, ID, ISOLATE_SERVICE, RUNTIME_ID, SERVICE,
+};
 use crate::native::RuntimeCloudflareNativePlugin;
 use crate::provision;
 
@@ -25,6 +27,10 @@ struct FakeHost {
     calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
     registered: Mutex<Vec<Value>>,
+    compute_registered: Mutex<Vec<Value>>,
+    compute_unregistered: Mutex<Vec<String>>,
+    session_pins: Mutex<BTreeMap<String, Value>>,
+    fail_compute_read: Mutex<bool>,
     shell_responses: Mutex<VecDeque<Value>>,
     shell_requests: Mutex<Vec<ShellRunReq>>,
     http: Mutex<Option<Value>>,
@@ -49,6 +55,23 @@ impl FakeHost {
             (services::RUNTIMES, "register") => self.register(input),
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "list") => Ok(self.runtimes_list()),
+            (services::COMPUTE, "register") => {
+                self.compute_registered
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(input);
+                Ok(Value::Null)
+            }
+            (services::COMPUTE, "unregister") => {
+                if let Some(id) = input.get("id").and_then(Value::as_str) {
+                    self.compute_unregistered
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(id.to_owned());
+                }
+                Ok(Value::Null)
+            }
+            (services::COMPUTE, "get_session_compute") => self.get_session_compute(input),
             (services::ACCOUNTS, "register") => Ok(Value::Null),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
             (services::HTTP, "request") => self.http_request(input),
@@ -94,6 +117,32 @@ impl FakeHost {
         let request: SetDefaultRuntimeReq = decode(input)?;
         self.put_state("default", json!(request.runtime_id));
         Ok(Value::Null)
+    }
+
+    fn get_session_compute(&self, input: Value) -> Result<Value, HostError> {
+        if *self
+            .fail_compute_read
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+        {
+            return Err(HostError::new("storage_error", "compute store unavailable"));
+        }
+        let session_id = input
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let pin = self
+            .session_pins
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&session_id)
+            .cloned();
+        Ok(json!({
+            "session_id": session_id,
+            "override_provider_id": Value::Null,
+            "pin": pin,
+        }))
     }
 
     fn shell_run(&self, input: Value) -> Result<Value, HostError> {
@@ -692,12 +741,20 @@ fn native_manifest_matches_cloudflare_contract() {
     let plugin = RuntimeCloudflareNativePlugin::new();
     let manifest = plugin.describe();
     assert_eq!(manifest.id, ID);
-    assert_eq!(manifest.provides, vec![SERVICE.to_owned()]);
+    assert_eq!(
+        manifest.provides,
+        vec![
+            SERVICE.to_owned(),
+            ISOLATE_SERVICE.to_owned(),
+            CONTAINER_SERVICE.to_owned(),
+        ]
+    );
     assert_eq!(
         manifest.requires,
         vec![
             services::STORAGE.to_owned(),
             services::RUNTIMES.to_owned(),
+            services::COMPUTE.to_owned(),
             services::HTTP.to_owned()
         ]
     );
@@ -705,3 +762,6 @@ fn native_manifest_matches_cloudflare_contract() {
 
 #[path = "tests_auth.rs"]
 mod tests_auth;
+
+#[path = "tests_compute.rs"]
+mod tests_compute;

@@ -1,18 +1,17 @@
 use std::collections::BTreeMap;
 
+use nacho_contracts::compute::{ComputeStatus, PullChangesRes};
 use nacho_contracts::exec::RepoHydration;
-use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
-    GetSessionProjectReq, GitDiffRes, GitStatusRes, ListProjectsRes, LocalFsListReq,
-    LocalFsListRes, LocalFsReadReq, LocalFsReadRes, LocalFsWriteReq, ProjectInfo,
-    SessionProjectRes, ShellRunReq, ShellRunRes,
+    GetSessionProjectReq, ListProjectsRes, LocalFsListReq, LocalFsListRes, LocalFsReadReq,
+    LocalFsReadRes, LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
 };
-use nacho_contracts::runtime::{ComputeState, ComputeStatus, PullChangesRes};
 use nacho_contracts::services;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{CloudflareConfig, auth_headers, post_json, worker_endpoint};
+use crate::api::{CloudflareConfig, post_json, worker_endpoint};
+use crate::compute_proxy;
 use crate::host::{Host, HostError, call_json, call_void};
 use crate::manifest::NAMESPACE;
 use crate::store;
@@ -32,10 +31,6 @@ pub(crate) struct RemoteChangesPayload {
     pub files: BTreeMap<String, String>,
     #[serde(default)]
     pub deleted_files: Vec<String>,
-    #[serde(default)]
-    pub status: GitStatusRes,
-    #[serde(default)]
-    pub diffs: BTreeMap<String, GitDiffRes>,
 }
 
 pub(crate) async fn sync_project_workspace<H: Host>(
@@ -382,75 +377,20 @@ pub(crate) fn is_syncable_path(path: &str) -> bool {
     !skip_exts.iter().any(|ext| path.ends_with(ext))
 }
 
-pub(crate) async fn compute_status<H: Host>(
-    host: &H,
-    config: &CloudflareConfig,
-    session_id: &str,
-) -> ComputeStatus {
-    let url = worker_endpoint(config, session_id, "compute/status");
-    match get_json::<_, ComputeStatus>(host, config, &url).await {
-        Ok(status) => status,
-        Err(_) => ComputeStatus {
-            session_id: session_id.to_owned(),
-            runtime_id: "cloudflare".to_owned(),
-            state: ComputeState::IsolateOnly,
-            tier: Some("isolate".to_owned()),
-            instance_size: None,
-            detail: None,
-            can_sleep: false,
-            can_pull_changes: false,
-        },
-    }
-}
-
 pub(crate) async fn sleep_compute<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     session_id: &str,
 ) -> Result<ComputeStatus, HostError> {
-    let url = worker_endpoint(config, session_id, "compute/sleep");
-    post_json(host, config, &url, &json!({})).await
+    let url = compute_proxy::compute_endpoint(config, session_id, "container", "sleep");
+    post_json(host, config, &url, &json!({ "session_id": session_id })).await
 }
 
-pub(crate) async fn fetch_remote_changes<H: Host>(
+pub(crate) async fn pull_changes_from_url<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     session_id: &str,
-) -> RemoteChangesPayload {
-    let url = worker_endpoint(config, session_id, "changes");
-    get_json::<_, RemoteChangesPayload>(host, config, &url)
-        .await
-        .unwrap_or_default()
-}
-
-pub(crate) async fn remote_git_status<H: Host>(
-    host: &H,
-    config: &CloudflareConfig,
-    session_id: &str,
-) -> GitStatusRes {
-    fetch_remote_changes(host, config, session_id).await.status
-}
-
-pub(crate) async fn remote_git_diff<H: Host>(
-    host: &H,
-    config: &CloudflareConfig,
-    session_id: &str,
-    path: Option<&str>,
-) -> GitDiffRes {
-    let Some(path) = path else {
-        return GitDiffRes::default();
-    };
-    fetch_remote_changes(host, config, session_id)
-        .await
-        .diffs
-        .remove(path)
-        .unwrap_or_default()
-}
-
-pub(crate) async fn pull_changes<H: Host>(
-    host: &H,
-    config: &CloudflareConfig,
-    session_id: &str,
+    url: &str,
 ) -> Result<PullChangesRes, HostError> {
     let Some(project) = active_project(host, session_id).await else {
         return Err(HostError::new(
@@ -458,8 +398,13 @@ pub(crate) async fn pull_changes<H: Host>(
             "No active local project to pull cloud changes into",
         ));
     };
-    let url = worker_endpoint(config, session_id, "changes");
-    let payload: RemoteChangesPayload = get_json(host, config, &url).await?;
+    let payload: RemoteChangesPayload = post_json(
+        host,
+        config,
+        url,
+        &json!({ "session_id": session_id }),
+    )
+    .await?;
     let mut applied = Vec::new();
     for (path, content) in payload.files {
         if !is_safe_rel(&path) {
@@ -505,30 +450,4 @@ fn is_safe_rel(path: &str) -> bool {
         && !path.starts_with('/')
         && !path.starts_with('\\')
         && !path.split(['/', '\\']).any(|seg| seg == "..")
-}
-
-async fn get_json<H, Res>(
-    host: &H,
-    config: &CloudflareConfig,
-    url: &str,
-) -> Result<Res, HostError>
-where
-    H: Host,
-    Res: serde::de::DeserializeOwned,
-{
-    let req = HttpRequest {
-        method: "GET".to_owned(),
-        url: url.to_owned(),
-        headers: auth_headers(config),
-        body: None,
-    };
-    let response: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
-    if response.status >= 400 {
-        return Err(HostError::new(
-            "cloudflare_http",
-            format!("GET {url} returned status {}", response.status),
-        ));
-    }
-    serde_json::from_str(&response.body)
-        .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))
 }
