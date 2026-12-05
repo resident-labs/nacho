@@ -1,7 +1,7 @@
-use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
-use nacho_contracts::runtime::{
+use nacho_contracts::compute::{
     ComputeSessionReq, ComputeState, ComputeStatus, PullChangesRes, RemoteGitDiffReq,
 };
+use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use nacho_contracts::services;
 use nacho_contracts::ui::{Align, Axis, ButtonVariant, Justify, NodeStyle, TextSize, UiNode, UiTone};
 use serde_json::json;
@@ -17,7 +17,7 @@ pub(crate) async fn load_status<H: Host>(host: &H, session_id: Option<&str>) -> 
     let req = ComputeSessionReq {
         session_id: session_id.to_owned(),
     };
-    call_json::<_, _, ComputeStatus>(host, services::RUNTIMES, "compute_status", &req)
+    call_json::<_, _, ComputeStatus>(host, services::COMPUTE, "status", &req)
         .await
         .unwrap_or_default()
 }
@@ -26,7 +26,7 @@ pub(crate) async fn sleep<H: Host>(host: &H, session_id: &str) -> Result<Compute
     let req = ComputeSessionReq {
         session_id: session_id.to_owned(),
     };
-    call_json(host, services::RUNTIMES, "sleep_compute", &req).await
+    call_json(host, services::COMPUTE, "sleep", &req).await
 }
 
 pub(crate) async fn pull_changes<H: Host>(
@@ -36,14 +36,14 @@ pub(crate) async fn pull_changes<H: Host>(
     let req = ComputeSessionReq {
         session_id: session_id.to_owned(),
     };
-    call_json(host, services::RUNTIMES, "pull_changes", &req).await
+    call_json(host, services::COMPUTE, "pull_changes", &req).await
 }
 
 pub(crate) async fn remote_git_status<H: Host>(host: &H, session_id: &str) -> GitStatusRes {
     let req = ComputeSessionReq {
         session_id: session_id.to_owned(),
     };
-    call_json::<_, _, GitStatusRes>(host, services::RUNTIMES, "remote_git_status", &req)
+    call_json::<_, _, GitStatusRes>(host, services::COMPUTE, "git_status", &req)
         .await
         .unwrap_or_default()
 }
@@ -57,7 +57,7 @@ pub(crate) async fn remote_git_diff<H: Host>(
         session_id: session_id.to_owned(),
         path: Some(path.to_owned()),
     };
-    call_json::<_, _, GitDiffRes>(host, services::RUNTIMES, "remote_git_diff", &req)
+    call_json::<_, _, GitDiffRes>(host, services::COMPUTE, "git_diff", &req)
         .await
         .unwrap_or_default()
 }

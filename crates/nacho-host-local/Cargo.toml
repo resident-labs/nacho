@@ -14,6 +14,8 @@ getrandom = "0.3"
 llm = { path = "../../plugins/llm", features = ["native"] }
 nacho-accounts = { path = "../../plugins/accounts", features = ["native"] }
 nacho-codemode = { path = "../../plugins/codemode", features = ["native"] }
+nacho-compute-local = { path = "../../plugins/compute-local", features = ["native"] }
+nacho-compute-registry = { path = "../../plugins/compute-registry", features = ["native"] }
 nacho-contracts = { workspace = true }
 nacho-durable-loop = { path = "../../plugins/durable-loop", features = ["native"] }
 nacho-github = { path = "../../plugins/github", features = ["native"] }

@@ -2,11 +2,10 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, SteerReq};
-use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use nacho_contracts::runtime::{
-    ComputeSessionReq, ComputeStatus, GetThreadRuntimeReq, ListRuntimesRes, ListThreadRuntimesRes,
-    PullChangesRes, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeReadiness, RuntimeTarget,
-    SetDefaultRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes, UnregisterRuntimeReq,
+    GetThreadRuntimeReq, ListRuntimesRes, ListThreadRuntimesRes, RegisterRuntimeReq,
+    RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes,
+    UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq};
@@ -18,6 +17,7 @@ use serde_json::{Value, json};
 use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::{DEFAULT_KEY, ID, LOCAL, NAMESPACE, TARGETS_KEY, THREADS_NAMESPACE};
 use crate::store;
+use crate::switch_guard;
 
 pub(crate) async fn dispatch<H: Host>(
     host: &H,
@@ -36,11 +36,11 @@ pub(crate) async fn dispatch<H: Host>(
         "get_thread_runtime" => get_thread_runtime(host, decode(input)?).await,
         "set_thread_runtime" => set_thread_runtime(host, decode(input)?).await,
         "list_thread_runtimes" => list_thread_runtimes(host).await,
-        _ => dispatch_compute(host, method, input).await,
+        _ => dispatch_turns(host, method, input).await,
     }
 }
 
-async fn dispatch_compute<H: Host>(
+async fn dispatch_turns<H: Host>(
     host: &H,
     method: &str,
     input: Value,
@@ -51,11 +51,6 @@ async fn dispatch_compute<H: Host>(
         "steer" => steer(host, decode(input)?).await,
         "cancel_turn" => cancel_turn(host, decode(input)?).await,
         "turn_status" => turn_status(host, decode(input)?).await,
-        "compute_status" => compute_status(host, decode(input)?).await,
-        "sleep_compute" => sleep_compute(host, decode(input)?).await,
-        "pull_changes" => pull_changes(host, decode(input)?).await,
-        "remote_git_status" => remote_git_status(host, decode(input)?).await,
-        "remote_git_diff" => remote_git_diff(host, decode(input)?).await,
         _ => Err(unknown(services::RUNTIMES, method)),
     }
 }
@@ -106,6 +101,17 @@ async fn set_thread_runtime<H: Host>(
     host: &H,
     request: SetThreadRuntimeReq,
 ) -> Result<Value, HostError> {
+    let (runtimes, default_id) = snapshot(host).await?;
+    let previous: Option<String> = store::get(host, THREADS_NAMESPACE, &request.session_id).await?;
+    let from_runtime_id = previous.as_deref().unwrap_or(default_id.as_str());
+    switch_guard::ensure_switch_allowed(
+        host,
+        &runtimes,
+        &request.session_id,
+        from_runtime_id,
+        &request.runtime_id,
+    )
+    .await?;
     store::put(
         host,
         THREADS_NAMESPACE,
@@ -126,14 +132,14 @@ async fn list_thread_runtimes<H: Host>(host: &H) -> Result<Value, HostError> {
 }
 
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
-    let target = target_for_thread(host, &request.session_id).await?;
+    let target = resolve_turn_target(host, &request.session_id).await?;
     store::put(host, THREADS_NAMESPACE, &request.session_id, &target.id).await?;
     emit_updated(host).await?;
     forward(host, &target.service, "run_turn", &request).await
 }
 
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
-    let target = target_for_thread(host, &request.session_id).await?;
+    let target = resolve_turn_target(host, &request.session_id).await?;
     forward(host, &target.service, "resume", &request).await
 }
 
@@ -171,69 +177,6 @@ where
     }
 }
 
-async fn compute_status<H: Host>(
-    host: &H,
-    request: ComputeSessionReq,
-) -> Result<Value, HostError> {
-    let Ok(target) = target_for_thread(host, &request.session_id).await else {
-        return encode(&ComputeStatus::default());
-    };
-    match forward(host, &target.service, "compute_status", &request).await {
-        Ok(value) => Ok(value),
-        Err(_) => encode(&ComputeStatus {
-            session_id: request.session_id,
-            runtime_id: target.id,
-            ..ComputeStatus::default()
-        }),
-    }
-}
-
-async fn sleep_compute<H: Host>(
-    host: &H,
-    request: ComputeSessionReq,
-) -> Result<Value, HostError> {
-    let target = target_for_thread(host, &request.session_id).await?;
-    forward(host, &target.service, "sleep_compute", &request).await
-}
-
-async fn pull_changes<H: Host>(
-    host: &H,
-    request: ComputeSessionReq,
-) -> Result<Value, HostError> {
-    let target = target_for_thread(host, &request.session_id).await?;
-    match forward(host, &target.service, "pull_changes", &request).await {
-        Ok(value) => Ok(value),
-        Err(error) if error.code == "unknown_method" => encode(&PullChangesRes::default()),
-        Err(error) => Err(error),
-    }
-}
-
-async fn remote_git_status<H: Host>(
-    host: &H,
-    request: ComputeSessionReq,
-) -> Result<Value, HostError> {
-    let Ok(target) = target_for_thread(host, &request.session_id).await else {
-        return encode(&GitStatusRes::default());
-    };
-    match forward(host, &target.service, "remote_git_status", &request).await {
-        Ok(value) => Ok(value),
-        Err(_) => encode(&GitStatusRes::default()),
-    }
-}
-
-async fn remote_git_diff<H: Host>(
-    host: &H,
-    request: RemoteGitDiffReq,
-) -> Result<Value, HostError> {
-    let Ok(target) = target_for_thread(host, &request.session_id).await else {
-        return encode(&GitDiffRes::default());
-    };
-    match forward(host, &target.service, "remote_git_diff", &request).await {
-        Ok(value) => Ok(value),
-        Err(_) => encode(&GitDiffRes::default()),
-    }
-}
-
 async fn forward<H, Req>(
     host: &H,
     service: &str,
@@ -247,18 +190,43 @@ where
     host.call(service, method, encode(request)?).await
 }
 
+async fn resolve_turn_target<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<RuntimeTarget, HostError> {
+    let (runtimes, default_id) = snapshot(host).await?;
+    let assigned: Option<String> = store::get(host, THREADS_NAMESPACE, session_id).await?;
+    let target = pick_target(&runtimes, &default_id, assigned.as_deref())?;
+    if let Some(prior) = assigned.as_deref()
+        && prior != target.id
+    {
+        switch_guard::ensure_switch_allowed(host, &runtimes, session_id, prior, &target.id).await?;
+    } else if assigned.is_none() && target.id != LOCAL {
+        switch_guard::ensure_switch_allowed(host, &runtimes, session_id, LOCAL, &target.id).await?;
+    }
+    Ok(target)
+}
+
 async fn target_for_thread<H: Host>(
     host: &H,
     session_id: &str,
 ) -> Result<RuntimeTarget, HostError> {
     let (runtimes, default_id) = snapshot(host).await?;
     let assigned: Option<String> = store::get(host, THREADS_NAMESPACE, session_id).await?;
+    pick_target(&runtimes, &default_id, assigned.as_deref())
+}
+
+fn pick_target(
+    runtimes: &[RuntimeTarget],
+    default_id: &str,
+    assigned: Option<&str>,
+) -> Result<RuntimeTarget, HostError> {
     if let Some(assigned) = assigned
         && let Some(target) = runtimes.iter().find(|target| target.id == assigned)
     {
         return Ok(target.clone());
     }
-    choose_target(&runtimes, &default_id)
+    choose_target(runtimes, default_id)
         .cloned()
         .ok_or_else(|| HostError::new("no_runtimes", "no runtime targets are registered"))
 }

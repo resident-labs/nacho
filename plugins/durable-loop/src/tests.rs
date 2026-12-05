@@ -20,7 +20,9 @@ use nacho_contracts::session::{
 use nacho_contracts::storage::{
     KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
 };
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, TurnStatusRes};
+use nacho_contracts::tools::{
+    InvokeToolReq, InvokeToolRes, ListToolsReq, ListToolsRes, TurnStatusRes,
+};
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
@@ -248,6 +250,9 @@ struct FakeHost {
     storage: Mutex<std::collections::BTreeMap<(String, String), Value>>,
     invocations: Mutex<Vec<String>>,
     tools: bool,
+    empty_tools: Mutex<bool>,
+    codemode_calls: Mutex<usize>,
+    list_defs_sessions: Mutex<Vec<Option<String>>>,
     extra_tools: Vec<String>,
     prompt_sections: Vec<SystemPromptSection>,
     pre_model_inject: Mutex<VecDeque<Vec<PreModelMessage>>>,
@@ -272,9 +277,21 @@ impl FakeHost {
             (services::SESSION, "save_checkpoint") => self.save_checkpoint(input),
             (services::SESSION, "append_event") => self.append_event(input),
             (services::LLM, "complete") => self.complete(input),
-            (services::CODEMODE, "tool_def") => tool_definition(),
-            (services::CODEMODE, "run") => self.run_code(),
-            (services::TOOLS, "list_defs") => self.list_defs(),
+            (services::CODEMODE, "tool_def") => {
+                *self
+                    .codemode_calls
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) += 1;
+                tool_definition()
+            }
+            (services::CODEMODE, "run") => {
+                *self
+                    .codemode_calls
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) += 1;
+                self.run_code()
+            }
+            (services::TOOLS, "list_defs") => self.list_defs(input),
             (services::TOOLS, "invoke") => self.invoke_tool(input),
             (services::STORAGE, "kv_get") => self.kv_get(input),
             (services::STORAGE, "kv_list") => self.kv_list(input),
@@ -428,17 +445,34 @@ impl FakeHost {
         encode(&result)
     }
 
-    fn list_defs(&self) -> Result<Value, HostError> {
+    fn list_defs(&self, input: Value) -> Result<Value, HostError> {
+        let req: ListToolsReq = if input.is_null() {
+            ListToolsReq::default()
+        } else {
+            decode(input)?
+        };
+        self.list_defs_sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(req.session_id);
         if !self.tools {
             return Err(HostError::new(
                 "service_not_found",
                 "service 'service.tools' not found",
             ));
         }
+        if *self
+            .empty_tools
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+        {
+            return encode(&ListToolsRes { tools: Vec::new() });
+        }
         let mut tools = vec![
             named_tool("read_file"),
             named_tool("write_file"),
             named_tool("run_command"),
+            named_tool("code_exec"),
         ];
         for name in &self.extra_tools {
             tools.push(named_tool(name));
@@ -639,7 +673,10 @@ pub(super) fn json_message(role: &str, content: &str) -> nacho_contracts::llm::C
 }
 
 fn scripted_host() -> FakeHost {
-    let host = FakeHost::default();
+    let host = FakeHost {
+        tools: true,
+        ..FakeHost::default()
+    };
     host.completions
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -724,7 +761,10 @@ fn run_turn_completes_after_tool_call() {
 
 #[test]
 fn assistant_prelude_is_preserved_before_tool_call() {
-    let host = FakeHost::default();
+    let host = FakeHost {
+        tools: true,
+        ..FakeHost::default()
+    };
     host.completions
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -758,7 +798,10 @@ fn assistant_prelude_is_preserved_before_tool_call() {
 
 #[test]
 fn max_steps_after_tool_result_appends_error_event() {
-    let host = FakeHost::default();
+    let host = FakeHost {
+        tools: true,
+        ..FakeHost::default()
+    };
     host.completions
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1248,4 +1291,64 @@ fn non_vision_model_strips_historical_images_in_request_copy() {
     let first_user = &reqs[0].messages[0];
     assert!(first_user.images.is_empty());
     assert!(first_user.content.contains("[image omitted]"));
+}
+
+#[test]
+fn manifest_does_not_require_codemode() {
+    assert_eq!(
+        crate::manifest::REQUIRES,
+        [services::SESSION, services::LLM]
+    );
+}
+
+#[test]
+fn missing_or_empty_tools_offers_zero_tools_and_refuses_with_tool_unavailable() {
+    for empty_list in [false, true] {
+        let host = FakeHost {
+            tools: empty_list,
+            empty_tools: Mutex::new(empty_list),
+            ..FakeHost::default()
+        };
+        host.completions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .extend([
+                response("", vec![tool_call("call-1", r#"{"code": "1+1"}"#)]),
+                response("done", Vec::new()),
+            ]);
+        let turn = block_on(driver::run_turn(&host, request(4, None))).unwrap();
+        assert_eq!(
+            turn.phase,
+            LoopPhase::Completed {
+                answer: "done".to_owned()
+            }
+        );
+        let reqs = requests(&host);
+        assert!(reqs[0].tools.is_empty());
+        assert_eq!(
+            *host
+                .codemode_calls
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()),
+            0
+        );
+        assert!(invocations(&host).is_empty());
+        let sessions = host
+            .list_defs_sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        assert!(sessions.iter().all(|sid| sid.as_deref() == Some("session")));
+        let tool_results: Vec<Value> = host
+            .events
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .filter(|(kind, _)| kind == "tool_result")
+            .map(|(_, payload)| payload.clone())
+            .collect();
+        assert_eq!(tool_results.len(), 1);
+        assert_eq!(tool_results[0]["ok"], json!(false));
+        assert_eq!(tool_results[0]["result"]["code"], json!("tool_unavailable"));
+    }
 }

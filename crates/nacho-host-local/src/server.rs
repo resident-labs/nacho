@@ -97,6 +97,8 @@ async fn mount_standard_plugins(kernel: &Kernel) -> Result<(), KernelError> {
         Arc::new(session_log::SessionLogNativePlugin::new()),
         Arc::new(llm::LlmNativePlugin::new()),
         Arc::new(nacho_codemode::CodeModeNativePlugin::new()),
+        Arc::new(nacho_compute_registry::ComputeRegistryNativePlugin::new()),
+        Arc::new(nacho_compute_local::ComputeLocalNativePlugin::new()),
         Arc::new(nacho_projects::ProjectsNativePlugin::new()),
         Arc::new(nacho_tools_core::ToolsCoreNativePlugin::new()),
         Arc::new(nacho_commands::CommandsNativePlugin::new()),

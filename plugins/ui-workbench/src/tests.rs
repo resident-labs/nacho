@@ -68,16 +68,17 @@ impl FakeHost {
             ("service.ui.shell", "register_slot_provider") => Ok(Value::Null),
             ("service.ui.shell", "list_extensions") => Ok(json!({ "drawer_tabs": [] })),
             ("service.ui.shell", "render_slot") => Ok(json!({ "nodes": [] })),
-            (services::RUNTIMES, "compute_status") => Ok(self.get(&self.compute)),
-            (services::RUNTIMES, "sleep_compute") => Ok(json!({
+            (services::COMPUTE, "status") => Ok(self.get(&self.compute)),
+            (services::COMPUTE, "sleep") => Ok(json!({
                 "session_id": input["session_id"],
                 "runtime_id": "remote",
                 "state": "sleeping",
                 "can_sleep": false,
                 "can_pull_changes": true
             })),
-            (services::RUNTIMES, "remote_git_status") => Ok(self.get(&self.remote_status)),
-            (services::RUNTIMES, "pull_changes") => Ok(json!({
+            (services::COMPUTE, "git_status") => Ok(self.get(&self.remote_status)),
+            (services::COMPUTE, "git_diff") => Ok(self.get(&self.diff)),
+            (services::COMPUTE, "pull_changes") => Ok(json!({
                 "applied_files": ["src/main.rs"],
                 "deleted_files": [],
                 "message": "Pulled 1 modified file"
@@ -471,4 +472,13 @@ fn compute_section_renders_awake_container_with_sleep_and_pull_actions() {
     assert!(slept.ok);
     let pulled = action(&host, "pull_changes", json!({"session_id": "sess-1"}));
     assert!(pulled.ok);
+    let calls = host
+        .calls
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    assert!(calls.contains(&"service.compute.status".to_owned()));
+    assert!(calls.contains(&"service.compute.git_status".to_owned()));
+    assert!(calls.contains(&"service.compute.sleep".to_owned()));
+    assert!(calls.contains(&"service.compute.pull_changes".to_owned()));
 }

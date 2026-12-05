@@ -4,70 +4,83 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Mutex;
 
-use nacho_contracts::llm::ToolDef;
-use nacho_contracts::projects::{
-    GetSessionProjectReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq, LocalFsListRes,
-    LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes, LocalFsWriteReq,
-    ProjectInfo, SearchHit, SessionProjectRes, ShellRunReq, ShellRunRes,
+use nacho_contracts::compute::{
+    ComputeCapability, ComputePin, ComputePoolPolicy, ComputeProvider, ComputeTier,
+    ListComputeProvidersRes, PinState, ProviderAdmission, SessionComputeReq, SessionComputeRes,
 };
+use nacho_contracts::llm::ToolDef;
 use nacho_contracts::services;
 use nacho_contracts::storage::{
     KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
 };
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, RegisterToolReq};
-use nacho_contracts::topics;
-use nacho_contracts::workspace::{
-    ListFilesReq, ListFilesRes, ReadFileReq, ReadFileRes, SnapshotRes, WriteFileReq,
+use nacho_contracts::tools::{
+    InvokeToolReq, InvokeToolRes, ListToolsReq, ListToolsRes, RegisterToolReq,
 };
+use nacho_contracts::topics;
 use nacho_kernel::PluginInstance;
 use serde_json::{Value, json};
 
 use crate::api;
-use crate::builtin::slice_lines;
 use crate::host::{Host, HostError, HostFuture, decode, encode};
 use crate::manifest::{ID, PROVIDES, REQUIRES};
 use crate::native::ToolsCoreNativePlugin;
 
+enum ComputeMode {
+    Ready,
+    UnavailableError,
+    MissingService,
+}
+
 struct FakeHost {
     storage: Mutex<BTreeMap<(String, String), Value>>,
-    files: Mutex<BTreeMap<String, String>>,
     emitted: Mutex<Vec<String>>,
-    project: Option<ProjectInfo>,
-    fs: bool,
-    shell: bool,
+    calls: Mutex<Vec<String>>,
+    providers: Mutex<Vec<ComputeProvider>>,
+    policy: Mutex<ComputePoolPolicy>,
+    session_compute: Mutex<BTreeMap<String, SessionComputeRes>>,
+    compute_mode: ComputeMode,
 }
 
 impl FakeHost {
     fn new() -> Self {
-        let mut files = BTreeMap::new();
-        files.insert("src/lib.rs".to_owned(), "alpha\nbeta".to_owned());
-        files.insert("docs/readme.md".to_owned(), "beta docs".to_owned());
         Self {
             storage: Mutex::new(BTreeMap::new()),
-            files: Mutex::new(files),
             emitted: Mutex::new(Vec::new()),
-            project: Some(project()),
-            fs: true,
-            shell: true,
+            calls: Mutex::new(Vec::new()),
+            providers: Mutex::new(vec![provider(
+                "local",
+                ComputeTier::Container,
+                ProviderAdmission::Open,
+                vec![
+                    ComputeCapability::WorkspaceFiles,
+                    ComputeCapability::Shell,
+                    ComputeCapability::CodeExec,
+                ],
+            )]),
+            policy: Mutex::new(ComputePoolPolicy::default()),
+            session_compute: Mutex::new(BTreeMap::new()),
+            compute_mode: ComputeMode::Ready,
         }
     }
 
-    fn without_project() -> Self {
+    fn with_compute_mode(mode: ComputeMode) -> Self {
         let mut host = Self::new();
-        host.project = None;
+        host.compute_mode = mode;
         host
     }
 
-    fn without_fs() -> Self {
-        let mut host = Self::new();
-        host.fs = false;
-        host
+    fn set_providers(&self, providers: Vec<ComputeProvider>) {
+        *self
+            .providers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = providers;
     }
 
-    fn without_shell() -> Self {
-        let mut host = Self::new();
-        host.shell = false;
-        host
+    fn set_session_compute(&self, session_id: &str, response: SessionComputeRes) {
+        self.session_compute
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(session_id.to_owned(), response);
     }
 
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
@@ -76,21 +89,113 @@ impl FakeHost {
             (services::STORAGE, "kv_put") => self.put(input),
             (services::STORAGE, "kv_delete") => self.delete(input),
             (services::STORAGE, "kv_list") => self.list(input),
-            (services::PROJECTS, "get_session_project") => self.session_project(input),
-            (services::FS_LOCAL, "read") => self.fs_read(input),
-            (services::FS_LOCAL, "write") => self.fs_write(input),
-            (services::FS_LOCAL, "edit") => self.fs_edit(input),
-            (services::FS_LOCAL, "list") => self.fs_list(input),
-            (services::FS_LOCAL, "search") => self.fs_search(input),
-            (services::SHELL_LOCAL, "run") => self.shell_run(input),
-            (services::WORKSPACE, "read_file") => self.vfs_read(input),
-            (services::WORKSPACE, "write_file") => self.vfs_write(input),
-            (services::WORKSPACE, "list_files") => self.vfs_list(input),
-            (services::WORKSPACE, "snapshot") => self.vfs_snapshot(input),
-            (services::CODEMODE, "run") => Ok(code_result()),
+            (services::COMPUTE, "list") => self.compute_list(),
+            (services::COMPUTE, "get_session_compute") => self.get_session_compute(input),
+            (services::COMPUTE, "invoke_tool") => self.compute_invoke(input),
             ("service.custom", "invoke_tool") => Ok(external_result()),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn compute_list(&self) -> Result<Value, HostError> {
+        match self.compute_mode {
+            ComputeMode::Ready => encode(&ListComputeProvidersRes {
+                providers: self
+                    .providers
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone(),
+                policy: self
+                    .policy
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone(),
+            }),
+            ComputeMode::UnavailableError => Err(HostError::new(
+                "compute_unavailable",
+                "no eligible compute provider is available",
+            )),
+            ComputeMode::MissingService => Err(HostError::new(
+                "service_not_found",
+                "service 'service.compute' not found",
+            )),
+        }
+    }
+
+    fn get_session_compute(&self, input: Value) -> Result<Value, HostError> {
+        match self.compute_mode {
+            ComputeMode::Ready => {
+                let req: SessionComputeReq = decode(input)?;
+                let response = self
+                    .session_compute
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&req.session_id)
+                    .cloned()
+                    .unwrap_or_else(|| SessionComputeRes {
+                        session_id: req.session_id,
+                        override_provider_id: None,
+                        pin: None,
+                    });
+                encode(&response)
+            }
+            ComputeMode::UnavailableError => Err(HostError::new(
+                "compute_unavailable",
+                "no eligible compute provider is available",
+            )),
+            ComputeMode::MissingService => Err(HostError::new(
+                "service_not_found",
+                "service 'service.compute' not found",
+            )),
+        }
+    }
+
+    fn compute_invoke(&self, input: Value) -> Result<Value, HostError> {
+        match self.compute_mode {
+            ComputeMode::UnavailableError => {
+                return Err(HostError::new(
+                    "compute_unavailable",
+                    "no eligible compute provider is available",
+                ));
+            }
+            ComputeMode::MissingService => {
+                return Err(HostError::new(
+                    "service_not_found",
+                    "service 'service.compute' not found",
+                ));
+            }
+            ComputeMode::Ready => {}
+        }
+        let req: InvokeToolReq = decode(input)?;
+        if req.tool_name == "read_file"
+            && req.arguments.get("path").and_then(Value::as_str) == Some("missing.rs")
+        {
+            return Err(HostError::new("file_not_found", "file not found: missing.rs"));
+        }
+        let output = if req.tool_name == "run_command" {
+            let cmd = req
+                .arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            format!("ran: {cmd}")
+        } else {
+            format!("compute:{}", req.tool_name)
+        };
+        encode(&InvokeToolRes {
+            ok: true,
+            summary: format!("{} ok", req.tool_name),
+            output,
+            file_path: req
+                .arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            additions: 0,
+            deletions: 0,
+            backend_used: Some("compute".to_owned()),
+            exit_code: None,
+        })
     }
 
     fn get(&self, input: Value) -> Result<Value, HostError> {
@@ -140,176 +245,11 @@ impl FakeHost {
         encode(&KvListRes { entries })
     }
 
-    fn session_project(&self, input: Value) -> Result<Value, HostError> {
-        let request: GetSessionProjectReq = decode(input)?;
-        encode(&SessionProjectRes {
-            session_id: request.session_id,
-            project: self.project.clone(),
-        })
-    }
-
-    fn fs_ready(&self) -> Result<(), HostError> {
-        if self.fs {
-            Ok(())
-        } else {
-            Err(HostError::new(
-                "service_not_found",
-                "service 'service.fs_local' not found",
-            ))
-        }
-    }
-
-    fn fs_read(&self, input: Value) -> Result<Value, HostError> {
-        self.fs_ready()?;
-        let request: LocalFsReadReq = decode(input)?;
-        let content = self.content(&request.path)?;
-        let total_lines = content.lines().count() as u32;
-        encode(&LocalFsReadRes {
-            content: slice_lines(&content, request.start_line, request.end_line),
-            total_lines,
-        })
-    }
-
-    fn fs_write(&self, input: Value) -> Result<Value, HostError> {
-        self.fs_ready()?;
-        let request: LocalFsWriteReq = decode(input)?;
-        self.files
+    fn calls(&self) -> Vec<String> {
+        self.calls
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(request.path, request.content);
-        Ok(Value::Null)
-    }
-
-    fn fs_edit(&self, input: Value) -> Result<Value, HostError> {
-        self.fs_ready()?;
-        let request: LocalFsEditReq = decode(input)?;
-        let content = self.content(&request.path)?;
-        let updated = content.replace(&request.old_text, &request.new_text);
-        self.files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(request.path, updated);
-        Ok(Value::Null)
-    }
-
-    fn fs_list(&self, input: Value) -> Result<Value, HostError> {
-        self.fs_ready()?;
-        let request: LocalFsListReq = decode(input)?;
-        let entries = self
-            .files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .iter()
-            .filter(|(path, _)| path.starts_with(&request.path))
-            .map(|(path, content)| LocalFileEntry {
-                path: path.clone(),
-                size_bytes: content.len() as u64,
-                is_dir: false,
-            })
-            .collect();
-        encode(&LocalFsListRes { entries })
-    }
-
-    fn fs_search(&self, input: Value) -> Result<Value, HostError> {
-        self.fs_ready()?;
-        let request: LocalFsSearchReq = decode(input)?;
-        let needle = request.query.to_lowercase();
-        let mut hits = Vec::new();
-        for (path, content) in self
-            .files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .iter()
-        {
-            if !request.path.is_empty() && !path.starts_with(&request.path) {
-                continue;
-            }
-            for (index, line) in content.lines().enumerate() {
-                if line.to_lowercase().contains(&needle) {
-                    hits.push(SearchHit {
-                        path: path.clone(),
-                        line_no: index as u32 + 1,
-                        line: line.to_owned(),
-                    });
-                }
-            }
-        }
-        encode(&LocalFsSearchRes { hits })
-    }
-
-    fn shell_run(&self, input: Value) -> Result<Value, HostError> {
-        if !self.shell {
-            return Err(HostError::new(
-                "service_not_found",
-                "service 'service.shell_local' not found",
-            ));
-        }
-        let request: ShellRunReq = decode(input)?;
-        encode(&ShellRunRes {
-            stdout: format!("ran: {}", request.command),
-            stderr: String::new(),
-            exit_code: 0,
-        })
-    }
-
-    fn vfs_read(&self, input: Value) -> Result<Value, HostError> {
-        let request: ReadFileReq = decode(input)?;
-        encode(&ReadFileRes {
-            content: self
-                .files
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .get(&request.path)
-                .cloned(),
-        })
-    }
-
-    fn vfs_write(&self, input: Value) -> Result<Value, HostError> {
-        let request: WriteFileReq = decode(input)?;
-        self.files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(request.path, request.content);
-        Ok(Value::Null)
-    }
-
-    fn vfs_list(&self, input: Value) -> Result<Value, HostError> {
-        let request: ListFilesReq = decode(input)?;
-        let files = self
-            .files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .keys()
-            .filter(|path| path.starts_with(&request.prefix))
-            .cloned()
-            .collect();
-        encode(&ListFilesRes { files })
-    }
-
-    fn vfs_snapshot(&self, _input: Value) -> Result<Value, HostError> {
-        let files = self
-            .files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        encode(&SnapshotRes { files })
-    }
-
-    fn content(&self, path: &str) -> Result<String, HostError> {
-        self.files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(path)
-            .cloned()
-            .ok_or_else(|| HostError::new("file_not_found", format!("missing {path}")))
-    }
-
-    fn file(&self, path: &str) -> Option<String> {
-        self.files
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(path)
-            .cloned()
+            .clone()
     }
 
     fn emitted(&self) -> Vec<String> {
@@ -327,6 +267,10 @@ impl Host for FakeHost {
         method: &'a str,
         input: Value,
     ) -> HostFuture<'a, Result<Value, HostError>> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(format!("{service}.{method}"));
         let result = self.handle(service, method, input);
         Box::pin(async move { result })
     }
@@ -340,25 +284,25 @@ impl Host for FakeHost {
     }
 }
 
-fn project() -> ProjectInfo {
-    ProjectInfo {
-        id: "p1".to_owned(),
-        name: "demo".to_owned(),
-        root_path: "/proj".to_owned(),
-        git_branch: Some("main".to_owned()),
-        changed_count: 0,
+fn provider(
+    id: &str,
+    tier: ComputeTier,
+    admission: ProviderAdmission,
+    capabilities: Vec<ComputeCapability>,
+) -> ComputeProvider {
+    ComputeProvider {
+        id: id.to_owned(),
+        plugin_id: format!("plugin.{id}"),
+        service: format!("service.compute.{id}"),
+        label: id.to_owned(),
+        description: id.to_owned(),
+        tier,
+        priority: 10,
+        admission,
+        capabilities,
+        compatible_targets: Vec::new(),
+        status_detail: None,
     }
-}
-
-fn code_result() -> Value {
-    json!({
-        "stdout": "code-ok",
-        "stderr": "",
-        "exit_code": 0,
-        "files_modified": [],
-        "files_deleted": [],
-        "backend_used": "isolate"
-    })
 }
 
 fn external_result() -> Value {
@@ -400,6 +344,13 @@ fn list_defs(host: &FakeHost) -> ListToolsRes {
     decode(call(host, "list_defs", Value::Null).unwrap()).unwrap()
 }
 
+fn list_defs_for(host: &FakeHost, session_id: &str) -> ListToolsRes {
+    let req = ListToolsReq {
+        session_id: Some(session_id.to_owned()),
+    };
+    decode(call(host, "list_defs", encode(&req).unwrap()).unwrap()).unwrap()
+}
+
 fn register(host: &FakeHost, plugin_id: &str, name: &str, service: &str) {
     let request = RegisterToolReq {
         plugin_id: plugin_id.to_owned(),
@@ -424,9 +375,9 @@ fn manifest_is_stable() {
 }
 
 #[test]
-fn list_defs_exposes_builtin_coding_tools() {
+fn list_defs_exposes_builtin_coding_tools_without_calling_ensure() {
     let host = FakeHost::new();
-    let response = list_defs(&host);
+    let response = list_defs_for(&host, "s1");
     let names: Vec<&str> = response
         .tools
         .iter()
@@ -443,143 +394,159 @@ fn list_defs_exposes_builtin_coding_tools() {
     ] {
         assert!(names.contains(&expected), "missing {expected}");
     }
+    let calls = host.calls();
+    assert!(!calls.iter().any(|entry| entry.contains("ensure")));
+    assert!(calls.contains(&"service.compute.list".to_owned()));
+    assert!(calls.contains(&"service.compute.get_session_compute".to_owned()));
 }
 
 #[test]
-fn read_file_prefers_local_project() {
+fn list_defs_uses_only_session_bound_provider_capabilities() {
     let host = FakeHost::new();
-    let response = invoke(&host, "read_file", json!({"path": "src/lib.rs"}));
-    assert!(response.ok);
-    assert_eq!(response.output, "alpha\nbeta");
-    assert_eq!(response.file_path.as_deref(), Some("src/lib.rs"));
+    host.set_providers(vec![
+        provider(
+            "files-only",
+            ComputeTier::Isolate,
+            ProviderAdmission::Open,
+            vec![ComputeCapability::WorkspaceFiles],
+        ),
+        provider(
+            "full-container",
+            ComputeTier::Container,
+            ProviderAdmission::Open,
+            vec![
+                ComputeCapability::WorkspaceFiles,
+                ComputeCapability::Shell,
+                ComputeCapability::CodeExec,
+            ],
+        ),
+    ]);
+    host.set_session_compute(
+        "s-pinned",
+        SessionComputeRes {
+            session_id: "s-pinned".to_owned(),
+            override_provider_id: None,
+            pin: Some(ComputePin {
+                session_id: "s-pinned".to_owned(),
+                state: PinState::Active {
+                    provider_id: "files-only".to_owned(),
+                    service: "service.compute.files-only".to_owned(),
+                    tier: ComputeTier::Isolate,
+                    generation: Some("g1".to_owned()),
+                },
+                pinned_at_ms: 1,
+            }),
+        },
+    );
+    let names: Vec<String> = list_defs_for(&host, "s-pinned")
+        .tools
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    assert!(names.contains(&"read_file".to_owned()));
+    assert!(!names.contains(&"run_command".to_owned()));
+    assert!(!names.contains(&"code_exec".to_owned()));
 }
 
 #[test]
-fn read_file_supports_line_ranges() {
+fn list_defs_respects_session_override_without_unioning_other_providers() {
     let host = FakeHost::new();
-    let response = invoke(
-        &host,
-        "read_file",
-        json!({"path": "src/lib.rs", "start_line": 2, "end_line": 2}),
+    host.set_providers(vec![
+        provider(
+            "shell-only",
+            ComputeTier::Container,
+            ProviderAdmission::Open,
+            vec![ComputeCapability::Shell],
+        ),
+        provider(
+            "files-only",
+            ComputeTier::Container,
+            ProviderAdmission::Open,
+            vec![ComputeCapability::WorkspaceFiles],
+        ),
+    ]);
+    host.set_session_compute(
+        "s-override",
+        SessionComputeRes {
+            session_id: "s-override".to_owned(),
+            override_provider_id: Some("shell-only".to_owned()),
+            pin: None,
+        },
     );
-    assert_eq!(response.output, "beta");
+    let names: Vec<String> = list_defs_for(&host, "s-override")
+        .tools
+        .into_iter()
+        .map(|tool| tool.name)
+        .collect();
+    assert_eq!(names, vec!["run_command".to_owned()]);
 }
 
 #[test]
-fn read_file_falls_back_to_workspace() {
-    let host = FakeHost::without_project();
-    let response = invoke(&host, "read_file", json!({"path": "docs/readme.md"}));
-    assert!(response.ok);
-    assert_eq!(response.output, "beta docs");
+fn list_defs_omits_builtins_when_compute_unavailable_but_keeps_host_tools() {
+    let host = FakeHost::with_compute_mode(ComputeMode::MissingService);
+    register(&host, "plugin.custom", "custom_tool", "service.custom");
+    let names = tool_names(&host);
+    assert_eq!(names, vec!["custom_tool".to_owned()]);
 }
 
 #[test]
-fn read_file_falls_back_when_local_fs_is_absent() {
-    let host = FakeHost::without_fs();
-    let response = invoke(&host, "read_file", json!({"path": "src/lib.rs"}));
-    assert!(response.ok);
-    assert_eq!(response.output, "alpha\nbeta");
-}
-
-#[test]
-fn write_file_updates_local_project() {
+fn all_builtins_route_through_service_compute_with_zero_local_bypass() {
     let host = FakeHost::new();
-    let response = invoke(
-        &host,
-        "write_file",
-        json!({"path": "src/new.rs", "content": "fn main() {}"}),
+    for (tool, args) in [
+        ("read_file", json!({"path": "src/lib.rs"})),
+        ("write_file", json!({"path": "src/new.rs", "content": "hi"})),
+        (
+            "edit_file",
+            json!({"path": "src/lib.rs", "old_text": "a", "new_text": "b"}),
+        ),
+        ("list_files", json!({"path": "src"})),
+        ("search_files", json!({"query": "alpha"})),
+        ("run_command", json!({"command": "echo hi"})),
+        ("code_exec", json!({"code": "print(1)"})),
+    ] {
+        let response = invoke(&host, tool, args);
+        assert!(response.ok, "tool {tool} failed: {}", response.output);
+    }
+    let calls = host.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|entry| entry.as_str() == "service.compute.invoke_tool")
+            .count(),
+        7
     );
-    assert!(response.ok);
-    assert_eq!(host.file("src/new.rs").as_deref(), Some("fn main() {}"));
+    for forbidden in [
+        services::FS_LOCAL,
+        services::SHELL_LOCAL,
+        services::WORKSPACE,
+        services::CODEMODE,
+    ] {
+        assert!(
+            !calls.iter().any(|entry| entry.starts_with(forbidden)),
+            "unexpected direct call to {forbidden}"
+        );
+    }
 }
 
 #[test]
-fn edit_file_returns_diff_counts() {
-    let host = FakeHost::new();
-    let response = invoke(
-        &host,
-        "edit_file",
-        json!({"path": "src/lib.rs", "old_text": "alpha", "new_text": "gamma"}),
-    );
-    assert!(response.ok);
-    assert_eq!(response.additions, 1);
-    assert_eq!(response.deletions, 1);
-}
-
-#[test]
-fn edit_file_edits_workspace_when_project_is_absent() {
-    let host = FakeHost::without_project();
-    let response = invoke(
-        &host,
-        "edit_file",
-        json!({"path": "docs/readme.md", "old_text": "docs", "new_text": "notes"}),
-    );
-    assert!(response.ok);
-    assert_eq!(host.file("docs/readme.md").as_deref(), Some("beta notes"));
-}
-
-#[test]
-fn edit_file_reports_missing_snippet() {
-    let host = FakeHost::without_project();
-    let response = invoke(
-        &host,
-        "edit_file",
-        json!({"path": "docs/readme.md", "old_text": "absent", "new_text": "x"}),
-    );
-    assert!(!response.ok);
-    assert!(response.output.contains("not found"));
-}
-
-#[test]
-fn list_and_search_use_local_project() {
-    let host = FakeHost::new();
-    let listing = invoke(&host, "list_files", json!({"path": "src"}));
-    assert!(listing.ok);
-    assert!(listing.output.contains("src/lib.rs"));
-    let search = invoke(&host, "search_files", json!({"query": "BETA"}));
-    assert!(search.ok);
-    assert!(search.output.contains("docs/readme.md:1"));
-}
-
-#[test]
-fn search_scans_workspace_snapshot() {
-    let host = FakeHost::without_project();
-    let response = invoke(
-        &host,
-        "search_files",
-        json!({"query": "alpha", "path": "src"}),
-    );
-    assert!(response.ok);
-    assert!(response.output.contains("src/lib.rs:1"));
-}
-
-#[test]
-fn run_command_uses_local_shell() {
-    let host = FakeHost::new();
-    let response = invoke(&host, "run_command", json!({"command": "cargo test"}));
-    assert!(response.ok);
-    assert_eq!(response.output, "ran: cargo test");
-}
-
-#[test]
-fn run_command_falls_back_to_codemode() {
-    let host = FakeHost::without_shell();
-    let response = invoke(
-        &host,
-        "run_command",
-        json!({"command": "cargo test", "backend": "container", "timeout_ms": 240_000}),
-    );
-    assert!(response.ok);
-    assert_eq!(response.output, "code-ok");
-    assert_eq!(response.backend_used.as_deref(), Some("isolate"));
-}
-
-#[test]
-fn code_exec_delegates_to_codemode() {
-    let host = FakeHost::without_project();
-    let response = invoke(&host, "code_exec", json!({"code": "print(1)"}));
-    assert!(response.ok);
-    assert_eq!(response.output, "code-ok");
+fn invoke_fails_closed_when_compute_unavailable_with_zero_local_calls() {
+    for mode in [ComputeMode::UnavailableError, ComputeMode::MissingService] {
+        let host = FakeHost::with_compute_mode(mode);
+        let response = invoke(&host, "read_file", json!({"path": "src/lib.rs"}));
+        assert!(!response.ok);
+        assert!(
+            response.output.contains("compute_unavailable"),
+            "unexpected output: {}",
+            response.output
+        );
+        let calls = host.calls();
+        assert!(!calls.iter().any(|entry| entry.starts_with(services::FS_LOCAL)));
+        assert!(
+            !calls
+                .iter()
+                .any(|entry| entry.starts_with(services::SHELL_LOCAL))
+        );
+    }
 }
 
 #[test]
@@ -591,14 +558,6 @@ fn invoke_failure_is_returned_as_data() {
     let unknown = invoke(&host, "missing_tool", json!({}));
     assert!(!unknown.ok);
     assert!(unknown.output.contains("not registered"));
-}
-
-#[test]
-fn invalid_arguments_return_failure() {
-    let host = FakeHost::new();
-    let response = invoke(&host, "read_file", json!({"wrong": true}));
-    assert!(!response.ok);
-    assert!(response.output.contains("invalid tool arguments"));
 }
 
 #[test]
