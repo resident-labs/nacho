@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 
 use nacho_contracts::services;
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, RegisterToolReq};
+use nacho_contracts::tools::{
+    GetSessionToolModeReq, InvokeToolReq, InvokeToolRes, ListToolsRes, RegisterToolReq,
+    SessionToolModeRes, SetSessionToolModeReq, ToolMode,
+};
 use nacho_contracts::topics;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,16 +24,29 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
-        "list_defs" => list_defs(host).await,
+        "list_defs" => list_defs(host, input).await,
         "register_tool" => register_tool(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
         "set_disabled_builtins" => set_disabled_builtins(host, decode(input)?).await,
+        "set_session_tool_mode" => set_session_tool_mode(host, decode(input)?).await,
+        "get_session_tool_mode" => get_session_tool_mode(host, decode(input)?).await,
         "invoke" => invoke(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
 }
 
-async fn list_defs<H: Host>(host: &H) -> Result<Value, HostError> {
+#[derive(Debug, Default, Deserialize)]
+struct ListDefsInput {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+async fn list_defs<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let session_id = if input.is_null() {
+        None
+    } else {
+        decode::<ListDefsInput>(input)?.session_id
+    };
     let mut tools = builtin::definitions();
     if !has_shell_service(host).await {
         tools.retain(|tool| tool.name != builtin::RUN_COMMAND);
@@ -44,6 +60,12 @@ async fn list_defs<H: Host>(host: &H) -> Result<Value, HostError> {
     for stored in registered {
         if names.insert(stored.def.name.clone()) {
             tools.push(stored.def);
+        }
+    }
+    if let Some(session_id) = session_id.as_deref() {
+        let mode = store::session_tool_mode(host, session_id).await;
+        if mode != ToolMode::All {
+            tools.retain(|tool| mode.allows_tool(&tool.name));
         }
     }
     encode(&ListToolsRes { tools })
@@ -104,6 +126,36 @@ async fn set_disabled_builtins<H: Host>(
     }
     store::set_disabled_builtins(host, &request.names).await?;
     Ok(Value::Null)
+}
+
+async fn set_session_tool_mode<H: Host>(
+    host: &H,
+    request: SetSessionToolModeReq,
+) -> Result<Value, HostError> {
+    let session_id = request.session_id.trim();
+    if session_id.is_empty() {
+        return Err(HostError::new("invalid_input", "session_id is required"));
+    }
+    store::set_session_tool_mode(host, session_id, request.mode).await?;
+    encode(&SessionToolModeRes {
+        session_id: session_id.to_owned(),
+        mode: request.mode,
+    })
+}
+
+async fn get_session_tool_mode<H: Host>(
+    host: &H,
+    request: GetSessionToolModeReq,
+) -> Result<Value, HostError> {
+    let session_id = request.session_id.trim();
+    if session_id.is_empty() {
+        return Err(HostError::new("invalid_input", "session_id is required"));
+    }
+    let mode = store::session_tool_mode(host, session_id).await;
+    encode(&SessionToolModeRes {
+        session_id: session_id.to_owned(),
+        mode,
+    })
 }
 
 #[derive(Debug, Deserialize)]
