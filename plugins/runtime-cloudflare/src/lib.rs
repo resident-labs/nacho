@@ -35,5 +35,6 @@ mod tests;
 pub use native::RuntimeCloudflareNativePlugin;
 #[cfg(feature = "native")]
 pub use stream_exec::{
-    HostStreamCommand, SandboxExecStream, SandboxStreamEvent, StreamExecOpenReq, StreamExecStart,
+    ExportFileReq, ExportFileRes, HostStreamCommand, SandboxExecStream, SandboxStreamEvent,
+    StreamExecOpenReq, StreamExecStart,
 };

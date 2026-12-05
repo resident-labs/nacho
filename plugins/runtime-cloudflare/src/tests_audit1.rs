@@ -1,5 +1,5 @@
 use super::*;
-use crate::stream_exec::ws_exec_url;
+use crate::stream_exec::{ExportFileReq, export_file_via_host, ws_exec_url};
 
 fn project_json(id: &str, root: &str) -> Value {
     json!({
@@ -139,13 +139,19 @@ fn hydration_never_sends_remote_url_or_reads_git_origin() {
 }
 
 #[test]
-fn sandbox_read_file_rejects_invalid_path_and_sleeping_container() {
+fn export_file_rejects_invalid_path_and_sleeping_container() {
     let host = with_config();
-    let bad = dispatch(
+    let cfg = config();
+    let bad = block_on(export_file_via_host(
         &host,
-        "sandbox_read_file",
-        json!({ "session_id": "s1", "path": "../secret", "max_bytes": 1024 }),
-    )
+        &cfg,
+        &ExportFileReq {
+            session_id: "s1".to_owned(),
+            path: "../secret".to_owned(),
+            max_bytes: 1024,
+            expected_generation: None,
+        },
+    ))
     .expect_err("traversal");
     assert_eq!(bad.code, "invalid_path");
     assert!(host.http_requests().is_empty());
@@ -158,18 +164,24 @@ fn sandbox_read_file_rejects_invalid_path_and_sleeping_container() {
             "message": "Sandbox container is not awake"
         }).to_string()
     }));
-    let sleeping = dispatch(
+    let sleeping = block_on(export_file_via_host(
         &host,
-        "sandbox_read_file",
-        json!({ "session_id": "s1", "path": "out/img.png", "max_bytes": 1024 }),
-    )
+        &cfg,
+        &ExportFileReq {
+            session_id: "s1".to_owned(),
+            path: "out/img.png".to_owned(),
+            max_bytes: 1024,
+            expected_generation: None,
+        },
+    ))
     .expect_err("sleeping");
     assert_eq!(sleeping.code, "sandbox_unavailable");
 }
 
 #[test]
-fn sandbox_read_file_checks_generation_and_returns_bytes() {
+fn export_file_checks_generation_and_returns_bytes() {
     let host = with_config();
+    let cfg = config();
     {
         let mut http = host.http_responses.lock().unwrap();
         http.push_back(json!({
@@ -191,33 +203,33 @@ fn sandbox_read_file_checks_generation_and_returns_bytes() {
         }));
     }
 
-    let stale = dispatch(
+    let stale = block_on(export_file_via_host(
         &host,
-        "sandbox_read_file",
-        json!({
-            "session_id": "s1",
-            "path": "out/img.png",
-            "max_bytes": 1024,
-            "expected_generation": "2"
-        }),
-    )
+        &cfg,
+        &ExportFileReq {
+            session_id: "s1".to_owned(),
+            path: "out/img.png".to_owned(),
+            max_bytes: 1024,
+            expected_generation: Some("2".to_owned()),
+        },
+    ))
     .expect_err("stale gen");
     assert_eq!(stale.code, "sandbox_generation_changed");
 
-    let ok = dispatch(
+    let ok = block_on(export_file_via_host(
         &host,
-        "sandbox_read_file",
-        json!({
-            "session_id": "s1",
-            "path": "out/img.png",
-            "max_bytes": 1024,
-            "expected_generation": "3"
-        }),
-    )
+        &cfg,
+        &ExportFileReq {
+            session_id: "s1".to_owned(),
+            path: "out/img.png".to_owned(),
+            max_bytes: 1024,
+            expected_generation: Some("3".to_owned()),
+        },
+    ))
     .expect("read ok");
-    assert_eq!(ok["bytes_base64"], "aGVsbG8=");
-    assert_eq!(ok["size_bytes"], 5);
-    assert_eq!(ok["generation"], "3");
+    assert_eq!(ok.bytes_base64, "aGVsbG8=");
+    assert_eq!(ok.size_bytes, 5);
+    assert_eq!(ok.generation.as_deref(), Some("3"));
 }
 
 #[test]

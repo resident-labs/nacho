@@ -10,7 +10,9 @@ use crate::cache::RemoteCache;
 use crate::host::{Host, HostError, HostFuture};
 use crate::login_proc::LoginManager;
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
-use crate::stream_exec::{self, SandboxExecStream, StreamExecOpenReq};
+use crate::stream_exec::{
+    self, ExportFileReq, ExportFileRes, SandboxExecStream, StreamExecOpenReq,
+};
 
 pub struct RuntimeCloudflareNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -47,6 +49,18 @@ impl RuntimeCloudflareNativePlugin {
         let ws_url = stream_exec::ws_exec_url(&config.worker_url, &req.session_id)
             .map_err(kernel_error)?;
         stream_exec::open_stream_direct(&ws_url, config.api_token.as_deref(), req)
+            .await
+            .map_err(kernel_error)
+    }
+
+    pub async fn export_workspace_file(
+        &self,
+        req: &ExportFileReq,
+    ) -> Result<ExportFileRes, KernelError> {
+        let ctx = self.context()?;
+        let host = ContextHost::new(ctx);
+        let config = api::load_config(&host).await.map_err(kernel_error)?;
+        stream_exec::export_file_via_host(&host, &config, req)
             .await
             .map_err(kernel_error)
     }
