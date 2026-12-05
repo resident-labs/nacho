@@ -1,13 +1,18 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use crate::{container_cf, exec_cf, http_cf, kernel_control_cf, storage_do, stream_cf};
+use crate::{
+    compute_cf_container, compute_cf_isolate, container_cf, http_cf, kernel_control_cf, storage_do,
+    stream_cf,
+};
 
 use llm::LlmNativePlugin;
 use nacho_accounts::AccountsNativePlugin;
 use nacho_codemode::CodeModeNativePlugin;
 use nacho_commands::CommandsNativePlugin;
+use nacho_compute_registry::ComputeRegistryNativePlugin;
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
+use nacho_contracts::compute::ComputePoolPolicy;
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::services;
 use nacho_contracts::session::GetEventsReq;
@@ -42,7 +47,8 @@ use worker::{
     durable_object, event, Context as WorkerContext, DurableObject, Env, Request, Response, State,
 };
 
-pub use exec_cf::CfExecRouterPlugin;
+pub use compute_cf_container::ComputeCfContainerPlugin;
+pub use compute_cf_isolate::ComputeCfIsolatePlugin;
 pub use http_cf::CfHttpPlugin;
 pub use storage_do::DoSqliteStoragePlugin;
 use stream_cf::{CfStreamBridgePlugin, StreamHub, sse_frame};
@@ -105,12 +111,21 @@ fn json_response<T: Serialize>(value: &T, status: u16) -> Result<Response, Kerne
 }
 
 fn error_response(error: &KernelError) -> worker::Result<Response> {
-    let status = match error {
-        KernelError::ServiceNotFound(_) | KernelError::PluginNotFound(_) => 404,
-        _ => 500,
+    let (status, body) = match error {
+        KernelError::ServiceNotFound(_) | KernelError::PluginNotFound(_) => (
+            404,
+            json!({ "code": "not_found", "error": error.to_string() }),
+        ),
+        KernelError::Plugin { code, message } => {
+            let status = if code == "unknown_method" { 404 } else { 500 };
+            (status, json!({ "code": code, "error": message }))
+        }
+        _ => (
+            500,
+            json!({ "code": "internal", "error": error.to_string() }),
+        ),
     };
-    Response::from_json(&json!({ "error": error.to_string() }))
-        .map(|response| response.with_status(status))
+    Response::from_json(&body).map(|response| response.with_status(status))
 }
 
 fn payload_response(payload: Payload) -> Result<Response, KernelError> {
@@ -144,6 +159,16 @@ fn split_service_path(path: &str) -> Option<(&str, &str)> {
     Some((service, method))
 }
 
+fn split_compute_path(path: &str) -> Option<(&str, &str, &str)> {
+    let rest = path.strip_prefix("/compute/sessions/")?;
+    let (session, tail) = rest.split_once('/')?;
+    let (kind, method) = tail.split_once('/')?;
+    if session.is_empty() || kind.is_empty() || method.is_empty() || method.contains('/') {
+        return None;
+    }
+    Some((session, kind, method))
+}
+
 fn is_ui_path(path: &str) -> bool {
     matches!(path, "/ui" | "/ui/action")
 }
@@ -151,6 +176,9 @@ fn is_ui_path(path: &str) -> bool {
 fn object_name(path: &str) -> Option<&str> {
     if is_ui_path(path) {
         return Some(UI_OBJECT);
+    }
+    if let Some((session_id, "isolate", _)) = split_compute_path(path) {
+        return Some(session_id);
     }
     split_session_path(path).map(|(session_id, _)| session_id)
 }
@@ -183,12 +211,44 @@ async fn read_json<T: DeserializeOwned>(req: &mut Request) -> Result<T, KernelEr
     serde_json::from_str(&text).map_err(json_failure)
 }
 
+async fn compute_payload(session_id: &str, req: &mut Request) -> Result<Payload, KernelError> {
+    let text = req.text().await.map_err(worker_failure)?;
+    let mut value = if text.trim().is_empty() {
+        json!({ "session_id": session_id })
+    } else {
+        serde_json::from_str(&text).map_err(json_failure)?
+    };
+    if let Some(obj) = value.as_object_mut() {
+        obj.entry("session_id".to_owned())
+            .or_insert_with(|| Value::String(session_id.to_owned()));
+    }
+    Payload::json(&value)
+}
+
+async fn dispatch_container_http(
+    env: &Env,
+    session_id: &str,
+    method: &str,
+    req: &mut Request,
+) -> Result<Response, KernelError> {
+    let input = compute_payload(session_id, req).await?;
+    let hub = StreamHub::default();
+    let out = compute_cf_container::dispatch_method(env, &hub, None, method, input).await?;
+    payload_response(out)
+}
+
 #[event(fetch)]
-async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Response> {
+async fn fetch(mut req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Response> {
     if let Some(denied) = check_auth(&req, &env) {
         return denied;
     }
     let path = req.path();
+    if let Some((session_id, "container", method)) = split_compute_path(&path) {
+        return match dispatch_container_http(&env, session_id, method, &mut req).await {
+            Ok(response) => Ok(response),
+            Err(error) => error_response(&error),
+        };
+    }
     let Some(name) = object_name(&path) else {
         return not_found_response();
     };
@@ -200,12 +260,40 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
 #[durable_object]
 pub struct NachoSessionDo {
     kernel: RefCell<Option<Kernel>>,
+    isolate_kernel: RefCell<Option<Kernel>>,
     hub: StreamHub,
     state: State,
     env: Env,
 }
 
 impl NachoSessionDo {
+    async fn boot_isolate_kernel(&self) -> Result<Kernel, KernelError> {
+        let kernel = Kernel::new();
+        let storage = DoSqliteStoragePlugin::new(self.state.storage().sql(), self.hub.clone());
+        let plugins: Vec<Arc<dyn PluginInstance>> = vec![
+            Arc::new(storage),
+            Arc::new(ComputeRegistryNativePlugin::new()),
+            Arc::new(ComputeCfIsolatePlugin::new(self.env.clone())),
+            Arc::new(CodeModeNativePlugin::new()),
+        ];
+        for plugin in plugins {
+            kernel.register_plugin(plugin, Payload::empty()).await?;
+        }
+        Ok(kernel)
+    }
+
+    async fn isolate_kernel(&self) -> Result<Kernel, KernelError> {
+        if let Some(kernel) = self.kernel.borrow().clone() {
+            return Ok(kernel);
+        }
+        if let Some(kernel) = self.isolate_kernel.borrow().clone() {
+            return Ok(kernel);
+        }
+        let kernel = self.boot_isolate_kernel().await?;
+        *self.isolate_kernel.borrow_mut() = Some(kernel.clone());
+        Ok(kernel)
+    }
+
     async fn boot_kernel(&self) -> Result<Kernel, KernelError> {
         let kernel = Kernel::new();
         let storage = DoSqliteStoragePlugin::new(self.state.storage().sql(), self.hub.clone());
@@ -213,7 +301,12 @@ impl NachoSessionDo {
         let plugins: Vec<Arc<dyn PluginInstance>> = vec![
             Arc::new(storage),
             Arc::new(CfHttpPlugin::default()),
-            Arc::new(CfExecRouterPlugin::new(self.env.clone(), self.hub.clone())),
+            Arc::new(ComputeRegistryNativePlugin::new()),
+            Arc::new(ComputeCfIsolatePlugin::new(self.env.clone())),
+            Arc::new(ComputeCfContainerPlugin::new(
+                self.env.clone(),
+                self.hub.clone(),
+            )),
             Arc::new(bridge),
             Arc::new(kernel_control_cf::CfKernelControlPlugin::new(kernel.clone())),
             Arc::new(SessionLogNativePlugin::new()),
@@ -246,6 +339,13 @@ impl NachoSessionDo {
         for plugin in plugins {
             kernel.register_plugin(plugin, Payload::empty()).await?;
         }
+        let policy = ComputePoolPolicy {
+            isolate_first: true,
+            tiers: Vec::new(),
+        };
+        let _ = kernel
+            .call_service(services::COMPUTE, "configure_pool", Payload::json(&policy)?)
+            .await;
         kernel_control_cf::apply_persisted_disabled(&kernel).await;
         tracing::debug!("cloud kernel booted");
         Ok(kernel)
@@ -452,33 +552,7 @@ impl NachoSessionDo {
         {
             return json_response(&container_changes, 200);
         }
-        let snapshot_req = SnapshotReq {
-            session_id: session_id.to_owned(),
-        };
-        let out = kernel
-            .call_service(
-                services::WORKSPACE,
-                "snapshot",
-                Payload::json(&snapshot_req)?,
-            )
-            .await?;
-        let snap: SnapshotRes = out.parse_json()?;
-        json_response(
-            &json!({
-                "source": "isolate_vfs",
-                "files": snap.files,
-                "deleted_files": [],
-                "status": {
-                    "is_repo": false,
-                    "branch": null,
-                    "files": [],
-                    "total_additions": 0,
-                    "total_deletions": 0
-                },
-                "diffs": {}
-            }),
-            200,
-        )
+        self.isolate_changes(kernel, session_id).await
     }
 
     async fn get_workspace(
@@ -527,8 +601,64 @@ impl NachoSessionDo {
         }
     }
 
+    async fn dispatch_compute_isolate(
+        &self,
+        session_id: &str,
+        method: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let kernel = self.isolate_kernel().await?;
+        if method == "changes" {
+            return self.isolate_changes(&kernel, session_id).await;
+        }
+        let input = compute_payload(session_id, req).await?;
+        let out = kernel
+            .call_service(compute_cf_isolate::SERVICE, method, input)
+            .await?;
+        payload_response(out)
+    }
+
+    async fn isolate_changes(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+    ) -> Result<Response, KernelError> {
+        let snapshot_req = SnapshotReq {
+            session_id: session_id.to_owned(),
+        };
+        let out = kernel
+            .call_service(
+                services::WORKSPACE,
+                "snapshot",
+                Payload::json(&snapshot_req)?,
+            )
+            .await?;
+        let snap: SnapshotRes = out.parse_json()?;
+        json_response(
+            &json!({
+                "source": "isolate_vfs",
+                "files": snap.files,
+                "deleted_files": [],
+                "status": {
+                    "is_repo": false,
+                    "branch": null,
+                    "files": [],
+                    "total_additions": 0,
+                    "total_deletions": 0
+                },
+                "diffs": {}
+            }),
+            200,
+        )
+    }
+
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
+        if let Some((session_id, "isolate", method)) = split_compute_path(&path) {
+            return self
+                .dispatch_compute_isolate(session_id, method, req)
+                .await;
+        }
         if is_ui_path(&path) {
             return self.dispatch_ui(&path, req).await;
         }
@@ -572,6 +702,7 @@ impl DurableObject for NachoSessionDo {
     fn new(state: State, env: Env) -> Self {
         Self {
             kernel: RefCell::new(None),
+            isolate_kernel: RefCell::new(None),
             hub: StreamHub::default(),
             state,
             env,
