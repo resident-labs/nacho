@@ -1,6 +1,7 @@
 use nacho_contracts::llm::ToolDef;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
+use nacho_contracts::tools::ToolMode;
 use serde::{Deserialize, Serialize};
 
 use crate::host::{Host, HostError, call_json, call_void, encode};
@@ -8,6 +9,7 @@ use crate::host::{Host, HostError, call_json, call_void, encode};
 pub(crate) const TOOLS_NS: &str = "tools_ext";
 const CONFIG_NS: &str = "tools_config";
 const DISABLED_KEY: &str = "disabled_builtins";
+const SESSION_MODE_PREFIX: &str = "session_tool_mode:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct StoredTool {
@@ -89,6 +91,49 @@ pub(crate) async fn set_disabled_builtins<H: Host>(
         namespace: CONFIG_NS.to_owned(),
         key: DISABLED_KEY.to_owned(),
         value: encode(&names)?,
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await
+}
+
+fn session_mode_key(session_id: &str) -> String {
+    format!("{SESSION_MODE_PREFIX}{session_id}")
+}
+
+pub(crate) async fn session_tool_mode<H: Host>(host: &H, session_id: &str) -> ToolMode {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return ToolMode::All;
+    }
+    let request = KvGetReq {
+        namespace: CONFIG_NS.to_owned(),
+        key: session_mode_key(trimmed),
+    };
+    let response: Option<KvGetRes> = call_json(host, services::STORAGE, "kv_get", &request)
+        .await
+        .ok();
+    response
+        .and_then(|response| response.value)
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or(ToolMode::All)
+}
+
+pub(crate) async fn set_session_tool_mode<H: Host>(
+    host: &H,
+    session_id: &str,
+    mode: ToolMode,
+) -> Result<(), HostError> {
+    let key = session_mode_key(session_id);
+    if mode == ToolMode::All {
+        let request = KvDeleteReq {
+            namespace: CONFIG_NS.to_owned(),
+            key,
+        };
+        return call_void(host, services::STORAGE, "kv_delete", &request).await;
+    }
+    let request = KvPutReq {
+        namespace: CONFIG_NS.to_owned(),
+        key,
+        value: encode(&mode)?,
     };
     call_void(host, services::STORAGE, "kv_put", &request).await
 }
