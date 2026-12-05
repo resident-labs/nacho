@@ -458,6 +458,7 @@ fn unready_providers_inherits_coordinator_checkpoint_for_workers() {
         supports_vision: None,
         context_window: None,
         prompt_usage: None,
+        external_service: None,
     };
     host.checkpoints
         .lock()

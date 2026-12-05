@@ -25,6 +25,7 @@ pub(crate) async fn clear<H: Host>(host: &H, request: ClearReq) -> Result<ClearR
     checkpoint.messages.clear();
     checkpoint.drop_on_compaction_indices.clear();
     checkpoint.prompt_usage = None;
+    checkpoint.external_service = None;
     store::save(host, &checkpoint).await?;
     store::clear_stream(host, &session_id).await;
     store::clear_cancel(host, &session_id).await;

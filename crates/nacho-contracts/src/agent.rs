@@ -38,6 +38,8 @@ pub struct LoopCheckpoint {
     pub context_window: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_usage: Option<PromptUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_service: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +230,8 @@ pub struct ExternalTurnReq {
     pub images: Vec<crate::llm::ImageAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub fresh: bool,
     pub model_config: ModelConfig,
 }
 
@@ -235,8 +239,4 @@ pub struct ExternalTurnReq {
 pub struct ExternalTurnRes {
     #[serde(default)]
     pub answer: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_code: Option<String>,
 }

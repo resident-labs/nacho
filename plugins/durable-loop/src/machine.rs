@@ -67,6 +67,7 @@ pub(crate) fn new_turn(previous: Option<LoopCheckpoint>, request: &RunTurnReq) -
         supports_vision: request.supports_vision,
         context_window: request.context_window,
         prompt_usage,
+        external_service: None,
     };
     checkpoint.messages.push(ChatMessage {
         role: "user".to_owned(),
@@ -90,6 +91,7 @@ pub(crate) fn denied_turn(
         phase: LoopPhase::Failed {
             error: reason.to_owned(),
         },
+        external_service: None,
         ..previous.unwrap_or_else(|| LoopCheckpoint {
             session_id: session_id.to_owned(),
             turn_id,
@@ -110,6 +112,7 @@ pub(crate) fn denied_turn(
             supports_vision: None,
             context_window: None,
             prompt_usage: None,
+            external_service: None,
         })
     }
 }

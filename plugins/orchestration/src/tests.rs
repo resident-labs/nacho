@@ -454,6 +454,7 @@ fn unready_providers_inherits_caller_checkpoint_for_delegate_and_launch() {
         supports_vision: None,
         context_window: None,
         prompt_usage: None,
+        external_service: None,
     };
     host.checkpoints
         .lock()

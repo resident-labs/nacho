@@ -87,6 +87,7 @@ fn checkpoint(max_steps: u32) -> LoopCheckpoint {
         supports_vision: None,
         context_window: None,
         prompt_usage: None,
+        external_service: None,
     }
 }
 

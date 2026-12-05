@@ -8,7 +8,6 @@ use crate::clear;
 use crate::commands;
 use crate::compact;
 use crate::driver;
-use crate::external;
 use crate::host::{Host, HostError, decode, encode};
 use crate::store;
 
@@ -66,6 +65,12 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
     {
         return Err(HostError::new("empty_steer", "steer message is empty"));
     }
+    if external_turn_running(host, &request.session_id).await? {
+        return Err(HostError::new(
+            "steer_unsupported",
+            "steer is not supported while an external turn is running",
+        ));
+    }
     let queued = store::enqueue_steer(host, &request).await?;
     let payload = json!({
         "session_id": &request.session_id,
@@ -76,11 +81,19 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
     encode(&SteerRes { queued })
 }
 
+async fn external_turn_running<H: Host>(host: &H, session_id: &str) -> Result<bool, HostError> {
+    if !store::status(host, session_id).await?.running {
+        return Ok(false);
+    }
+    Ok(store::load(host, session_id)
+        .await?
+        .is_some_and(|checkpoint| checkpoint.external_service.is_some()))
+}
+
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
     store::cancel(host, &request.session_id).await?;
     let payload = encode(&request)?;
     let _ = host.emit(topics::AGENT_CANCEL_REQUESTED, payload).await;
-    external::cancel(host, &request.session_id).await;
     let payload = json!({
         "session_id": request.session_id,
         "action": "cancel"
