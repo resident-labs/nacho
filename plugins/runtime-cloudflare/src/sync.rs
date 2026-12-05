@@ -648,6 +648,12 @@ async fn apply_pulled_changes<H: Host>(
     root_path: &str,
     payload: RemoteChangesPayload,
 ) -> Result<PullChangesRes, HostError> {
+    if payload.deleted_files.iter().any(|path| is_safe_rel(path)) {
+        return Err(HostError::new(
+            "deletions_unsupported",
+            "Remote deletions cannot be applied safely without a confined host delete primitive",
+        ));
+    }
     let mut applied = Vec::new();
     for (path, content) in payload.files {
         if !is_safe_rel(&path) || destination_has_symlink(root_path, &path) {
@@ -661,23 +667,14 @@ async fn apply_pulled_changes<H: Host>(
         call_void(host, services::FS_LOCAL, "write", &req).await?;
         applied.push(path);
     }
-    let deleted: Vec<String> = payload
-        .deleted_files
-        .into_iter()
-        .filter(|path| is_safe_rel(path) && !destination_has_symlink(root_path, path))
-        .collect();
-    let message = if applied.is_empty() && deleted.is_empty() {
+    let message = if applied.is_empty() {
         Some("Cloud workspace has no changes to pull.".to_owned())
     } else {
-        Some(format!(
-            "Pulled {} modified and {} deleted file(s) from cloud.",
-            applied.len(),
-            deleted.len()
-        ))
+        Some(format!("Pulled {} modified file(s) from cloud.", applied.len()))
     };
     Ok(PullChangesRes {
         applied_files: applied,
-        deleted_files: deleted,
+        deleted_files: Vec::new(),
         message,
     })
 }

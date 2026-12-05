@@ -191,6 +191,7 @@ pub async fn hydrate(
     State(state): State<AppState>,
     Json(req): Json<HydrateReq>,
 ) -> Result<(StatusCode, Json<HydrateRes>), (StatusCode, String)> {
+    let _ws_guard = state.workspace_lock.write().await;
     let target_root = resolve_target_root(&state.workspace_dir, req.target_path.as_deref())?;
     if req.mode == HydrateMode::Fetch {
         return hydrate_fetch(&state, &target_root, &req).await;
@@ -357,6 +358,7 @@ pub async fn sync(
     State(state): State<AppState>,
     Json(req): Json<SyncReq>,
 ) -> Result<Json<HydrateRes>, (StatusCode, String)> {
+    let _ws_guard = state.workspace_lock.write().await;
     fs::create_dir_all(&state.workspace_dir).map_err(internal_err)?;
     let (written, deleted) = apply_overlay(&state.workspace_dir, &req.files, &req.deleted_files)
         .map_err(internal_err)?;
@@ -374,6 +376,7 @@ pub async fn sync(
 }
 
 pub async fn reset(State(state): State<AppState>) -> Result<Json<HydrateRes>, (StatusCode, String)> {
+    let _ws_guard = state.workspace_lock.write().await;
     clear_workspace_confined(&state.workspace_dir)?;
     let mut guard = state.inner.write().await;
     guard.hydrated = false;
@@ -460,7 +463,7 @@ fn clear_workspace(root: &Path) -> std::io::Result<()> {
         }
         let dir_fd = open_dir_nofollow(root)
             .map_err(|(_, msg)| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
-        return clear_dir_fd(&dir_fd);
+        clear_dir_fd(&dir_fd)
     }
     #[cfg(not(unix))]
     {
@@ -480,6 +483,131 @@ fn clear_workspace(root: &Path) -> std::io::Result<()> {
     }
 }
 
+#[cfg(unix)]
+fn write_overlay_file_nofollow(
+    root_fd: &std::os::fd::OwnedFd,
+    rel: &Path,
+    content: &[u8],
+) -> std::io::Result<bool> {
+    use std::ffi::CString;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let Some((leaf, parents)) = parts.split_last() else {
+        return Ok(false);
+    };
+    let mut dir_fd: Option<std::os::fd::OwnedFd> = None;
+    for seg in parents {
+        let parent = dir_fd.as_ref().unwrap_or(root_fd);
+        let next = open_or_create_subdir_nofollow(parent, seg)
+            .map_err(|(_, msg)| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+        dir_fd = Some(next);
+    }
+    let parent_fd = dir_fd.as_ref().unwrap_or(root_fd);
+    let cleaf = CString::new(leaf.as_str())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid filename"))?;
+    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(parent_fd.as_raw_fd(), cleaf.as_ptr(), flags, 0o644) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    let mut file = fs::File::from(owned);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "overlay target is not a regular file",
+        ));
+    }
+    let mut existing = Vec::new();
+    let _ = file.read_to_end(&mut existing);
+    if existing == content {
+        return Ok(false);
+    }
+    file.set_len(0)?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(content)?;
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn delete_overlay_file_nofollow(
+    root_fd: &std::os::fd::OwnedFd,
+    rel: &Path,
+) -> std::io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let Some((leaf, parents)) = parts.split_last() else {
+        return Ok(false);
+    };
+    let mut dir_fd: Option<std::os::fd::OwnedFd> = None;
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    for seg in parents {
+        let parent = dir_fd.as_ref().unwrap_or(root_fd);
+        let cseg = CString::new(seg.as_str())
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid dir"))?;
+        let fd = unsafe { libc::openat(parent.as_raw_fd(), cseg.as_ptr(), dir_flags) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        dir_fd = Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
+    }
+    let parent_fd = dir_fd.as_ref().unwrap_or(root_fd);
+    let cleaf = CString::new(leaf.as_str())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid filename"))?;
+    let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), cleaf.as_ptr(), 0) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOENT) {
+        Ok(false)
+    } else {
+        Err(err)
+    }
+}
+
+#[cfg(unix)]
+fn apply_overlay(
+    root: &Path,
+    files: &BTreeMap<String, String>,
+    deleted_files: &[String],
+) -> std::io::Result<(usize, usize)> {
+    let root_fd = open_dir_nofollow(root)
+        .map_err(|(_, msg)| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+    let mut written = 0;
+    for (raw, content) in files {
+        let Some(rel) = safe_rel_path(raw) else {
+            continue;
+        };
+        if write_overlay_file_nofollow(&root_fd, &rel, content.as_bytes())? {
+            written += 1;
+        }
+    }
+    let mut deleted = 0;
+    for raw in deleted_files {
+        let Some(rel) = safe_rel_path(raw) else {
+            continue;
+        };
+        if delete_overlay_file_nofollow(&root_fd, &rel)? {
+            deleted += 1;
+        }
+    }
+    Ok((written, deleted))
+}
+
+#[cfg(not(unix))]
 fn apply_overlay(
     root: &Path,
     files: &BTreeMap<String, String>,

@@ -473,36 +473,34 @@ impl NachoSessionDo {
         let snap_req = SnapshotReq {
             session_id: session_id.to_owned(),
         };
-        if let Ok(out) = kernel
+        let out = kernel
             .call_service(
                 services::WORKSPACE,
                 "snapshot",
                 Payload::json(&snap_req)?,
             )
-            .await
-            && let Ok(snap) = out.parse_json::<SnapshotRes>()
-        {
-            for path in snap.files.keys() {
-                let del = DeleteFileReq {
-                    session_id: session_id.to_owned(),
-                    path: path.clone(),
-                };
-                let _ = kernel
-                    .call_service(services::WORKSPACE, "delete_file", Payload::json(&del)?)
-                    .await;
-            }
+            .await?;
+        let snap: SnapshotRes = out.parse_json()?;
+        for path in snap.files.keys() {
+            let del = DeleteFileReq {
+                session_id: session_id.to_owned(),
+                path: path.clone(),
+            };
+            kernel
+                .call_service(services::WORKSPACE, "delete_file", Payload::json(&del)?)
+                .await?;
         }
         let empty_hydration = json!({
             "session_id": session_id,
             "hydration": RepoHydration::default(),
         });
-        let _ = kernel
+        kernel
             .call_service(
                 services::WORKSPACE,
                 "set_hydration",
                 Payload::json(&empty_hydration)?,
             )
-            .await;
+            .await?;
         if let Some(resp) = container_cf::reset(&self.env, session_id)
             .await
             .map_err(|err| KernelError::plugin("container_reset", err))?

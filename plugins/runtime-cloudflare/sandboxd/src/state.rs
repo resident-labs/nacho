@@ -19,6 +19,7 @@ pub struct AppState {
     pub persist_dir: PathBuf,
     pub started_at: Instant,
     pub inner: Arc<RwLock<SandboxMeta>>,
+    pub workspace_lock: Arc<RwLock<()>>,
     active_runs: Arc<AtomicUsize>,
     runs_drained: Arc<Notify>,
 }
@@ -51,6 +52,7 @@ impl AppState {
             persist_dir,
             started_at: Instant::now(),
             inner: Arc::new(RwLock::new(SandboxMeta::default())),
+            workspace_lock: Arc::new(RwLock::new(())),
             active_runs: Arc::new(AtomicUsize::new(0)),
             runs_drained: Arc::new(Notify::new()),
         }

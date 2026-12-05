@@ -213,17 +213,14 @@ export class SandboxContainer extends DurableObject {
 
   async alarm() {
     const container = this.ctx.container;
-    if (this.inFlight > 0) {
+    if (this.sleeping || this.inFlight > 0) {
       await this.renewTimeout(container);
       return;
     }
-    if (container && container.running) {
-      await this.snapshotToR2(container);
-      try {
-        await container.destroy();
-      } catch (_) {}
+    const res = await this.drainAndSleep(false);
+    if (!res.ok) {
+      await this.renewTimeout(container);
     }
-    this.hydrated = false;
   }
 
   closeActiveSockets(code, reason) {
@@ -236,6 +233,88 @@ export class SandboxContainer extends DurableObject {
     const deadline = Date.now() + SLEEP_DRAIN_MS;
     while (this.inFlight > 0 && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, SLEEP_POLL_MS));
+    }
+    return this.inFlight === 0;
+  }
+
+  async drainContainerRuns(container) {
+    try {
+      const port = container.getTcpPort(SANDBOX_PORT);
+      const resp = await port.fetch(
+        new Request("http://sandbox.internal/exec/drain", { method: "POST" })
+      );
+      if (!resp.ok) {
+        return false;
+      }
+      const data = await resp.json();
+      return Boolean(data && data.ok === true);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async drainAndSleep(explicitSleep) {
+    if (this.sleeping) {
+      return {
+        ok: false,
+        status: 409,
+        error: "sleep_in_progress",
+        message: "Sandbox sleep is already in progress",
+      };
+    }
+    this.sleeping = true;
+    try {
+      this.closeActiveSockets(1001, "sandbox_sleeping");
+      const inFlightDrained = await this.drainInFlight();
+      const container = this.ctx.container;
+      if (container && container.running) {
+        const execDrained = inFlightDrained && (await this.drainContainerRuns(container));
+        if (!execDrained) {
+          return {
+            ok: false,
+            status: 503,
+            error: "drain_failed",
+            message: explicitSleep
+              ? "Active sandbox runs did not drain cleanly; skipped snapshot"
+              : "Deferred sleep because sandbox runs did not drain cleanly",
+          };
+        }
+        await this.snapshotToR2(container);
+        await container.destroy();
+      }
+      this.hydrated = false;
+      await this.ctx.storage.deleteAlarm();
+      return { ok: true, status: 200, state: "sleeping" };
+    } finally {
+      this.sleeping = false;
+    }
+  }
+
+  async handleHydrateFetch(request) {
+    const container = this.ctx.container;
+    if (this.sleeping || !container || !container.running || !this.hydrated) {
+      return Response.json(
+        {
+          error: "sandbox_unavailable",
+          message: "Sandbox container must be awake and hydrated for fetch",
+        },
+        { status: 409 }
+      );
+    }
+    const port = container.getTcpPort(SANDBOX_PORT);
+    const body = await request.text();
+    const proxied = new Request("http://sandbox.internal/hydrate", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+    this.inFlight += 1;
+    try {
+      const resp = await port.fetch(proxied);
+      await this.renewTimeout(container);
+      return resp;
+    } finally {
+      this.inFlight = Math.max(0, this.inFlight - 1);
     }
   }
 
@@ -495,25 +574,17 @@ export class SandboxContainer extends DurableObject {
       });
     }
     if (url.pathname === "/__sandbox/sleep") {
-      this.sleeping = true;
-      try {
-        this.closeActiveSockets(1001, "sandbox_sleeping");
-        await this.drainInFlight();
-        const container = this.ctx.container;
-        if (container && container.running) {
-          try {
-            const port = container.getTcpPort(SANDBOX_PORT);
-            await port.fetch(new Request("http://sandbox.internal/exec/drain", { method: "POST" }));
-          } catch (_) {}
-          await this.snapshotToR2(container);
-          await container.destroy();
-        }
-        this.hydrated = false;
-        await this.ctx.storage.deleteAlarm();
-        return Response.json({ ok: true, state: "sleeping" });
-      } finally {
-        this.sleeping = false;
+      const result = await this.drainAndSleep(true);
+      if (!result.ok) {
+        return Response.json(
+          { ok: false, error: result.error, message: result.message },
+          { status: result.status || 503 }
+        );
       }
+      return Response.json({ ok: true, state: "sleeping" });
+    }
+    if (url.pathname === "/__sandbox/fetch") {
+      return this.handleHydrateFetch(request);
     }
     if (url.pathname === "/__sandbox/files/export") {
       return this.handleFileExport(request);

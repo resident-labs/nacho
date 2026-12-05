@@ -60,22 +60,21 @@ pub struct ChangesPayload {
 pub async fn get_changes(
     State(state): State<AppState>,
 ) -> Result<Json<ChangesPayload>, (StatusCode, Json<Value>)> {
-    for _ in 0..2 {
-        let before = state.workspace_id().await;
-        let mut payload = collect_changes_raw(&state).await;
-        let after = state.workspace_id().await;
-        if before == after {
-            payload.workspace_id = before;
-            return Ok(Json(payload));
-        }
+    let _ws_guard = state.workspace_lock.read().await;
+    let before = state.workspace_id().await;
+    let mut payload = collect_changes_raw(&state).await;
+    let after = state.workspace_id().await;
+    if before != after {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "workspace_changed",
+                "message": "workspace identity changed while collecting changes"
+            })),
+        ));
     }
-    Err((
-        StatusCode::CONFLICT,
-        Json(json!({
-            "error": "workspace_changed",
-            "message": "workspace identity changed while collecting changes"
-        })),
-    ))
+    payload.workspace_id = before;
+    Ok(Json(payload))
 }
 
 pub async fn collect_delta(

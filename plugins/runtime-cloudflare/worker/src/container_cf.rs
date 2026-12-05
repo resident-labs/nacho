@@ -282,15 +282,15 @@ pub async fn hydrate_fetch_if_awake(
     if !has_container_binding(env) {
         return Ok(None);
     }
-    let current = status(env, session_id).await;
-    let hydrated = current
-        .detail
-        .as_deref()
-        .is_some_and(|d| d.contains("hydrated") || d.contains("Hydrated"));
-    if current.state != ComputeState::Awake || !hydrated {
-        return Ok(None);
+    let stub = container_stub(env, session_id)?;
+    let mut sanitized = payload.clone();
+    if let Some(obj) = sanitized.as_object_mut() {
+        obj.remove("remote_url");
     }
-    hydrate_direct(env, session_id, payload).await
+    let body = serde_json::to_string(&sanitized).map_err(|e| e.to_string())?;
+    let req = build_request(session_id, Method::Post, "/__sandbox/fetch", Some(body))?;
+    let resp = stub_fetch(&stub, req).await?;
+    Ok(Some(resp))
 }
 
 pub async fn reset(env: &Env, session_id: &str) -> Result<Option<Response>, String> {
