@@ -131,13 +131,13 @@ pub(crate) async fn require_config<H: Host>(host: &H) -> Result<GithubConfig, Ho
     ))
 }
 
-async fn send_request<H: Host>(
+pub(crate) async fn request_json<H: Host>(
     host: &H,
     cfg: &GithubConfig,
     method: &str,
     path: &str,
     body: Option<&Value>,
-) -> Result<(String, HttpResponse), HostError> {
+) -> Result<Value, HostError> {
     let base = cfg
         .api_base
         .as_deref()
@@ -171,32 +171,7 @@ async fn send_request<H: Host>(
         body: serialized,
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
-    Ok((url, resp))
-}
-
-pub(crate) async fn request_json<H: Host>(
-    host: &H,
-    cfg: &GithubConfig,
-    method: &str,
-    path: &str,
-    body: Option<&Value>,
-) -> Result<Value, HostError> {
-    let (url, resp) = send_request(host, cfg, method, path, body).await?;
     parse_github_response(&url, &resp)
-}
-
-pub(crate) async fn request_json_opt<H: Host>(
-    host: &H,
-    cfg: &GithubConfig,
-    method: &str,
-    path: &str,
-    body: Option<&Value>,
-) -> Result<Option<Value>, HostError> {
-    let (url, resp) = send_request(host, cfg, method, path, body).await?;
-    if resp.status == 404 {
-        return Ok(None);
-    }
-    parse_github_response(&url, &resp).map(Some)
 }
 
 fn parse_github_response(url: &str, resp: &HttpResponse) -> Result<Value, HostError> {

@@ -14,14 +14,53 @@ pub(crate) const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_FILES_PER_COMMIT: usize = 200;
 const MAX_BASE64_LEN: usize = MAX_FILE_BYTES.div_ceil(3) * 4;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) enum FileEncoding {
+    #[default]
+    #[serde(rename = "utf-8")]
+    Utf8,
+    #[serde(rename = "base64")]
+    Base64,
+}
+
+impl FileEncoding {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf-8",
+            Self::Base64 => "base64",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub(crate) enum FileMode {
+    #[default]
+    #[serde(rename = "100644")]
+    Normal,
+    #[serde(rename = "100755")]
+    Executable,
+    #[serde(rename = "120000")]
+    Symlink,
+}
+
+impl FileMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "100644",
+            Self::Executable => "100755",
+            Self::Symlink => "120000",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct CommitFileInput {
     pub path: String,
     pub content: String,
     #[serde(default)]
-    pub encoding: Option<String>,
+    pub encoding: FileEncoding,
     #[serde(default)]
-    pub mode: Option<String>,
+    pub mode: FileMode,
 }
 
 #[derive(Debug, Deserialize)]
@@ -29,68 +68,49 @@ pub(crate) struct CommitFilesArgs {
     pub owner: String,
     pub repo: String,
     pub branch: String,
-    #[serde(default)]
-    pub base_branch: Option<String>,
+    pub parent_sha: String,
     pub message: String,
     #[serde(default)]
     pub files: Vec<CommitFileInput>,
     #[serde(default)]
     pub deleted_paths: Vec<String>,
     #[serde(default)]
-    pub force: bool,
-}
-
-struct ValidatedFile {
-    path: String,
-    content: String,
-    encoding: &'static str,
-    mode: &'static str,
-}
-
-struct ValidatedCommit {
-    owner: String,
-    repo: String,
-    branch: String,
-    base_branch: Option<String>,
-    message: String,
-    files: Vec<ValidatedFile>,
-    deleted_paths: Vec<String>,
-    force: bool,
+    pub create_branch: bool,
 }
 
 pub(crate) async fn commit_files<H: Host>(
     host: &H,
     args: CommitFilesArgs,
 ) -> Result<Value, HostError> {
-    let commit = validate_args(args)?;
+    validate_args(&args)?;
     let cfg = client::require_config(host).await?;
-    let (parent_sha, created_branch) = resolve_parent_ref(host, &cfg, &commit).await?;
-    let base_tree = fetch_base_tree(host, &cfg, &commit, &parent_sha).await?;
-    let entries = create_tree_entries(host, &cfg, &commit).await?;
-    let tree_sha = create_tree(host, &cfg, &commit, &base_tree, entries).await?;
-    let commit_sha = create_commit_object(host, &cfg, &commit, &tree_sha, &parent_sha).await?;
-    update_branch_ref(host, &cfg, &commit, &commit_sha, created_branch).await?;
+    let repo_prefix = format!(
+        "/repos/{}/{}",
+        percent_encode_segment(&args.owner),
+        percent_encode_segment(&args.repo),
+    );
+    let base_tree = fetch_base_tree(host, &cfg, &repo_prefix, &args.parent_sha).await?;
+    let entries = create_tree_entries(host, &cfg, &repo_prefix, &args).await?;
+    let tree_sha = create_tree(host, &cfg, &repo_prefix, &base_tree, entries).await?;
+    let commit_sha = create_commit_object(host, &cfg, &repo_prefix, &args, &tree_sha).await?;
+    publish_branch_ref(host, &cfg, &repo_prefix, &args, &commit_sha).await?;
     Ok(json!({
-        "branch": commit.branch,
+        "branch": args.branch,
         "commit_sha": commit_sha,
         "tree_sha": tree_sha,
-        "parent_sha": parent_sha,
-        "files_committed": commit.files.len(),
-        "files_deleted": commit.deleted_paths.len(),
-        "created_branch": created_branch,
+        "parent_sha": args.parent_sha,
+        "files_committed": args.files.len(),
+        "files_deleted": args.deleted_paths.len(),
+        "created_branch": args.create_branch,
     }))
 }
 
-fn validate_args(args: CommitFilesArgs) -> Result<ValidatedCommit, HostError> {
-    let owner = validate_repo_segment("owner", &args.owner)?;
-    let repo = validate_repo_segment("repo", &args.repo)?;
-    let branch = validate_branch_name("branch", &args.branch)?;
-    let base_branch = match args.base_branch.as_deref().map(str::trim) {
-        Some(base) if !base.is_empty() => Some(validate_branch_name("base_branch", base)?),
-        _ => None,
-    };
-    let message = args.message.trim().to_owned();
-    if message.is_empty() {
+fn validate_args(args: &CommitFilesArgs) -> Result<(), HostError> {
+    validate_repo_segment("owner", &args.owner)?;
+    validate_repo_segment("repo", &args.repo)?;
+    validate_branch_name(&args.branch)?;
+    validate_commit_sha(&args.parent_sha)?;
+    if args.message.trim().is_empty() {
         return Err(HostError::new(
             "invalid_message",
             "commit message must not be empty",
@@ -110,51 +130,51 @@ fn validate_args(args: CommitFilesArgs) -> Result<ValidatedCommit, HostError> {
         ));
     }
     let mut seen = BTreeSet::new();
-    let files = validate_files(args.files, &mut seen)?;
-    let deleted_paths = validate_deleted_paths(args.deleted_paths, &mut seen)?;
-    Ok(ValidatedCommit {
-        owner,
-        repo,
-        branch,
-        base_branch,
-        message,
-        files,
-        deleted_paths,
-        force: args.force,
-    })
+    validate_files(&args.files, &mut seen)?;
+    validate_deleted_paths(&args.deleted_paths, &mut seen)
 }
 
-fn validate_repo_segment(label: &str, raw: &str) -> Result<String, HostError> {
+fn validate_repo_segment(label: &str, raw: &str) -> Result<(), HostError> {
     let invalid = raw.is_empty()
         || raw.contains('/')
         || raw.contains("..")
-        || raw
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '?' || ch == '#');
+        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace());
     if invalid {
         return Err(HostError::new(
             "invalid_argument",
             format!("invalid {label} `{raw}`"),
         ));
     }
-    Ok(raw.to_owned())
+    Ok(())
 }
 
-fn validate_branch_name(label: &str, raw: &str) -> Result<String, HostError> {
+fn validate_branch_name(raw: &str) -> Result<(), HostError> {
     let bad_chars = raw.is_empty()
         || raw.starts_with('/')
         || raw.ends_with('/')
         || raw.contains("..")
-        || raw
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '?' || ch == '#');
+        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace());
     if bad_chars || raw.split('/').any(|seg| seg.is_empty() || seg == ".") {
         return Err(HostError::new(
             "invalid_branch",
-            format!("invalid {label} `{raw}`"),
+            format!("invalid branch `{raw}`"),
         ));
     }
-    Ok(raw.to_owned())
+    Ok(())
+}
+
+fn validate_commit_sha(sha: &str) -> Result<(), HostError> {
+    let valid = sha.len() == 40
+        && sha
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !valid {
+        return Err(HostError::new(
+            "invalid_parent_sha",
+            format!("parent_sha must be a 40-character lowercase hex SHA, got `{sha}`"),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_file_path(path: &str) -> Result<(), HostError> {
@@ -180,10 +200,9 @@ fn validate_file_path(path: &str) -> Result<(), HostError> {
 }
 
 fn validate_files(
-    files: Vec<CommitFileInput>,
+    files: &[CommitFileInput],
     seen: &mut BTreeSet<String>,
-) -> Result<Vec<ValidatedFile>, HostError> {
-    let mut validated = Vec::with_capacity(files.len());
+) -> Result<(), HostError> {
     let mut total_bytes: usize = 0;
     for file in files {
         validate_file_path(&file.path)?;
@@ -193,8 +212,7 @@ fn validate_files(
                 format!("duplicate file path `{}` in commit", file.path),
             ));
         }
-        let (encoding, raw_len) =
-            validate_encoding_and_size(file.encoding.as_deref(), &file.content, &file.path)?;
+        let raw_len = validate_file_size(file.encoding, &file.content, &file.path)?;
         total_bytes = total_bytes.saturating_add(raw_len);
         if total_bytes > MAX_BATCH_BYTES {
             return Err(HostError::new(
@@ -202,49 +220,39 @@ fn validate_files(
                 format!("commit payload exceeds {MAX_BATCH_BYTES} byte cap"),
             ));
         }
-        let mode = validate_mode(file.mode.as_deref())?;
-        validated.push(ValidatedFile {
-            path: file.path,
-            content: file.content,
-            encoding,
-            mode,
-        });
     }
-    Ok(validated)
+    Ok(())
 }
 
 fn validate_deleted_paths(
-    deleted_paths: Vec<String>,
+    deleted_paths: &[String],
     seen: &mut BTreeSet<String>,
-) -> Result<Vec<String>, HostError> {
-    let mut validated = Vec::with_capacity(deleted_paths.len());
+) -> Result<(), HostError> {
     for path in deleted_paths {
-        validate_file_path(&path)?;
+        validate_file_path(path)?;
         if !seen.insert(path.clone()) {
             return Err(HostError::new(
                 "duplicate_path",
                 format!("duplicate or conflicting path `{path}` in commit"),
             ));
         }
-        validated.push(path);
     }
-    Ok(validated)
+    Ok(())
 }
 
-fn validate_encoding_and_size(
-    encoding: Option<&str>,
+fn validate_file_size(
+    encoding: FileEncoding,
     content: &str,
     path: &str,
-) -> Result<(&'static str, usize), HostError> {
-    match encoding.unwrap_or("utf-8") {
-        "utf-8" => {
-            let raw_len = content.len();
-            if raw_len > MAX_FILE_BYTES {
+) -> Result<usize, HostError> {
+    match encoding {
+        FileEncoding::Utf8 => {
+            if content.len() > MAX_FILE_BYTES {
                 return Err(file_too_large(path));
             }
-            Ok(("utf-8", raw_len))
+            Ok(content.len())
         }
-        "base64" => {
+        FileEncoding::Base64 => {
             if content.len() > MAX_BASE64_LEN {
                 return Err(file_too_large(path));
             }
@@ -257,24 +265,8 @@ fn validate_encoding_and_size(
             if decoded.len() > MAX_FILE_BYTES {
                 return Err(file_too_large(path));
             }
-            Ok(("base64", decoded.len()))
+            Ok(decoded.len())
         }
-        other => Err(HostError::new(
-            "invalid_encoding",
-            format!("unsupported encoding `{other}` for `{path}`"),
-        )),
-    }
-}
-
-fn validate_mode(mode: Option<&str>) -> Result<&'static str, HostError> {
-    match mode.unwrap_or("100644") {
-        "100644" => Ok("100644"),
-        "100755" => Ok("100755"),
-        "120000" => Ok("120000"),
-        other => Err(HostError::new(
-            "invalid_mode",
-            format!("unsupported git file mode `{other}`"),
-        )),
     }
 }
 
@@ -285,57 +277,36 @@ fn file_too_large(path: &str) -> HostError {
     )
 }
 
-async fn resolve_parent_ref<H: Host>(
-    host: &H,
-    cfg: &GithubConfig,
-    commit: &ValidatedCommit,
-) -> Result<(String, bool), HostError> {
-    let ref_path = format!(
-        "/repos/{}/{}/git/ref/heads/{}",
-        commit.owner, commit.repo, commit.branch
-    );
-    if let Some(base) = commit.base_branch.as_deref() {
-        if let Some(existing) =
-            client::request_json_opt(host, cfg, "GET", &ref_path, None).await?
-        {
-            let sha = require_str(
-                &existing["object"]["sha"],
-                "missing_sha",
-                "could not resolve branch SHA",
-            )?;
-            return Ok((sha, false));
+fn percent_encode_segment(segment: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
-        let base_path = format!(
-            "/repos/{}/{}/git/ref/heads/{base}",
-            commit.owner, commit.repo
-        );
-        let base_ref = client::request_json(host, cfg, "GET", &base_path, None).await?;
-        let sha = require_str(
-            &base_ref["object"]["sha"],
-            "missing_sha",
-            "could not resolve base branch SHA",
-        )?;
-        return Ok((sha, true));
     }
-    let existing = client::request_json(host, cfg, "GET", &ref_path, None).await?;
-    let sha = require_str(
-        &existing["object"]["sha"],
-        "missing_sha",
-        "could not resolve branch SHA",
-    )?;
-    Ok((sha, false))
+    out
+}
+
+fn encode_branch_path(branch: &str) -> String {
+    branch
+        .split('/')
+        .map(percent_encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 async fn fetch_base_tree<H: Host>(
     host: &H,
     cfg: &GithubConfig,
-    commit: &ValidatedCommit,
+    repo_prefix: &str,
     parent_sha: &str,
 ) -> Result<String, HostError> {
-    let path = format!(
-        "/repos/{}/{}/git/commits/{parent_sha}",
-        commit.owner, commit.repo
-    );
+    let path = format!("{repo_prefix}/git/commits/{parent_sha}");
     let res = client::request_json(host, cfg, "GET", &path, None).await?;
     require_str(
         &res["tree"]["sha"],
@@ -347,14 +318,15 @@ async fn fetch_base_tree<H: Host>(
 async fn create_tree_entries<H: Host>(
     host: &H,
     cfg: &GithubConfig,
-    commit: &ValidatedCommit,
+    repo_prefix: &str,
+    args: &CommitFilesArgs,
 ) -> Result<Vec<Value>, HostError> {
-    let blob_path = format!("/repos/{}/{}/git/blobs", commit.owner, commit.repo);
-    let mut entries = Vec::with_capacity(commit.files.len() + commit.deleted_paths.len());
-    for file in &commit.files {
+    let blob_path = format!("{repo_prefix}/git/blobs");
+    let mut entries = Vec::with_capacity(args.files.len() + args.deleted_paths.len());
+    for file in &args.files {
         let body = json!({
             "content": file.content,
-            "encoding": file.encoding,
+            "encoding": file.encoding.as_str(),
         });
         let blob = client::request_json(host, cfg, "POST", &blob_path, Some(&body)).await?;
         let sha = require_str(
@@ -364,15 +336,15 @@ async fn create_tree_entries<H: Host>(
         )?;
         entries.push(json!({
             "path": file.path,
-            "mode": file.mode,
+            "mode": file.mode.as_str(),
             "type": "blob",
             "sha": sha,
         }));
     }
-    for path in &commit.deleted_paths {
+    for path in &args.deleted_paths {
         entries.push(json!({
             "path": path,
-            "mode": "100644",
+            "mode": FileMode::Normal.as_str(),
             "type": "blob",
             "sha": Value::Null,
         }));
@@ -383,11 +355,11 @@ async fn create_tree_entries<H: Host>(
 async fn create_tree<H: Host>(
     host: &H,
     cfg: &GithubConfig,
-    commit: &ValidatedCommit,
+    repo_prefix: &str,
     base_tree: &str,
     entries: Vec<Value>,
 ) -> Result<String, HostError> {
-    let path = format!("/repos/{}/{}/git/trees", commit.owner, commit.repo);
+    let path = format!("{repo_prefix}/git/trees");
     let body = json!({
         "base_tree": base_tree,
         "tree": entries,
@@ -403,15 +375,15 @@ async fn create_tree<H: Host>(
 async fn create_commit_object<H: Host>(
     host: &H,
     cfg: &GithubConfig,
-    commit: &ValidatedCommit,
+    repo_prefix: &str,
+    args: &CommitFilesArgs,
     tree_sha: &str,
-    parent_sha: &str,
 ) -> Result<String, HostError> {
-    let path = format!("/repos/{}/{}/git/commits", commit.owner, commit.repo);
+    let path = format!("{repo_prefix}/git/commits");
     let body = json!({
-        "message": commit.message,
+        "message": args.message.trim(),
         "tree": tree_sha,
-        "parents": [parent_sha],
+        "parents": [args.parent_sha],
     });
     let res = client::request_json(host, cfg, "POST", &path, Some(&body)).await?;
     require_str(
@@ -421,28 +393,28 @@ async fn create_commit_object<H: Host>(
     )
 }
 
-async fn update_branch_ref<H: Host>(
+async fn publish_branch_ref<H: Host>(
     host: &H,
     cfg: &GithubConfig,
-    commit: &ValidatedCommit,
+    repo_prefix: &str,
+    args: &CommitFilesArgs,
     commit_sha: &str,
-    created_branch: bool,
 ) -> Result<(), HostError> {
-    if created_branch {
-        let path = format!("/repos/{}/{}/git/refs", commit.owner, commit.repo);
+    if args.create_branch {
+        let path = format!("{repo_prefix}/git/refs");
         let body = json!({
-            "ref": format!("refs/heads/{}", commit.branch),
+            "ref": format!("refs/heads/{}", args.branch),
             "sha": commit_sha,
         });
         let _ = client::request_json(host, cfg, "POST", &path, Some(&body)).await?;
     } else {
         let path = format!(
-            "/repos/{}/{}/git/refs/heads/{}",
-            commit.owner, commit.repo, commit.branch
+            "{repo_prefix}/git/refs/heads/{}",
+            encode_branch_path(&args.branch),
         );
         let body = json!({
             "sha": commit_sha,
-            "force": commit.force,
+            "force": false,
         });
         let _ = client::request_json(host, cfg, "PATCH", &path, Some(&body)).await?;
     }

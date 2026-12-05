@@ -222,14 +222,14 @@ fn repo_defs() -> Vec<ToolDef> {
 fn commit_files_def() -> ToolDef {
     def(
         "github_commit_files",
-        "Commit one or more file additions, updates, or deletions atomically to a GitHub branch via the Git Data API.",
+        "Commit file additions, updates, or deletions atomically on top of parent_sha via the Git Data API. Omitting mode writes 100644 even over an executable or symlink; pass the desired mode explicitly. Caps apply to decoded content (10 MiB per file, 16 MiB batch, 200 entries).",
         json!({
             "type": "object",
             "properties": {
                 "owner": {"type": "string"},
                 "repo": {"type": "string"},
                 "branch": {"type": "string"},
-                "base_branch": {"type": "string"},
+                "parent_sha": {"type": "string"},
                 "message": {"type": "string"},
                 "files": {
                     "type": "array",
@@ -245,9 +245,9 @@ fn commit_files_def() -> ToolDef {
                     }
                 },
                 "deleted_paths": {"type": "array", "items": {"type": "string"}},
-                "force": {"type": "boolean"}
+                "create_branch": {"type": "boolean"}
             },
-            "required": ["owner", "repo", "branch", "message"]
+            "required": ["owner", "repo", "branch", "parent_sha", "message"]
         }),
     )
 }
