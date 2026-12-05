@@ -14,7 +14,7 @@ use crate::DurableLoopNativePlugin;
 const SERVICES: [&str; 4] = [
     services::SESSION,
     services::LLM,
-    services::CODEMODE,
+    services::TOOLS,
     services::STORAGE,
 ];
 
@@ -182,7 +182,7 @@ fn clear_after_restart_discards_pending_exec_but_keeps_log_and_steers() {
             json_message("user", "queued")
         ])
     );
-    assert_eq!(persisted.execs.lock().unwrap().len(), 1);
+    assert!(persisted.invocations.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -231,7 +231,7 @@ fn a_parked_turn_can_still_resume_without_clearing() {
     );
     assert_eq!(finished.turn_id, parked.turn_id);
     assert_eq!(finished.steps_executed, 2);
-    assert!(persisted.execs.lock().unwrap().is_empty());
+    assert_eq!(persisted.invocations.lock().unwrap().len(), 1);
 }
 
 #[test]

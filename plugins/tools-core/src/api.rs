@@ -1,9 +1,13 @@
 use std::collections::BTreeSet;
 
+use nacho_contracts::compute::{
+    ComputeCapability, ComputePin, ComputePoolPolicy, ComputeProvider, ListComputeProvidersRes,
+    PinState, ProviderAdmission, SessionComputeReq, SessionComputeRes,
+};
 use nacho_contracts::services;
 use nacho_contracts::tools::{
-    GetSessionToolModeReq, InvokeToolReq, InvokeToolRes, ListToolsRes, RegisterToolReq,
-    SessionToolModeRes, SetSessionToolModeReq, ToolMode,
+    GetSessionToolModeReq, InvokeToolReq, InvokeToolRes, ListToolsReq, ListToolsRes,
+    RegisterToolReq, SessionToolModeRes, SetSessionToolModeReq, ToolMode,
 };
 use nacho_contracts::topics;
 use serde::Deserialize;
@@ -11,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::builtin;
 use crate::execute;
-use crate::host::{Host, HostError, decode, encode};
+use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::store::{self, StoredTool};
 
 pub(crate) async fn dispatch<H: Host>(
@@ -24,7 +28,7 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
-        "list_defs" => list_defs(host, input).await,
+        "list_defs" => list_defs(host, decode_list_req(input)?).await,
         "register_tool" => register_tool(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
         "set_disabled_builtins" => set_disabled_builtins(host, decode(input)?).await,
@@ -35,22 +39,21 @@ pub(crate) async fn dispatch<H: Host>(
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct ListDefsInput {
-    #[serde(default)]
-    session_id: Option<String>,
+fn decode_list_req(input: Value) -> Result<ListToolsReq, HostError> {
+    if input.is_null() {
+        Ok(ListToolsReq::default())
+    } else {
+        decode(input)
+    }
 }
 
-async fn list_defs<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
-    let session_id = if input.is_null() {
-        None
-    } else {
-        decode::<ListDefsInput>(input)?.session_id
-    };
+async fn list_defs<H: Host>(host: &H, request: ListToolsReq) -> Result<Value, HostError> {
+    let capabilities = available_capabilities(host, request.session_id.as_deref()).await;
     let mut tools = builtin::definitions();
-    if !has_shell_service(host).await {
-        tools.retain(|tool| tool.name != builtin::RUN_COMMAND);
-    }
+    tools.retain(|tool| {
+        builtin::required_capability(&tool.name)
+            .is_none_or(|capability| capabilities.contains(&capability))
+    });
     let registered = store::list_tools(host).await;
     let disabled = store::disabled_builtins(host).await;
     tools.retain(|tool| {
@@ -62,7 +65,7 @@ async fn list_defs<H: Host>(host: &H, input: Value) -> Result<Value, HostError> 
             tools.push(stored.def);
         }
     }
-    if let Some(session_id) = session_id.as_deref() {
+    if let Some(session_id) = request.session_id.as_deref() {
         let mode = store::session_tool_mode(host, session_id).await;
         if mode != ToolMode::All {
             tools.retain(|tool| mode.allows_tool(&tool.name));
@@ -71,26 +74,105 @@ async fn list_defs<H: Host>(host: &H, input: Value) -> Result<Value, HostError> 
     encode(&ListToolsRes { tools })
 }
 
-#[derive(Deserialize)]
-struct KernelServicesRes {
-    #[serde(default)]
-    active_services: Vec<String>,
+async fn available_capabilities<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+) -> Vec<ComputeCapability> {
+    let Ok(listed) = call_json::<_, _, ListComputeProvidersRes>(
+        host,
+        services::COMPUTE,
+        "list",
+        &Value::Null,
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    if let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) {
+        let req = SessionComputeReq {
+            session_id: session_id.to_owned(),
+        };
+        let Ok(session) = call_json::<_, _, SessionComputeRes>(
+            host,
+            services::COMPUTE,
+            "get_session_compute",
+            &req,
+        )
+        .await
+        else {
+            return Vec::new();
+        };
+        if let Some(pin) = session.pin {
+            return pinned_capabilities(&listed.providers, &pin);
+        }
+        if let Some(override_id) = session.override_provider_id {
+            return override_capabilities(&listed, &override_id);
+        }
+    }
+    pool_capabilities(&listed)
 }
 
-async fn has_shell_service<H: Host>(host: &H) -> bool {
-    let Ok(value) = host
-        .call(services::KERNEL_CONTROL, "status", Value::Null)
-        .await
-    else {
-        return true;
+fn pinned_capabilities(providers: &[ComputeProvider], pin: &ComputePin) -> Vec<ComputeCapability> {
+    let provider = match &pin.state {
+        PinState::Active { provider_id, .. } => find_provider(providers, provider_id),
+        PinState::Promoting {
+            dest_provider_id,
+            source_provider_id,
+            ..
+        } => find_provider(providers, dest_provider_id)
+            .or_else(|| find_provider(providers, source_provider_id)),
     };
-    let Ok(status) = serde_json::from_value::<KernelServicesRes>(value) else {
-        return true;
-    };
-    status
-        .active_services
+    match provider {
+        Some(provider) if provider.admission != ProviderAdmission::Unavailable => {
+            provider.capabilities.clone()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn override_capabilities(
+    listed: &ListComputeProvidersRes,
+    provider_id: &str,
+) -> Vec<ComputeCapability> {
+    match find_provider(&listed.providers, provider_id) {
+        Some(provider) if is_pool_eligible(provider, &listed.policy) => {
+            provider.capabilities.clone()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn pool_capabilities(listed: &ListComputeProvidersRes) -> Vec<ComputeCapability> {
+    let mut capabilities = Vec::new();
+    for provider in &listed.providers {
+        if !is_pool_eligible(provider, &listed.policy) {
+            continue;
+        }
+        for capability in &provider.capabilities {
+            if !capabilities.contains(capability) {
+                capabilities.push(*capability);
+            }
+        }
+    }
+    capabilities
+}
+
+fn find_provider<'a>(
+    providers: &'a [ComputeProvider],
+    provider_id: &str,
+) -> Option<&'a ComputeProvider> {
+    providers.iter().find(|provider| provider.id == provider_id)
+}
+
+fn is_pool_eligible(provider: &ComputeProvider, policy: &ComputePoolPolicy) -> bool {
+    if provider.admission != ProviderAdmission::Open {
+        return false;
+    }
+    policy
+        .tiers
         .iter()
-        .any(|service| service == services::SHELL_LOCAL || service == services::EXEC)
+        .find(|tier| tier.provider_id == provider.id)
+        .is_none_or(|tier| tier.enabled)
 }
 
 async fn register_tool<H: Host>(host: &H, request: RegisterToolReq) -> Result<Value, HostError> {
