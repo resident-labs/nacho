@@ -429,6 +429,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-compute-registry"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "nacho-contracts"
 version = "0.1.0"
 dependencies = [
@@ -472,6 +484,7 @@ dependencies = [
  "nacho-catalog-models-dev",
  "nacho-codemode",
  "nacho-commands",
+ "nacho-compute-registry",
  "nacho-contracts",
  "nacho-durable-loop",
  "nacho-github",

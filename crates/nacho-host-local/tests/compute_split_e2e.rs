@@ -10,7 +10,7 @@ use nacho_contracts::compute::{
     ComputeSessionReq, ComputeState, ComputeStatus, ComputeTier, ProviderAdmission,
     RegisterComputeProviderReq, SessionComputeRes, SetSessionComputeReq,
 };
-use nacho_contracts::projects::{AddProjectReq, ProjectInfo};
+use nacho_contracts::projects::{AddProjectReq, ListProjectsRes, ProjectInfo, SelectProjectReq};
 use nacho_contracts::protocol::PluginUnloadReq;
 use nacho_contracts::runtime::{
     GetThreadRuntimeReq, RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget,
@@ -81,6 +81,22 @@ fn temp_dir(label: &str) -> Result<PathBuf, Box<dyn Error>> {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+async fn clear_all_projects(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    let listed: ListProjectsRes = call_json(kernel, services::PROJECTS, "list", &Value::Null).await?;
+    for project in listed.projects {
+        call_void(
+            kernel,
+            services::PROJECTS,
+            "remove",
+            &serde_json::to_value(SelectProjectReq {
+                project_id: project.id,
+            })?,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn bind_project(
@@ -333,6 +349,7 @@ async fn verify_active_project_parity(kernel: &Kernel) -> Result<(), Box<dyn Err
 }
 
 async fn verify_no_project_parity(kernel: &Kernel) -> Result<(), Box<dyn Error>> {
+    clear_all_projects(kernel).await?;
     let wrote = invoke_tool(
         kernel,
         "s-vfs",
@@ -364,8 +381,8 @@ async fn local_active_project_and_no_project_parity() -> Result<(), Box<dyn Erro
             .iter()
             .any(|p| p.id == "nacho.compute.local" && p.state == PluginState::Active)
     );
-    verify_active_project_parity(&kernel).await?;
     verify_no_project_parity(&kernel).await?;
+    verify_active_project_parity(&kernel).await?;
     Ok(())
 }
 
@@ -526,14 +543,16 @@ async fn verify_pinned_switch_rejected(
         session_id: "s-pinned".to_owned(),
         runtime_id: "remote-mock".to_owned(),
     };
-    let switch_err = kernel
+    let Err(switch_err) = kernel
         .call_service(
             services::RUNTIMES,
             "set_thread_runtime",
             Payload::json(&switch_req)?,
         )
         .await
-        .expect_err("switch must be rejected when compute pin exists");
+    else {
+        return Err("switch must be rejected when compute pin exists".into());
+    };
     assert!(switch_err.to_string().contains("incompatible_compute_pin"));
     let current: ThreadRuntimeRes = call_json(
         kernel,
@@ -554,7 +573,7 @@ async fn verify_pinned_switch_rejected(
         })?,
     )
     .await?;
-    let turn_err = kernel
+    let Err(turn_err) = kernel
         .call_service(
             services::RUNTIMES,
             "run_turn",
@@ -565,7 +584,9 @@ async fn verify_pinned_switch_rejected(
             }))?,
         )
         .await
-        .expect_err("run_turn must reject incompatible compute pin");
+    else {
+        return Err("run_turn must reject incompatible compute pin".into());
+    };
     assert!(turn_err.to_string().contains("incompatible_compute_pin"));
     assert_eq!(remote_turns.load(Ordering::SeqCst), 0);
     Ok(())
@@ -575,6 +596,7 @@ async fn verify_pinned_switch_rejected(
 async fn loop_runtime_switch_with_incompatible_compute_pin_is_rejected_before_allocation()
 -> Result<(), Box<dyn Error>> {
     let (kernel, _rpc) = boot_full_kernel(None).await?;
+    clear_all_projects(&kernel).await?;
     let remote_turns = Arc::new(AtomicUsize::new(0));
     kernel
         .register_plugin(
