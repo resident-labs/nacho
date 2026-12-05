@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
-    GetSessionProjectReq, GitDiffRes, GitStatusRes, ListProjectsRes, LocalFsListReq,
+    GetSessionProjectReq, GitDiffRes, GitStatusRes, ListSessionProjectsRes, LocalFsListReq,
     LocalFsListRes, LocalFsReadReq, LocalFsReadRes, LocalFsWriteReq, ProjectInfo,
     SessionProjectRes, ShellRunReq, ShellRunRes,
 };
 use nacho_contracts::runtime::{ComputeState, ComputeStatus, PullChangesRes};
 use nacho_contracts::services;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::{CloudflareConfig, auth_headers, post_json, worker_endpoint};
@@ -38,6 +38,24 @@ pub(crate) struct RemoteChangesPayload {
     pub diffs: BTreeMap<String, GitDiffRes>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HydratedWorkspace {
+    project_id: String,
+    root_path: String,
+}
+
+fn hydrated_workspace_key(session_id: &str) -> String {
+    format!("hydrated_ws:{session_id}")
+}
+
+async fn save_hydrated_workspace<H: Host>(host: &H, session_id: &str, project: &ProjectInfo) {
+    let identity = HydratedWorkspace {
+        project_id: project.id.clone(),
+        root_path: project.root_path.clone(),
+    };
+    let _ = store::put(host, NAMESPACE, &hydrated_workspace_key(session_id), &identity).await;
+}
+
 pub(crate) async fn sync_project_workspace<H: Host>(
     host: &H,
     config: &CloudflareConfig,
@@ -51,16 +69,23 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     if fingerprint_matches(host, &fp_key, current_fp.as_deref()).await {
         return;
     }
-    let commit = push_hydration(host, config, session_id, &project).await;
+    let (hydrated_ok, commit) = push_hydration(host, config, session_id, &project).await;
     let marker_key = format!("synced:{session_id}");
-    let marker_val = format!("{}:{commit}", project.id);
+    let marker_val = format!("{}:{}:{commit}", project.id, project.root_path);
     if marker_matches(host, &marker_key, &marker_val).await {
         sync_dirty_files(host, config, session_id, &project).await;
+        if hydrated_ok {
+            save_hydrated_workspace(host, session_id, &project).await;
+        }
         save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
         return;
     }
     let paths = collect_project_paths(host, &project).await;
-    if push_file_batches(host, config, session_id, &project, &paths).await {
+    let pushed_files = push_file_batches(host, config, session_id, &project, &paths).await;
+    if pushed_files || hydrated_ok {
+        save_hydrated_workspace(host, session_id, &project).await;
+    }
+    if pushed_files {
         let _ = store::put(host, NAMESPACE, &marker_key, &marker_val).await;
         save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
     }
@@ -71,13 +96,15 @@ async fn push_hydration<H: Host>(
     config: &CloudflareConfig,
     session_id: &str,
     project: &ProjectInfo,
-) -> String {
+) -> (bool, String) {
     let Some(info) = collect_git_hydration(host, project).await else {
-        return "nogit".to_owned();
+        return (false, "nogit".to_owned());
     };
     let url = worker_endpoint(config, session_id, "hydrate");
-    let _ = post_json::<_, _, Value>(host, config, &url, &info).await;
-    info.commit.unwrap_or_else(|| "nogit".to_owned())
+    let ok = post_json::<_, _, Value>(host, config, &url, &info)
+        .await
+        .is_ok();
+    (ok, info.commit.unwrap_or_else(|| "nogit".to_owned()))
 }
 
 async fn fingerprint_matches<H: Host>(host: &H, key: &str, fp: Option<&str>) -> bool {
@@ -111,11 +138,18 @@ async fn compute_repo_fingerprint<H: Host>(host: &H, project: &ProjectInfo) -> O
     .await
     .ok()?;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in project.id.as_bytes().iter().chain(raw.as_bytes()) {
+    for byte in project
+        .id
+        .as_bytes()
+        .iter()
+        .chain(b":")
+        .chain(project.root_path.as_bytes())
+        .chain(raw.as_bytes())
+    {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    Some(format!("{}:{hash:016x}", project.id))
+    Some(format!("{}:{}:{hash:016x}", project.id, project.root_path))
 }
 
 async fn sync_dirty_files<H: Host>(
@@ -159,37 +193,20 @@ async fn collect_git_hydration<H: Host>(
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let remote_url = run_git(host, root, "git remote get-url origin")
-        .await
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
-    let needs_bundle = remote_url.is_none() || has_unpushed_commits(host, root).await;
-    let bundle_base64 = if needs_bundle {
-        create_git_bundle(host, root).await
-    } else {
-        None
-    };
+    let bundle_base64 = create_git_bundle(host, root).await;
     let patch = run_git(host, root, "git diff HEAD")
         .await
         .ok()
         .filter(|p| !p.is_empty() && p.len() <= MAX_PATCH_BYTES);
     let untracked_files = collect_untracked_files(host, project).await;
     Some(RepoHydration {
-        remote_url,
+        remote_url: None,
         branch,
         commit: Some(commit),
         bundle_base64,
         patch,
         untracked_files,
     })
-}
-
-async fn has_unpushed_commits<H: Host>(host: &H, root: &str) -> bool {
-    match run_git(host, root, "git rev-list --count @{u}..HEAD").await {
-        Ok(text) => text.trim().parse::<u64>().unwrap_or(1) > 0,
-        Err(_) => true,
-    }
 }
 
 async fn create_git_bundle<H: Host>(host: &H, root: &str) -> Option<String> {
@@ -349,22 +366,19 @@ async fn run_git<H: Host>(host: &H, root: &str, command: &str) -> Result<String,
 }
 
 pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
+    let assignments: ListSessionProjectsRes =
+        call_json(host, services::PROJECTS, "list_session_projects", &Value::Null)
+            .await
+            .ok()?;
+    let bound_id = assignments.assignments.get(session_id)?;
     let req = GetSessionProjectReq {
         session_id: session_id.to_owned(),
     };
-    if let Ok(res) =
-        call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
-            .await
-        && let Some(project) = res.project
-    {
-        return Some(project);
-    }
-    let list: ListProjectsRes =
-        call_json(host, services::PROJECTS, "list", &Value::Null)
+    let res: SessionProjectRes =
+        call_json(host, services::PROJECTS, "get_session_project", &req)
             .await
             .ok()?;
-    let active_id = list.active_project_id.as_deref()?;
-    list.projects.into_iter().find(|p| p.id == active_id)
+    res.project.filter(|project| &project.id == bound_id)
 }
 
 pub(crate) fn is_syncable_path(path: &str) -> bool {
@@ -447,6 +461,30 @@ pub(crate) async fn remote_git_diff<H: Host>(
         .unwrap_or_default()
 }
 
+async fn verify_hydrated_workspace<H: Host>(
+    host: &H,
+    session_id: &str,
+    project: &ProjectInfo,
+) -> Result<(), HostError> {
+    let stored = store::get::<HydratedWorkspace, _>(
+        host,
+        NAMESPACE,
+        &hydrated_workspace_key(session_id),
+    )
+    .await?;
+    let expected = HydratedWorkspace {
+        project_id: project.id.clone(),
+        root_path: project.root_path.clone(),
+    };
+    if stored.as_ref() != Some(&expected) {
+        return Err(HostError::new(
+            "workspace_mismatch",
+            "Session workspace binding does not match hydrated workspace; rehydrate before pulling changes",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn pull_changes<H: Host>(
     host: &H,
     config: &CloudflareConfig,
@@ -455,9 +493,10 @@ pub(crate) async fn pull_changes<H: Host>(
     let Some(project) = active_project(host, session_id).await else {
         return Err(HostError::new(
             "no_project",
-            "No active local project to pull cloud changes into",
+            "No explicitly bound project to pull cloud changes into",
         ));
     };
+    verify_hydrated_workspace(host, session_id, &project).await?;
     let url = worker_endpoint(config, session_id, "changes");
     let payload: RemoteChangesPayload = get_json(host, config, &url).await?;
     let mut applied = Vec::new();

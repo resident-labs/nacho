@@ -279,3 +279,12 @@ async fn hydrate_fallback_after_failed_remote_supports_chunked_sync_and_changes(
     assert_eq!(status, StatusCode::OK);
     assert_eq!(after["files"]["a.py"], json!("x = 2\n"));
 }
+
+#[path = "tests_export.rs"]
+mod tests_export;
+
+#[path = "tests_hydrate.rs"]
+mod tests_hydrate;
+
+#[path = "tests_ws_exec.rs"]
+mod tests_ws_exec;

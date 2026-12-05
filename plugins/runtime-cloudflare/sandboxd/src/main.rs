@@ -1,10 +1,12 @@
 mod changes;
 mod exec;
+mod export;
 mod hydrate;
 mod state;
 mod storage;
 #[cfg(test)]
 mod tests;
+mod ws_exec;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -47,6 +49,8 @@ pub fn router(state: AppState) -> Router {
         .route("/reset", post(hydrate::reset))
         .route("/exec", post(exec::exec_sync))
         .route("/exec/stream", post(exec::exec_stream))
+        .route("/exec/ws", get(ws_exec::exec_ws))
+        .route("/files/export", post(export::export_file))
         .route("/changes", get(changes::get_changes))
         .route("/storage/export", get(storage::export_scope))
         .route("/storage/import", storage_import)

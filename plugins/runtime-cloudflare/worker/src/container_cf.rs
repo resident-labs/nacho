@@ -248,6 +248,63 @@ pub async fn fetch_changes(env: &Env, session_id: &str) -> Result<Option<Value>,
     Ok(Some(val))
 }
 
+const WS_UPGRADE_HEADERS: [&str; 6] = [
+    "upgrade",
+    "connection",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "sec-websocket-protocol",
+    "sec-websocket-extensions",
+];
+
+pub async fn export_file(
+    env: &Env,
+    session_id: &str,
+    body: String,
+    expected_generation: Option<&str>,
+) -> Result<Response, String> {
+    let stub = container_stub(env, session_id)?;
+    let url = format!("{CONTAINER_BASE_URL}/__sandbox/files/export");
+    let headers = Headers::new();
+    let _ = headers.set("content-type", "application/json");
+    let _ = headers.set("x-nacho-session-id", session_id);
+    if let Some(gen_id) = expected_generation.filter(|value| !value.trim().is_empty()) {
+        let _ = headers.set("x-nacho-expected-generation", gen_id);
+    }
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    init.with_headers(headers);
+    init.with_body(Some(JsValue::from_str(&body)));
+    let req = Request::new_with_init(&url, &init).map_err(|e| e.to_string())?;
+    stub_fetch(&stub, req).await
+}
+
+pub async fn proxy_exec_ws(
+    env: &Env,
+    session_id: &str,
+    incoming: &Request,
+) -> Result<Response, String> {
+    let stub = container_stub(env, session_id)?;
+    let url = format!("{CONTAINER_BASE_URL}/exec/ws");
+    let headers = Headers::new();
+    let _ = headers.set("x-nacho-session-id", session_id);
+    for name in WS_UPGRADE_HEADERS {
+        if let Ok(Some(value)) = incoming.headers().get(name) {
+            let _ = headers.set(name, &value);
+        }
+    }
+    if let Ok(Some(expected)) = incoming.headers().get("x-nacho-expected-generation")
+        && !expected.trim().is_empty()
+    {
+        let _ = headers.set("x-nacho-expected-generation", &expected);
+    }
+    let mut init = RequestInit::new();
+    init.with_method(Method::Get);
+    init.with_headers(headers);
+    let req = Request::new_with_init(&url, &init).map_err(|e| e.to_string())?;
+    stub_fetch(&stub, req).await
+}
+
 pub async fn sync_if_awake(
     env: &Env,
     session_id: &str,

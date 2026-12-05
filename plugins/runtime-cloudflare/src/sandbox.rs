@@ -5,12 +5,33 @@ use nacho_contracts::runtime::{
     SandboxInvokeToolReq, SandboxListToolsReq,
 };
 use nacho_contracts::services;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::api::{self, CloudflareConfig, auth_headers, http_status_error, post_json, worker_endpoint};
 use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::manifest::RUNTIME_ID;
 use crate::sync;
+
+const METHOD_SANDBOX_READ_FILE: &str = "sandbox_read_file";
+const MAX_REL_PATH_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Deserialize)]
+struct SandboxReadFileReq {
+    session_id: String,
+    path: String,
+    max_bytes: usize,
+    #[serde(default)]
+    expected_generation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SandboxReadFileRes {
+    bytes_base64: String,
+    size_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
+}
 
 const SANDBOX_WORKSPACE_TOOLS: [&str; 7] = [
     "read_file",
@@ -42,6 +63,10 @@ pub(crate) async fn dispatch<H: Host>(
         }),
         METHOD_SANDBOX_INVOKE_TOOL => Some(invoke_tool(host, input).await),
         METHOD_SANDBOX_CAPACITY => Some(capacity(host).await),
+        METHOD_SANDBOX_READ_FILE => Some(match decode(input) {
+            Ok(req) => read_file(host, req).await,
+            Err(err) => Err(err),
+        }),
         _ => None,
     }
 }
@@ -130,6 +155,66 @@ fn ensure_detail(config: &CloudflareConfig, status: &ComputeStatus) -> String {
         (Some(tier), None) => format!("{} ({tier})", config.account),
         _ => config.account.clone(),
     }
+}
+
+async fn read_file<H: Host>(host: &H, req: SandboxReadFileReq) -> Result<Value, HostError> {
+    validate_session_id(&req.session_id)?;
+    validate_rel_path(&req.path)?;
+    let config = api::load_config(host).await?;
+    let url = worker_endpoint(&config, &req.session_id, "sandbox/files/export");
+    let body = json!({
+        "path": req.path,
+        "max_bytes": req.max_bytes,
+        "expected_generation": req.expected_generation,
+    });
+    let mut headers = auth_headers(&config);
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    let http_req = HttpRequest {
+        method: "POST".to_owned(),
+        url: url.clone(),
+        headers,
+        body: Some(body.to_string()),
+    };
+    let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
+    if resp.status >= 400 {
+        return Err(parse_export_http_error(&url, resp.status, &resp.body));
+    }
+    let parsed: SandboxReadFileRes = serde_json::from_str(&resp.body)
+        .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))?;
+    encode(&parsed)
+}
+
+fn parse_export_http_error(url: &str, status: u16, body: &str) -> HostError {
+    if let Ok(val) = serde_json::from_str::<Value>(body)
+        && let Some(code) = val.get("error").and_then(Value::as_str)
+    {
+        let msg = val
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or(code);
+        return HostError::new(code, msg);
+    }
+    if status == 413 {
+        return HostError::new("payload_too_large", "file exceeds max_bytes limit");
+    }
+    http_status_error(url, status, body)
+}
+
+fn validate_rel_path(path: &str) -> Result<(), HostError> {
+    if path.is_empty()
+        || path.len() > MAX_REL_PATH_BYTES
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+        || path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(HostError::new(
+            "invalid_path",
+            "path must be a clean workspace-relative path",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_session_id(session_id: &str) -> Result<(), HostError> {

@@ -31,6 +31,10 @@ struct FakeHost {
     http_responses: Mutex<VecDeque<Value>>,
     http_requests: Mutex<Vec<Value>>,
     appended_events: Mutex<Vec<Value>>,
+    projects: Mutex<BTreeMap<String, Value>>,
+    active_project_id: Mutex<Option<String>>,
+    session_projects: Mutex<BTreeMap<String, String>>,
+    fs_writes: Mutex<Vec<Value>>,
 }
 
 impl FakeHost {
@@ -53,6 +57,18 @@ impl FakeHost {
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
             (services::HTTP, "request") => self.http_request(input),
             (services::HTTP, "request_stream") => self.http_stream(input),
+            (services::PROJECTS, "list_session_projects") => self.list_session_projects(),
+            (services::PROJECTS, "get_session_project") => self.get_session_project(input),
+            (services::PROJECTS, "list") => self.list_projects(),
+            (services::FS_LOCAL, "list") => Ok(json!({ "entries": [] })),
+            (services::FS_LOCAL, "read") => Ok(json!({ "content": "", "total_lines": 0 })),
+            (services::FS_LOCAL, "write") => {
+                self.fs_writes
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(input);
+                Ok(Value::Null)
+            }
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -216,6 +232,66 @@ impl FakeHost {
 
     fn emitted(&self) -> Vec<String> {
         self.emitted
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn list_session_projects(&self) -> Result<Value, HostError> {
+        let map = self
+            .session_projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        Ok(json!({ "assignments": map }))
+    }
+
+    fn get_session_project(&self, input: Value) -> Result<Value, HostError> {
+        let sid = input
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let bound = self
+            .session_projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&sid)
+            .cloned();
+        let target_id = bound.or_else(|| {
+            self.active_project_id
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        });
+        let project = target_id.and_then(|id| {
+            self.projects
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&id)
+                .cloned()
+        });
+        Ok(json!({ "session_id": sid, "project": project }))
+    }
+
+    fn list_projects(&self) -> Result<Value, HostError> {
+        let projects: Vec<Value> = self
+            .projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        let active = self
+            .active_project_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        Ok(json!({ "projects": projects, "active_project_id": active }))
+    }
+
+    fn fs_writes(&self) -> Vec<Value> {
+        self.fs_writes
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
@@ -705,6 +781,9 @@ fn native_manifest_matches_cloudflare_contract() {
 
 #[path = "tests_sandbox.rs"]
 mod tests_sandbox;
+
+#[path = "tests_audit1.rs"]
+mod tests_audit1;
 
 #[path = "tests_auth.rs"]
 mod tests_auth;

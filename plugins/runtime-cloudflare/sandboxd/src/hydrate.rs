@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::Json;
@@ -13,6 +14,21 @@ use tokio::process::Command;
 use crate::state::{AppState, safe_rel_path};
 
 const GIT_TIMEOUT_SECS: u64 = 60;
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HydrateMode {
+    #[default]
+    Checkout,
+    Fetch,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitIdentity {
+    pub name: String,
+    pub email: String,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct HydrateReq {
@@ -30,6 +46,12 @@ pub struct HydrateReq {
     pub files: BTreeMap<String, String>,
     #[serde(default)]
     pub deleted_files: Vec<String>,
+    #[serde(default)]
+    pub target_path: Option<String>,
+    #[serde(default)]
+    pub git_identity: Option<GitIdentity>,
+    #[serde(default)]
+    pub mode: HydrateMode,
 }
 
 #[derive(Debug, Deserialize)]
@@ -50,20 +72,113 @@ pub struct HydrateRes {
     pub warning: Option<String>,
 }
 
+pub(crate) fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    std::env::temp_dir().join(format!("{prefix}-{pid}-{seq}.{ext}"))
+}
+
+fn validate_target_path(raw: &str) -> Result<PathBuf, (StatusCode, String)> {
+    if raw.is_empty()
+        || raw.len() > 4096
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.contains('\\')
+        || raw.chars().any(char::is_control)
+    {
+        return Err((StatusCode::BAD_REQUEST, "invalid target_path".to_owned()));
+    }
+    let mut out = PathBuf::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err((StatusCode::BAD_REQUEST, "invalid target_path".to_owned()));
+        }
+        out.push(seg);
+    }
+    Ok(out)
+}
+
+fn resolve_target_root(
+    workspace_dir: &Path,
+    target_path: Option<&str>,
+) -> Result<PathBuf, (StatusCode, String)> {
+    match target_path {
+        Some(raw) => Ok(workspace_dir.join(validate_target_path(raw)?)),
+        None => Ok(workspace_dir.to_path_buf()),
+    }
+}
+
 pub async fn hydrate(
     State(state): State<AppState>,
     Json(req): Json<HydrateReq>,
 ) -> Result<(StatusCode, Json<HydrateRes>), (StatusCode, String)> {
-    fs::create_dir_all(&state.workspace_dir).map_err(internal_err)?;
-    let (source_ok, mut warning) = hydrate_git_source(&state.workspace_dir, &req).await;
-    if let Some(patch) = req.patch.as_deref().filter(|s| !s.trim().is_empty())
-        && let Err(err) = apply_patch(&state.workspace_dir, patch).await
+    let target_root = resolve_target_root(&state.workspace_dir, req.target_path.as_deref())?;
+    fs::create_dir_all(&target_root).map_err(internal_err)?;
+    if req.mode == HydrateMode::Fetch {
+        return hydrate_fetch(&state, &target_root, &req).await;
+    }
+    hydrate_checkout(&state, &target_root, &req).await
+}
+
+async fn hydrate_fetch(
+    state: &AppState,
+    target_root: &Path,
+    req: &HydrateReq,
+) -> Result<(StatusCode, Json<HydrateRes>), (StatusCode, String)> {
+    let Some(bundle) = req
+        .bundle_base64
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "fetch mode requires bundle_base64".to_owned(),
+        ));
+    };
+    if let Err(err) = fetch_bundle_into_origin(target_root, bundle, req.branch.as_deref()).await {
+        return Ok((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(HydrateRes {
+                ok: false,
+                hydrated: state.is_hydrated().await,
+                files_written: 0,
+                files_deleted: 0,
+                warning: Some(err),
+            }),
+        ));
+    }
+    let mut warning = None;
+    if let Some(identity) = req.git_identity.as_ref()
+        && let Err(err) = apply_git_identity(target_root, identity).await
     {
         append_warning(&mut warning, err);
     }
-    let (written, deleted) = apply_overlay(&state.workspace_dir, &req.files, &req.deleted_files)
-        .map_err(internal_err)?;
-    let has_files = workspace_has_entries(&state.workspace_dir);
+    Ok((
+        StatusCode::OK,
+        Json(HydrateRes {
+            ok: true,
+            hydrated: state.is_hydrated().await,
+            files_written: 0,
+            files_deleted: 0,
+            warning,
+        }),
+    ))
+}
+
+async fn hydrate_checkout(
+    state: &AppState,
+    target_root: &Path,
+    req: &HydrateReq,
+) -> Result<(StatusCode, Json<HydrateRes>), (StatusCode, String)> {
+    let (source_ok, mut warning) = hydrate_git_source(target_root, req).await;
+    if let Some(patch) = req.patch.as_deref().filter(|s| !s.trim().is_empty())
+        && let Err(err) = apply_patch(target_root, patch).await
+    {
+        append_warning(&mut warning, err);
+    }
+    let (written, deleted) =
+        apply_overlay(target_root, &req.files, &req.deleted_files).map_err(internal_err)?;
+    let has_files = workspace_has_entries(target_root);
     if !source_ok && !has_files && warning.is_some() {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -76,8 +191,14 @@ pub async fn hydrate(
             }),
         ));
     }
-    if has_files && !state.workspace_dir.join(".git").exists() {
-        let _ = init_baseline_git(&state.workspace_dir, req.branch.as_deref()).await;
+    if has_files && !target_root.join(".git").exists() {
+        let _ = init_baseline_git(target_root, req.branch.as_deref()).await;
+    }
+    if let Some(identity) = req.git_identity.as_ref()
+        && target_root.join(".git").exists()
+        && let Err(err) = apply_git_identity(target_root, identity).await
+    {
+        append_warning(&mut warning, err);
     }
     state.mark_hydrated().await;
     Ok((
@@ -93,8 +214,13 @@ pub async fn hydrate(
 }
 
 async fn hydrate_git_source(root: &Path, req: &HydrateReq) -> (bool, Option<String>) {
-    if let Some(bundle) = req.bundle_base64.as_deref().filter(|s| !s.trim().is_empty()) {
-        return match unpack_bundle(root, bundle, req.branch.as_deref(), req.commit.as_deref()).await
+    if let Some(bundle) = req
+        .bundle_base64
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return match unpack_bundle(root, bundle, req.branch.as_deref(), req.commit.as_deref())
+            .await
         {
             Ok(()) => (true, None),
             Err(err) => (false, Some(err)),
@@ -108,6 +234,18 @@ async fn hydrate_git_source(root: &Path, req: &HydrateReq) -> (bool, Option<Stri
         };
     }
     (false, None)
+}
+
+async fn apply_git_identity(root: &Path, identity: &GitIdentity) -> Result<(), String> {
+    let name = identity.name.trim();
+    let email = identity.email.trim();
+    if !name.is_empty() {
+        run_git(root, &["config", "user.name", name]).await?;
+    }
+    if !email.is_empty() {
+        run_git(root, &["config", "user.email", email]).await?;
+    }
+    Ok(())
 }
 
 fn append_warning(warning: &mut Option<String>, next: String) {
@@ -132,7 +270,11 @@ async fn init_baseline_git(root: &Path, branch: Option<&str>) -> Result<(), Stri
     run_git(root, &["config", "user.name", "Nacho"]).await?;
     run_git(root, &["config", "user.email", "nacho@local"]).await?;
     run_git(root, &["add", "-A"]).await?;
-    run_git(root, &["commit", "-q", "--allow-empty", "-m", "workspace baseline"]).await
+    run_git(
+        root,
+        &["commit", "-q", "--allow-empty", "-m", "workspace baseline"],
+    )
+    .await
 }
 
 pub async fn sync(
@@ -220,26 +362,75 @@ fn apply_overlay(
     Ok((written, deleted))
 }
 
+async fn write_temp_bundle(bundle_b64: &str) -> Result<PathBuf, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(bundle_b64.trim())
+        .map_err(|e| format!("invalid git bundle base64: {e}"))?;
+    let bundle_path = unique_temp_path("nacho-hydrate-bundle", "bundle");
+    fs::write(&bundle_path, bytes).map_err(|e| e.to_string())?;
+    Ok(bundle_path)
+}
+
+async fn fetch_bundle_into_origin(
+    root: &Path,
+    bundle_b64: &str,
+    branch: Option<&str>,
+) -> Result<(), String> {
+    if !root.join(".git").exists() {
+        return Err("cannot fetch into directory without .git".to_owned());
+    }
+    let bundle_path = write_temp_bundle(bundle_b64).await?;
+    let bundle_str = bundle_path.to_string_lossy().into_owned();
+    let res = fetch_bundle_refs(root, &bundle_str, branch).await;
+    let _ = fs::remove_file(&bundle_path);
+    res
+}
+
+async fn fetch_bundle_refs(
+    root: &Path,
+    bundle_str: &str,
+    branch: Option<&str>,
+) -> Result<(), String> {
+    let heads = run_git_stdout(root, &["bundle", "list-heads", bundle_str]).await?;
+    let has_branch_refs = heads
+        .lines()
+        .any(|line| line.split_whitespace().nth(1).is_some_and(|r| r.starts_with("refs/heads/")));
+    if has_branch_refs {
+        run_git(
+            root,
+            &["fetch", "--force", bundle_str, "refs/heads/*:refs/remotes/origin/*"],
+        )
+        .await?;
+        return Ok(());
+    }
+    let target_branch = branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && *b != "HEAD")
+        .unwrap_or("main");
+    let refspec = format!("+HEAD:refs/remotes/origin/{target_branch}");
+    run_git(root, &["fetch", "--force", bundle_str, &refspec]).await
+}
+
 async fn unpack_bundle(
     root: &Path,
     bundle_b64: &str,
     branch: Option<&str>,
     commit: Option<&str>,
 ) -> Result<(), String> {
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(bundle_b64.trim())
-        .map_err(|e| format!("invalid git bundle base64: {e}"))?;
-    let bundle_path = std::env::temp_dir().join("nacho-hydrate.bundle");
-    fs::write(&bundle_path, bytes).map_err(|e| e.to_string())?;
+    let bundle_path = write_temp_bundle(bundle_b64).await?;
     let bundle_str = bundle_path.to_string_lossy().into_owned();
-    let res = if root.join(".git").exists() {
-        run_git(root, &["fetch", &bundle_str, "--force"]).await
-    } else {
+    let fresh = !root.join(".git").exists();
+    let res = if fresh {
         clear_workspace(root).map_err(|e| e.to_string())?;
         run_git(root, &["clone", &bundle_str, "."]).await
+    } else {
+        run_git(root, &["fetch", &bundle_str, "--force"]).await
     };
     let _ = fs::remove_file(&bundle_path);
     res?;
+    if fresh {
+        let _ = run_git(root, &["remote", "remove", "origin"]).await;
+    }
     checkout_target(root, branch, commit, false).await
 }
 
@@ -296,7 +487,7 @@ async fn apply_patch(root: &Path, patch: &str) -> Result<(), String> {
     if !root.join(".git").exists() {
         return Ok(());
     }
-    let patch_path = std::env::temp_dir().join("nacho-hydrate.patch");
+    let patch_path = unique_temp_path("nacho-hydrate-patch", "patch");
     fs::write(&patch_path, patch).map_err(|e| e.to_string())?;
     let patch_str = patch_path.to_string_lossy().into_owned();
     let res = run_git(root, &["apply", "--whitespace=nowarn", &patch_str]).await;
@@ -304,7 +495,7 @@ async fn apply_patch(root: &Path, patch: &str) -> Result<(), String> {
     res
 }
 
-async fn run_git(cwd: &Path, args: &[&str]) -> Result<(), String> {
+async fn run_git_stdout(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args(args)
         .current_dir(cwd)
@@ -315,11 +506,15 @@ async fn run_git(cwd: &Path, args: &[&str]) -> Result<(), String> {
         .map_err(|_| format!("git {:?} timed out after {GIT_TIMEOUT_SECS}s", args))?
         .map_err(|e| format!("git failed: {e}"))?;
     if out.status.success() {
-        Ok(())
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr);
         Err(format!("git {:?} failed: {}", args, stderr.trim()))
     }
+}
+
+async fn run_git(cwd: &Path, args: &[&str]) -> Result<(), String> {
+    run_git_stdout(cwd, args).await.map(|_| ())
 }
 
 fn internal_err(err: std::io::Error) -> (StatusCode, String) {

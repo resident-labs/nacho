@@ -446,6 +446,57 @@ impl NachoSessionDo {
         }
     }
 
+    async fn sandbox_export_file(
+        &self,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let payload: Value = read_json(req).await?;
+        let expected_generation = payload
+            .get("expected_generation")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let export_body = json!({
+            "path": payload.get("path").cloned().unwrap_or(Value::Null),
+            "max_bytes": payload.get("max_bytes").cloned().unwrap_or(Value::Null),
+        });
+        let raw = serde_json::to_string(&export_body).map_err(json_failure)?;
+        match container_cf::export_file(
+            &self.env,
+            session_id,
+            raw,
+            expected_generation.as_deref(),
+        )
+        .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(_) => json_response(
+                &json!({
+                    "error": "sandbox_unavailable",
+                    "message": "Sandbox container binding is unavailable"
+                }),
+                409,
+            ),
+        }
+    }
+
+    async fn sandbox_exec_ws(
+        &self,
+        session_id: &str,
+        req: &Request,
+    ) -> Result<Response, KernelError> {
+        match container_cf::proxy_exec_ws(&self.env, session_id, req).await {
+            Ok(resp) => Ok(resp),
+            Err(err) => json_response(
+                &json!({
+                    "error": "sandbox_unavailable",
+                    "message": err
+                }),
+                503,
+            ),
+        }
+    }
+
     async fn remote_changes(
         &self,
         kernel: &Kernel,
@@ -544,6 +595,11 @@ impl NachoSessionDo {
         let Some((session_id, endpoint)) = split_session_path(&path) else {
             return json_response(&json!({ "error": NOT_FOUND }), 404);
         };
+        match (req.method().as_ref(), endpoint) {
+            ("POST", "sandbox/files/export") => return self.sandbox_export_file(session_id, req).await,
+            ("GET", "sandbox/exec/ws") => return self.sandbox_exec_ws(session_id, req).await,
+            _ => {}
+        }
         let kernel = self.kernel().await?;
         self.dispatch_session(&kernel, session_id, endpoint, req)
             .await

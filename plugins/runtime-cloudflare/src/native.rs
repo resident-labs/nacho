@@ -10,6 +10,7 @@ use crate::cache::RemoteCache;
 use crate::host::{Host, HostError, HostFuture};
 use crate::login_proc::LoginManager;
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
+use crate::stream_exec::{self, SandboxExecStream, StreamExecOpenReq};
 
 pub struct RuntimeCloudflareNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -34,6 +35,20 @@ impl RuntimeCloudflareNativePlugin {
             .ok_or_else(|| {
                 KernelError::plugin("not_mounted", "runtime-cloudflare plugin is not mounted")
             })
+    }
+
+    pub async fn open_exec_stream(
+        &self,
+        req: StreamExecOpenReq,
+    ) -> Result<SandboxExecStream, KernelError> {
+        let ctx = self.context()?;
+        let host = ContextHost::new(ctx);
+        let config = api::load_config(&host).await.map_err(kernel_error)?;
+        let ws_url = stream_exec::ws_exec_url(&config.worker_url, &req.session_id)
+            .map_err(kernel_error)?;
+        stream_exec::open_stream_direct(&ws_url, config.api_token.as_deref(), req)
+            .await
+            .map_err(kernel_error)
     }
 }
 
