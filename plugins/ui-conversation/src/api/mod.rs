@@ -406,7 +406,9 @@ async fn set_model<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Ho
     let Some(provider_id) = state::payload_string(payload, "provider_id") else {
         return Ok(failed("missing provider_id".to_owned()));
     };
-    let Some(model) = state::payload_string(payload, "model") else {
+    let Some(model) =
+        state::payload_string(payload, "model").or_else(|| state::payload_string(payload, "value"))
+    else {
         return Ok(failed("missing model".to_owned()));
     };
     let request = SelectModelReq {

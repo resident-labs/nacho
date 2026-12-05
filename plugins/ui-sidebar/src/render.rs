@@ -7,8 +7,8 @@ use nacho_contracts::session::{ListSessionsRes, SessionMeta};
 use nacho_contracts::storage::{KvListReq, KvListRes};
 use nacho_contracts::ui::{
     Align, AnimationEasing, AnimationKind, AnimationSpec, Axis, BorderSide, ButtonVariant,
-    DropdownItem, DropdownTriggerStyle, Justify, MenuDivider, MenuPlacement, NodeStyle, SurfaceBg,
-    TextSize, UiNode, UiSurface, UiTone, WindowRegion,
+    DropdownItem, DropdownSearch, DropdownTriggerStyle, Justify, MenuDivider, MenuPlacement,
+    NodeStyle, SurfaceBg, TextSize, UiNode, UiSurface, UiTone, WindowRegion,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -544,6 +544,7 @@ fn thread_context_menu(session: &SessionMeta) -> Vec<DropdownItem> {
         DropdownItem {
             id: format!("ctx-copy-id-{}", session.id),
             label: "Copy thread ID".to_owned(),
+            value: None,
             subtitle: Some(session.id.clone()),
             icon: Some("copy".to_owned()),
             badge: None,
@@ -562,6 +563,7 @@ fn thread_context_menu(session: &SessionMeta) -> Vec<DropdownItem> {
         DropdownItem {
             id: format!("ctx-del-thread-{}", session.id),
             label: "Delete thread".to_owned(),
+            value: None,
             subtitle: None,
             icon: Some("x".to_owned()),
             badge: None,
@@ -807,6 +809,8 @@ fn profile_menu(
             repeat: false,
             live: false,
         }),
+        search: DropdownSearch::Auto,
+        custom_action: None,
         items: profile_menu_items(
             studio,
             accounts,
@@ -858,6 +862,7 @@ fn account_menu_item(provider: &AccountProvider, divider: MenuDivider) -> Option
             Some(DropdownItem {
                 id: format!("account-signout-{}", provider.id),
                 label: format!("Sign out of {}", provider.label),
+                value: None,
                 subtitle: Some(sub.to_owned()),
                 icon: Some("log-out".to_owned()),
                 badge: None,
@@ -879,6 +884,7 @@ fn account_menu_item(provider: &AccountProvider, divider: MenuDivider) -> Option
             Some(DropdownItem {
                 id: format!("account-signin-{}", provider.id),
                 label: format!("Sign in to {}", provider.label),
+                value: None,
                 subtitle: provider
                     .detail
                     .clone()
@@ -1022,6 +1028,7 @@ impl MenuItemSpec<'_> {
         DropdownItem {
             id: self.id.to_owned(),
             label: self.label.to_owned(),
+            value: None,
             subtitle: self.subtitle.map(str::to_owned),
             icon: Some(self.icon.to_owned()),
             badge: self.badge.map(str::to_owned),
