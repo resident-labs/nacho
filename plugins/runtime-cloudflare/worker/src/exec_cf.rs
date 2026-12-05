@@ -177,6 +177,13 @@ impl CfExecRouterPlugin {
         }
     }
 
+    pub fn reset_session(&self, session_id: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+    }
+
     fn session_ctx(
         &self,
         session_id: &str,

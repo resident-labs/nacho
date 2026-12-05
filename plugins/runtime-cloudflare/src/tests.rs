@@ -782,6 +782,7 @@ fn native_manifest_matches_cloudflare_contract() {
 #[path = "tests_sandbox.rs"]
 mod tests_sandbox;
 
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "tests_audit1.rs"]
 mod tests_audit1;
 

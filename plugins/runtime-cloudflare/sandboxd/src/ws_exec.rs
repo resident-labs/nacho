@@ -4,6 +4,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::Json;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
@@ -82,7 +83,16 @@ pub async fn exec_ws(State(state): State<AppState>, ws: WebSocketUpgrade) -> imp
     ws.on_upgrade(move |socket| handle_ws(state, socket))
 }
 
+pub async fn exec_drain(State(state): State<AppState>) -> Json<Value> {
+    let drained = state.wait_for_runs_drained(Duration::from_secs(5)).await;
+    Json(json!({
+        "ok": drained,
+        "active_runs": state.active_runs(),
+    }))
+}
+
 async fn handle_ws(state: AppState, socket: WebSocket) {
+    let _run_guard = state.begin_run();
     let (mut ws_tx, mut ws_rx) = socket.split();
     let Some(start) = recv_start_frame(&mut ws_rx).await else {
         let _ = ws_tx.close().await;
@@ -212,6 +222,7 @@ where
             && out_done
             && err_done
         {
+            terminate_process_group(child, pgid).await;
             return code;
         }
         tokio::select! {

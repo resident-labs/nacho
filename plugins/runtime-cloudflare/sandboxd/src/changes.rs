@@ -4,7 +4,9 @@ use std::path::Path;
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use serde::Serialize;
+use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::state::{
@@ -55,26 +57,39 @@ pub struct ChangesPayload {
     pub diffs: BTreeMap<String, GitFileDiff>,
 }
 
-pub async fn get_changes(State(state): State<AppState>) -> Json<ChangesPayload> {
-    Json(collect_changes(&state).await)
+pub async fn get_changes(
+    State(state): State<AppState>,
+) -> Result<Json<ChangesPayload>, (StatusCode, Json<Value>)> {
+    for _ in 0..2 {
+        let before = state.workspace_id().await;
+        let mut payload = collect_changes_raw(&state).await;
+        let after = state.workspace_id().await;
+        if before == after {
+            payload.workspace_id = before;
+            return Ok(Json(payload));
+        }
+    }
+    Err((
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "workspace_changed",
+            "message": "workspace identity changed while collecting changes"
+        })),
+    ))
 }
 
 pub async fn collect_delta(
     state: &AppState,
 ) -> (BTreeMap<String, String>, Vec<String>) {
-    let payload = collect_changes(state).await;
+    let payload = collect_changes_raw(state).await;
     (payload.files, payload.deleted_files)
 }
 
-pub async fn collect_changes(state: &AppState) -> ChangesPayload {
-    let workspace_id = state.workspace_id().await;
-    let mut payload = if state.workspace_dir.join(".git").exists() {
-        collect_git_changes(&state.workspace_dir).await
-    } else {
-        collect_hash_changes(state).await
-    };
-    payload.workspace_id = workspace_id;
-    payload
+async fn collect_changes_raw(state: &AppState) -> ChangesPayload {
+    if state.workspace_dir.join(".git").exists() {
+        return collect_git_changes(&state.workspace_dir).await;
+    }
+    collect_hash_changes(state).await
 }
 
 struct ChangeAcc {

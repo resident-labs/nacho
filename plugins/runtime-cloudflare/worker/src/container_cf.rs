@@ -274,6 +274,25 @@ pub async fn hydrate_direct(
     Ok(Some(resp))
 }
 
+pub async fn hydrate_fetch_if_awake(
+    env: &Env,
+    session_id: &str,
+    payload: &Value,
+) -> Result<Option<Response>, String> {
+    if !has_container_binding(env) {
+        return Ok(None);
+    }
+    let current = status(env, session_id).await;
+    let hydrated = current
+        .detail
+        .as_deref()
+        .is_some_and(|d| d.contains("hydrated") || d.contains("Hydrated"));
+    if current.state != ComputeState::Awake || !hydrated {
+        return Ok(None);
+    }
+    hydrate_direct(env, session_id, payload).await
+}
+
 pub async fn reset(env: &Env, session_id: &str) -> Result<Option<Response>, String> {
     if !has_container_binding(env) {
         return Ok(None);

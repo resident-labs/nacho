@@ -33,7 +33,7 @@ export class SandboxContainer extends DurableObject {
     this.hydrated = false;
     this.inFlight = 0;
     this.sessionId = null;
-    this.generation = 0;
+    this.generation = null;
     this.sleeping = false;
     this.activeSockets = new Set();
     const container = ctx.container;
@@ -44,7 +44,7 @@ export class SandboxContainer extends DurableObject {
           this.sessionId = stored;
         }
         const storedGen = await ctx.storage.get(GENERATION_KEY);
-        if (typeof storedGen === "number" && Number.isFinite(storedGen) && storedGen >= 0) {
+        if (typeof storedGen === "string" && storedGen.length > 0) {
           this.generation = storedGen;
         }
       } catch (_) {}
@@ -183,10 +183,9 @@ export class SandboxContainer extends DurableObject {
     }
     if (!container.running) {
       this.hydrated = false;
-      this.generation += 1;
-      try {
-        await this.ctx.storage.put(GENERATION_KEY, this.generation);
-      } catch (_) {}
+      const nextGeneration = crypto.randomUUID();
+      await this.ctx.storage.put(GENERATION_KEY, nextGeneration);
+      this.generation = nextGeneration;
       await container.start({ enableInternet: true });
       await this.renewTimeout(container);
       await this.waitUntilReady(container);
@@ -261,8 +260,8 @@ export class SandboxContainer extends DurableObject {
         { status: 400 }
       );
     }
-    const genBefore = String(this.generation);
-    if (expected !== genBefore) {
+    const genBefore = this.generation;
+    if (!genBefore || expected !== genBefore) {
       return Response.json(
         {
           error: "sandbox_generation_changed",
@@ -282,12 +281,12 @@ export class SandboxContainer extends DurableObject {
     this.inFlight += 1;
     try {
       const resp = await port.fetch(proxied);
-      if (this.sleeping || !container.running || String(this.generation) !== genBefore) {
+      if (this.sleeping || !container.running || this.generation !== genBefore) {
         return Response.json(
           {
             error: "sandbox_generation_changed",
             message: "Sandbox generation changed during file export",
-            generation: String(this.generation),
+            generation: this.generation,
           },
           { status: 409 }
         );
@@ -297,12 +296,12 @@ export class SandboxContainer extends DurableObject {
         return resp;
       }
       const data = await resp.json();
-      if (this.sleeping || !container.running || String(this.generation) !== genBefore) {
+      if (this.sleeping || !container.running || this.generation !== genBefore) {
         return Response.json(
           {
             error: "sandbox_generation_changed",
             message: "Sandbox generation changed during file export",
-            generation: String(this.generation),
+            generation: this.generation,
           },
           { status: 409 }
         );
@@ -334,12 +333,12 @@ export class SandboxContainer extends DurableObject {
     const expected = (request.headers.get("x-nacho-expected-generation") || "").trim();
     if (expected) {
       const existing = this.ctx.container;
-      if (!existing || !existing.running || expected !== String(this.generation)) {
+      if (!existing || !existing.running || !this.generation || expected !== this.generation) {
         return Response.json(
           {
             error: "sandbox_generation_changed",
             message: "Sandbox container generation does not match expected generation",
-            generation: String(this.generation),
+            generation: this.generation,
           },
           { status: 409 }
         );
@@ -349,8 +348,8 @@ export class SandboxContainer extends DurableObject {
     let ticker = null;
     try {
       const container = await this.ensureRunning();
-      const genAtOpen = String(this.generation);
-      if (this.sleeping || (expected && expected !== genAtOpen)) {
+      const genAtOpen = this.generation;
+      if (this.sleeping || !genAtOpen || (expected && expected !== genAtOpen)) {
         this.inFlight = Math.max(0, this.inFlight - 1);
         return Response.json(
           {
@@ -385,7 +384,7 @@ export class SandboxContainer extends DurableObject {
         return upstream;
       }
       const containerWs = upstream.webSocket;
-      if (this.sleeping || String(this.generation) !== genAtOpen) {
+      if (this.sleeping || this.generation !== genAtOpen) {
         clearInterval(ticker);
         this.inFlight = Math.max(0, this.inFlight - 1);
         try {
@@ -396,7 +395,7 @@ export class SandboxContainer extends DurableObject {
           {
             error: this.sleeping ? "sandbox_unavailable" : "sandbox_generation_changed",
             message: "Sandbox state changed during WebSocket upgrade",
-            generation: String(this.generation),
+            generation: this.generation,
           },
           { status: 409 }
         );
@@ -486,7 +485,7 @@ export class SandboxContainer extends DurableObject {
         state: running ? "awake" : "sleeping",
         instance_size: this.instanceSize(),
         hydrated: running && this.hydrated,
-        generation: this.generation > 0 ? String(this.generation) : null,
+        generation: this.generation,
         r2_enabled: Boolean(this.r2Bucket()),
         detail: running
           ? this.hydrated
@@ -502,6 +501,10 @@ export class SandboxContainer extends DurableObject {
         await this.drainInFlight();
         const container = this.ctx.container;
         if (container && container.running) {
+          try {
+            const port = container.getTcpPort(SANDBOX_PORT);
+            await port.fetch(new Request("http://sandbox.internal/exec/drain", { method: "POST" }));
+          } catch (_) {}
           await this.snapshotToR2(container);
           await container.destroy();
         }
@@ -517,6 +520,12 @@ export class SandboxContainer extends DurableObject {
     }
     if (url.pathname === "/exec/ws") {
       return this.handleExecWs(request);
+    }
+    if (this.sleeping) {
+      return Response.json(
+        { error: "sandbox_unavailable", message: "Sandbox container is sleeping" },
+        { status: 409 }
+      );
     }
     const container = await this.ensureRunning();
     const port = container.getTcpPort(SANDBOX_PORT);

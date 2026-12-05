@@ -11,7 +11,7 @@ use nacho_contracts::agent::{ResumeReq, RunTurnReq};
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::services;
 use nacho_contracts::session::GetEventsReq;
-use nacho_contracts::workspace::{SnapshotReq, SnapshotRes, WriteFileReq};
+use nacho_contracts::workspace::{DeleteFileReq, SnapshotReq, SnapshotRes, WriteFileReq};
 use nacho_durable_loop::DurableLoopNativePlugin;
 use nacho_github::GithubNativePlugin;
 use nacho_kernel::{Kernel, KernelError, Payload, PluginInstance};
@@ -423,6 +423,21 @@ impl NachoSessionDo {
         if let Some(obj) = raw.as_object_mut() {
             obj.remove("remote_url");
         }
+        if raw.get("mode").and_then(Value::as_str) == Some("fetch") {
+            return match container_cf::hydrate_fetch_if_awake(&self.env, session_id, &raw)
+                .await
+                .map_err(|err| KernelError::plugin("container_hydrate", err))?
+            {
+                Some(resp) => Ok(resp),
+                None => json_response(
+                    &json!({
+                        "error": "sandbox_unavailable",
+                        "message": "Sandbox container must be awake and hydrated for fetch"
+                    }),
+                    409,
+                ),
+            };
+        }
         if let Ok(mut hydration) = serde_json::from_value::<RepoHydration>(raw.clone()) {
             hydration.remote_url = None;
             let payload = json!({
@@ -447,7 +462,47 @@ impl NachoSessionDo {
         json_response(&json!({ "ok": true, "workspace_id": workspace_id }), 200)
     }
 
-    async fn reset_workspace(&self, session_id: &str) -> Result<Response, KernelError> {
+    async fn reset_workspace(
+        &self,
+        kernel: &Kernel,
+        session_id: &str,
+    ) -> Result<Response, KernelError> {
+        if let Some(router) = self.exec_router.borrow().clone() {
+            router.reset_session(session_id);
+        }
+        let snap_req = SnapshotReq {
+            session_id: session_id.to_owned(),
+        };
+        if let Ok(out) = kernel
+            .call_service(
+                services::WORKSPACE,
+                "snapshot",
+                Payload::json(&snap_req)?,
+            )
+            .await
+            && let Ok(snap) = out.parse_json::<SnapshotRes>()
+        {
+            for path in snap.files.keys() {
+                let del = DeleteFileReq {
+                    session_id: session_id.to_owned(),
+                    path: path.clone(),
+                };
+                let _ = kernel
+                    .call_service(services::WORKSPACE, "delete_file", Payload::json(&del)?)
+                    .await;
+            }
+        }
+        let empty_hydration = json!({
+            "session_id": session_id,
+            "hydration": RepoHydration::default(),
+        });
+        let _ = kernel
+            .call_service(
+                services::WORKSPACE,
+                "set_hydration",
+                Payload::json(&empty_hydration)?,
+            )
+            .await;
         if let Some(resp) = container_cf::reset(&self.env, session_id)
             .await
             .map_err(|err| KernelError::plugin("container_reset", err))?
@@ -536,6 +591,10 @@ impl NachoSessionDo {
         kernel: &Kernel,
         session_id: &str,
     ) -> Result<Response, KernelError> {
+        if let Ok(Some(container_changes)) = container_cf::fetch_changes(&self.env, session_id).await
+        {
+            return json_response(&container_changes, 200);
+        }
         let snapshot_req = SnapshotReq {
             session_id: session_id.to_owned(),
         };
@@ -547,16 +606,6 @@ impl NachoSessionDo {
             )
             .await?;
         let snap: SnapshotRes = out.parse_json()?;
-        let router = self.exec_router.borrow().clone();
-        if let Some(router) = router
-            && let Err(err) = router.sync_to_container(session_id, &snap.files).await
-        {
-            tracing::warn!(session_id, error = %err, "container vfs sync failed before changes");
-        }
-        if let Ok(Some(container_changes)) = container_cf::fetch_changes(&self.env, session_id).await
-        {
-            return json_response(&container_changes, 200);
-        }
         json_response(
             &json!({
                 "source": "isolate_vfs",
@@ -656,7 +705,7 @@ impl NachoSessionDo {
             ("GET", "workspace") => self.get_workspace(kernel, session_id).await,
             ("POST", "workspace") => self.sync_workspace(kernel, session_id, req).await,
             ("POST", "hydrate") => self.set_hydration(kernel, session_id, req).await,
-            ("POST", "reset") => self.reset_workspace(session_id).await,
+            ("POST", "reset") => self.reset_workspace(kernel, session_id).await,
             ("GET", "compute/status") => self.compute_status(session_id).await,
             ("POST", "compute/sleep") => self.compute_sleep(session_id).await,
             ("GET", "changes") => self.remote_changes(kernel, session_id).await,

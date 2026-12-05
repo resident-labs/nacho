@@ -100,37 +100,81 @@ fn parse_target_segments(raw: &str) -> Result<Vec<&str>, (StatusCode, String)> {
     Ok(segs)
 }
 
-fn ensure_non_symlink_dir(path: &Path) -> Result<(), (StatusCode, String)> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "target_path cannot traverse symlinks or non-directories".to_owned(),
-                ));
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(path).map_err(internal_err)?;
-            let meta = fs::symlink_metadata(path).map_err(internal_err)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "target_path cannot traverse symlinks or non-directories".to_owned(),
-                ));
-            }
-            Ok(())
-        }
-        Err(err) => Err(internal_err(err)),
+#[cfg(unix)]
+fn open_dir_nofollow(path: &Path) -> Result<std::os::fd::OwnedFd, (StatusCode, String)> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid workspace root".to_owned()))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        let status = match err.raw_os_error() {
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        return Err((status, format!("cannot open directory without following symlinks: {err}")));
     }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
+#[cfg(unix)]
+fn open_or_create_subdir_nofollow(
+    dir_fd: &std::os::fd::OwnedFd,
+    segment: &str,
+) -> Result<std::os::fd::OwnedFd, (StatusCode, String)> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let cseg = CString::new(segment)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid target_path".to_owned()))?;
+    let mk = unsafe { libc::mkdirat(dir_fd.as_raw_fd(), cseg.as_ptr(), 0o755) };
+    if mk < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err((StatusCode::BAD_REQUEST, format!("cannot create target_path: {err}")));
+        }
+    }
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), cseg.as_ptr(), flags) };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("target_path cannot traverse symlinks or non-directories: {err}"),
+        ));
+    }
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
 fn resolve_target_root(
     workspace_dir: &Path,
     target_path: Option<&str>,
 ) -> Result<PathBuf, (StatusCode, String)> {
-    ensure_non_symlink_dir(workspace_dir)?;
+    if !workspace_dir.exists() {
+        fs::create_dir_all(workspace_dir).map_err(internal_err)?;
+    }
+    let mut dir_fd = open_dir_nofollow(workspace_dir)?;
+    let Some(raw) = target_path else {
+        return Ok(workspace_dir.to_path_buf());
+    };
+    let segments = parse_target_segments(raw)?;
+    let mut cur = workspace_dir.to_path_buf();
+    for seg in segments {
+        dir_fd = open_or_create_subdir_nofollow(&dir_fd, seg)?;
+        cur.push(seg);
+    }
+    Ok(cur)
+}
+
+#[cfg(not(unix))]
+fn resolve_target_root(
+    workspace_dir: &Path,
+    target_path: Option<&str>,
+) -> Result<PathBuf, (StatusCode, String)> {
+    fs::create_dir_all(workspace_dir).map_err(internal_err)?;
     let Some(raw) = target_path else {
         return Ok(workspace_dir.to_path_buf());
     };
@@ -138,7 +182,7 @@ fn resolve_target_root(
     let mut cur = workspace_dir.to_path_buf();
     for seg in segments {
         cur.push(seg);
-        ensure_non_symlink_dir(&cur)?;
+        fs::create_dir_all(&cur).map_err(internal_err)?;
     }
     Ok(cur)
 }
@@ -330,7 +374,7 @@ pub async fn sync(
 }
 
 pub async fn reset(State(state): State<AppState>) -> Result<Json<HydrateRes>, (StatusCode, String)> {
-    clear_workspace(&state.workspace_dir).map_err(internal_err)?;
+    clear_workspace_confined(&state.workspace_dir)?;
     let mut guard = state.inner.write().await;
     guard.hydrated = false;
     guard.workspace_id = None;
@@ -345,20 +389,95 @@ pub async fn reset(State(state): State<AppState>) -> Result<Json<HydrateRes>, (S
     }))
 }
 
-fn clear_workspace(root: &Path) -> std::io::Result<()> {
+#[cfg(unix)]
+fn clear_workspace_confined(root: &Path) -> Result<(), (StatusCode, String)> {
     if !root.exists() {
-        return fs::create_dir_all(root);
+        return fs::create_dir_all(root).map_err(internal_err);
     }
-    for entry in fs::read_dir(root)? {
-        let path = entry?.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_dir() {
-            fs::remove_dir_all(&path)?;
-        } else {
-            fs::remove_file(&path)?;
+    let dir_fd = open_dir_nofollow(root)?;
+    clear_dir_fd(&dir_fd).map_err(internal_err)
+}
+
+#[cfg(not(unix))]
+fn clear_workspace_confined(root: &Path) -> Result<(), (StatusCode, String)> {
+    clear_workspace(root).map_err(internal_err)
+}
+
+#[cfg(unix)]
+fn clear_dir_fd(dir_fd: &std::os::fd::OwnedFd) -> std::io::Result<()> {
+    use std::ffi::CStr;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let dup_fd = unsafe { libc::dup(dir_fd.as_raw_fd()) };
+    if dup_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        unsafe { libc::close(dup_fd) };
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut entries = Vec::new();
+    loop {
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            break;
+        }
+        let name = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+        if name.to_bytes() != b"." && name.to_bytes() != b".." {
+            entries.push(name.to_owned());
+        }
+    }
+    unsafe { libc::closedir(dirp) };
+    for name in entries {
+        let rc = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) };
+        if rc == 0 {
+            continue;
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::EISDIR) | Some(libc::EPERM)) {
+            return Err(err);
+        }
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let child_fd = unsafe { libc::openat(dir_fd.as_raw_fd(), name.as_ptr(), flags) };
+        if child_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let child = unsafe { std::os::fd::OwnedFd::from_raw_fd(child_fd) };
+        clear_dir_fd(&child)?;
+        let rm = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+        if rm < 0 {
+            return Err(std::io::Error::last_os_error());
         }
     }
     Ok(())
+}
+
+fn clear_workspace(root: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        if !root.exists() {
+            return fs::create_dir_all(root);
+        }
+        let dir_fd = open_dir_nofollow(root)
+            .map_err(|(_, msg)| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+        return clear_dir_fd(&dir_fd);
+    }
+    #[cfg(not(unix))]
+    {
+        if !root.exists() {
+            return fs::create_dir_all(root);
+        }
+        for entry in fs::read_dir(root)? {
+            let path = entry?.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_dir() {
+                fs::remove_dir_all(&path)?;
+            } else {
+                fs::remove_file(&path)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn apply_overlay(

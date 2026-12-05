@@ -4,9 +4,10 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 
 pub const MAX_SYNC_FILE_BYTES: u64 = 512 * 1024;
 pub const SKIP_DIRS: [&str; 6] = ["target", ".git", "node_modules", ".wrangler", "dist", "build"];
@@ -18,6 +19,21 @@ pub struct AppState {
     pub persist_dir: PathBuf,
     pub started_at: Instant,
     pub inner: Arc<RwLock<SandboxMeta>>,
+    active_runs: Arc<AtomicUsize>,
+    runs_drained: Arc<Notify>,
+}
+
+pub struct ActiveRunGuard {
+    active_runs: Arc<AtomicUsize>,
+    runs_drained: Arc<Notify>,
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        if self.active_runs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.runs_drained.notify_waiters();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -35,6 +51,38 @@ impl AppState {
             persist_dir,
             started_at: Instant::now(),
             inner: Arc::new(RwLock::new(SandboxMeta::default())),
+            active_runs: Arc::new(AtomicUsize::new(0)),
+            runs_drained: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn begin_run(&self) -> ActiveRunGuard {
+        self.active_runs.fetch_add(1, Ordering::AcqRel);
+        ActiveRunGuard {
+            active_runs: Arc::clone(&self.active_runs),
+            runs_drained: Arc::clone(&self.runs_drained),
+        }
+    }
+
+    pub fn active_runs(&self) -> usize {
+        self.active_runs.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_for_runs_drained(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.active_runs.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            let notified = self.runs_drained.notified();
+            if self.active_runs.load(Ordering::Acquire) == 0 {
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let _ = tokio::time::timeout(deadline - now, notified).await;
         }
     }
 

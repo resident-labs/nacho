@@ -50,6 +50,7 @@ pub fn router(state: AppState) -> Router {
         .route("/exec", post(exec::exec_sync))
         .route("/exec/stream", post(exec::exec_stream))
         .route("/exec/ws", get(ws_exec::exec_ws))
+        .route("/exec/drain", post(ws_exec::exec_drain))
         .route("/files/export", post(export::export_file))
         .route("/changes", get(changes::get_changes))
         .route("/storage/export", get(storage::export_scope))

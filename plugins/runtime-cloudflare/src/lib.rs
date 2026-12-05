@@ -24,7 +24,7 @@ mod provision;
 mod sandbox;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod store;
-#[cfg(feature = "native")]
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod stream_exec;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod sync;
@@ -33,7 +33,7 @@ mod tests;
 
 #[cfg(feature = "native")]
 pub use native::RuntimeCloudflareNativePlugin;
-#[cfg(feature = "native")]
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use stream_exec::{
     ExportFileReq, ExportFileRes, HostStreamCommand, SandboxExecStream, SandboxStreamEvent,
     StreamExecError, StreamExecOpenReq, StreamExecStart,

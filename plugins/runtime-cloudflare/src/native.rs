@@ -10,6 +10,7 @@ use crate::cache::RemoteCache;
 use crate::host::{Host, HostError, HostFuture};
 use crate::login_proc::LoginManager;
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::stream_exec::{
     self, ExportFileReq, ExportFileRes, SandboxExecStream, StreamExecOpenReq,
 };
@@ -39,6 +40,7 @@ impl RuntimeCloudflareNativePlugin {
             })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn open_exec_stream(
         &self,
         req: StreamExecOpenReq,
@@ -53,6 +55,7 @@ impl RuntimeCloudflareNativePlugin {
             .map_err(|err| KernelError::plugin(err.code, err.message))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn export_workspace_file(
         &self,
         req: &ExportFileReq,

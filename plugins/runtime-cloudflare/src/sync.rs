@@ -618,6 +618,31 @@ pub(crate) async fn pull_changes<H: Host>(
     apply_pulled_changes(host, &project.root_path, payload).await
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn destination_has_symlink(root_path: &str, rel_path: &str) -> bool {
+    let root = std::path::Path::new(root_path);
+    if let Ok(meta) = std::fs::symlink_metadata(root)
+        && meta.file_type().is_symlink()
+    {
+        return true;
+    }
+    let mut cur = root.to_path_buf();
+    for seg in rel_path.split('/') {
+        cur.push(seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_arch = "wasm32")]
+fn destination_has_symlink(_root_path: &str, _rel_path: &str) -> bool {
+    false
+}
+
 async fn apply_pulled_changes<H: Host>(
     host: &H,
     root_path: &str,
@@ -625,7 +650,7 @@ async fn apply_pulled_changes<H: Host>(
 ) -> Result<PullChangesRes, HostError> {
     let mut applied = Vec::new();
     for (path, content) in payload.files {
-        if !is_safe_rel(&path) {
+        if !is_safe_rel(&path) || destination_has_symlink(root_path, &path) {
             continue;
         }
         let req = LocalFsWriteReq {
@@ -636,17 +661,11 @@ async fn apply_pulled_changes<H: Host>(
         call_void(host, services::FS_LOCAL, "write", &req).await?;
         applied.push(path);
     }
-    let mut deleted = Vec::new();
-    for path in payload.deleted_files {
-        if !is_safe_rel(&path) {
-            continue;
-        }
-        let escaped = path.replace('\'', "'\\''");
-        let cmd = format!("rm -f -- '{escaped}'");
-        if run_git(host, root_path, &cmd).await.is_ok() {
-            deleted.push(path);
-        }
-    }
+    let deleted: Vec<String> = payload
+        .deleted_files
+        .into_iter()
+        .filter(|path| is_safe_rel(path) && !destination_has_symlink(root_path, path))
+        .collect();
     let message = if applied.is_empty() && deleted.is_empty() {
         Some("Cloud workspace has no changes to pull.".to_owned())
     } else {
@@ -667,7 +686,9 @@ fn is_safe_rel(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.starts_with('\\')
-        && !path.split(['/', '\\']).any(|seg| seg == "..")
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && !path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
 async fn get_json<H, Res>(
