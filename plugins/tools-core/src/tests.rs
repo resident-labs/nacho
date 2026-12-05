@@ -132,7 +132,7 @@ impl FakeHost {
                     .unwrap_or_else(|error| error.into_inner())
                     .get(&req.session_id)
                     .cloned()
-                    .unwrap_or_else(|| SessionComputeRes {
+                    .unwrap_or(SessionComputeRes {
                         session_id: req.session_id,
                         override_provider_id: None,
                         pin: None,

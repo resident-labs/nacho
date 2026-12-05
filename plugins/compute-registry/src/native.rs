@@ -9,7 +9,9 @@ use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginIns
 use serde_json::Value;
 
 use crate::api;
-use crate::host::{Host, HostError, HostFuture, PlacementGuard};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::host::PlacementGuard;
+use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
 #[cfg(not(target_arch = "wasm32"))]
