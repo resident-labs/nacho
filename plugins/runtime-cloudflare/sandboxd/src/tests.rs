@@ -118,7 +118,7 @@ async fn sync_skips_unchanged_files() {
 }
 
 #[tokio::test]
-async fn failed_remote_hydrate_without_files_does_not_mark_hydrated() {
+async fn failed_bundle_hydrate_without_files_does_not_mark_hydrated() {
     let (_dir, app) = new_test_app();
 
     let (status, res) = call_json(
@@ -126,7 +126,7 @@ async fn failed_remote_hydrate_without_files_does_not_mark_hydrated() {
         Method::POST,
         "/hydrate",
         Some(json!({
-            "remote_url": "file:///definitely-does-not-exist-repo",
+            "bundle_base64": "not-valid-base64!!!",
             "files": {},
             "deleted_files": []
         })),
@@ -199,12 +199,12 @@ fn git_ok(dir: &std::path::Path, args: &[&str]) -> String {
 }
 
 #[tokio::test]
-async fn hydrate_fetches_detached_commit_from_remote() {
+async fn hydrate_checks_out_detached_commit_from_bundle() {
+    use base64::Engine as _;
     let origin = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
     git_ok(origin.path(), &["init", "-b", "main"]);
     git_ok(origin.path(), &["config", "user.name", "Test"]);
     git_ok(origin.path(), &["config", "user.email", "test@local"]);
-    git_ok(origin.path(), &["config", "uploadpack.allowAnySHA1InWant", "true"]);
     std::fs::write(origin.path().join("app.py"), "VERSION = 1\n").unwrap_or_else(|_| unreachable!());
     git_ok(origin.path(), &["add", "."]);
     git_ok(origin.path(), &["commit", "-m", "first"]);
@@ -213,14 +213,19 @@ async fn hydrate_fetches_detached_commit_from_remote() {
     git_ok(origin.path(), &["add", "."]);
     git_ok(origin.path(), &["commit", "-m", "second"]);
 
+    let bundle_file = origin.path().join("repo.bundle");
+    let bundle_str = bundle_file.to_string_lossy().into_owned();
+    git_ok(origin.path(), &["bundle", "create", &bundle_str, "refs/heads/main"]);
+    let bundle_b64 = base64::engine::general_purpose::STANDARD
+        .encode(std::fs::read(&bundle_file).unwrap_or_else(|_| unreachable!()));
+
     let (dir, app) = new_test_app();
-    let remote_url = format!("file://{}", origin.path().display());
     let (status, hydrated) = call_json(
         &app,
         Method::POST,
         "/hydrate",
         Some(json!({
-            "remote_url": remote_url,
+            "bundle_base64": bundle_b64,
             "branch": "HEAD",
             "commit": first_sha,
             "files": {}
@@ -235,14 +240,14 @@ async fn hydrate_fetches_detached_commit_from_remote() {
 }
 
 #[tokio::test]
-async fn hydrate_fallback_after_failed_remote_supports_chunked_sync_and_changes() {
+async fn hydrate_fallback_after_failed_bundle_supports_chunked_sync_and_changes() {
     let (dir, app) = new_test_app();
     let (status, _) = call_json(
         &app,
         Method::POST,
         "/hydrate",
         Some(json!({
-            "remote_url": "file:///nonexistent-repo-for-fallback-test",
+            "bundle_base64": "!!!invalid!!!",
             "files": {}
         })),
     )

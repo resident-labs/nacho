@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use futures_util::{SinkExt, StreamExt};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
@@ -17,13 +18,41 @@ use crate::host::{Host, HostError, call_json};
 const CHANNEL_CAP: usize = 256;
 const MAX_REL_PATH_BYTES: usize = 4096;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamExecError {
+    pub code: String,
+    pub message: String,
+}
+
+impl StreamExecError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for StreamExecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for StreamExecError {}
+
+impl From<HostError> for StreamExecError {
+    fn from(err: HostError) -> Self {
+        Self::new(err.code, err.message)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportFileReq {
     pub session_id: String,
     pub path: String,
     pub max_bytes: usize,
-    #[serde(default)]
-    pub expected_generation: Option<String>,
+    pub expected_generation: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,7 +141,7 @@ impl SandboxExecStream {
         self.evt_rx.recv().await
     }
 
-    pub async fn send_tool_result(&self, id: String, result: Value) -> Result<(), HostError> {
+    pub async fn send_tool_result(&self, id: String, result: Value) -> Result<(), StreamExecError> {
         self.send_command(HostStreamCommand::ToolRes {
             id,
             result: Some(result),
@@ -121,7 +150,7 @@ impl SandboxExecStream {
         .await
     }
 
-    pub async fn send_tool_error(&self, id: String, error: Value) -> Result<(), HostError> {
+    pub async fn send_tool_error(&self, id: String, error: Value) -> Result<(), StreamExecError> {
         self.send_command(HostStreamCommand::ToolRes {
             id,
             result: None,
@@ -130,7 +159,7 @@ impl SandboxExecStream {
         .await
     }
 
-    pub async fn cancel(&self) -> Result<(), HostError> {
+    pub async fn cancel(&self) -> Result<(), StreamExecError> {
         self.send_command(HostStreamCommand::Cancel).await
     }
 
@@ -138,11 +167,11 @@ impl SandboxExecStream {
         self.pump.abort();
     }
 
-    async fn send_command(&self, command: HostStreamCommand) -> Result<(), HostError> {
+    async fn send_command(&self, command: HostStreamCommand) -> Result<(), StreamExecError> {
         self.cmd_tx
             .send(command)
             .await
-            .map_err(|_| HostError::new("sandbox_stream_closed", "sandbox exec stream closed"))
+            .map_err(|_| StreamExecError::new("sandbox_stream_closed", "sandbox exec stream closed"))
     }
 }
 
@@ -152,7 +181,7 @@ impl Drop for SandboxExecStream {
     }
 }
 
-pub fn ws_exec_url(worker_url: &str, session_id: &str) -> Result<String, HostError> {
+pub fn ws_exec_url(worker_url: &str, session_id: &str) -> Result<String, StreamExecError> {
     validate_session_id(session_id)?;
     let trimmed = worker_url.trim().trim_end_matches('/');
     let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
@@ -162,7 +191,7 @@ pub fn ws_exec_url(worker_url: &str, session_id: &str) -> Result<String, HostErr
     } else if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
         trimmed.to_owned()
     } else {
-        return Err(HostError::new(
+        return Err(StreamExecError::new(
             "invalid_config",
             "worker_url must start with http://, https://, ws://, or wss://",
         ));
@@ -174,14 +203,21 @@ pub(crate) async fn export_file_via_host<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     req: &ExportFileReq,
-) -> Result<ExportFileRes, HostError> {
+) -> Result<ExportFileRes, StreamExecError> {
     validate_session_id(&req.session_id)?;
     validate_rel_path(&req.path)?;
+    let expected = req.expected_generation.trim();
+    if expected.is_empty() {
+        return Err(StreamExecError::new(
+            "invalid_input",
+            "expected_generation is required",
+        ));
+    }
     let url = worker_endpoint(config, &req.session_id, "sandbox/files/export");
     let body = json!({
         "path": req.path,
         "max_bytes": req.max_bytes,
-        "expected_generation": req.expected_generation,
+        "expected_generation": expected,
     });
     let mut headers = auth_headers(config);
     headers.insert("content-type".to_owned(), "application/json".to_owned());
@@ -195,36 +231,43 @@ pub(crate) async fn export_file_via_host<H: Host>(
     if resp.status >= 400 {
         return Err(parse_export_http_error(&url, resp.status, &resp.body));
     }
-    serde_json::from_str(&resp.body)
-        .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))
+    let parsed: ExportFileRes = serde_json::from_str(&resp.body)
+        .map_err(|error| StreamExecError::new("cloudflare_decode", error.to_string()))?;
+    if parsed.generation.as_deref() != Some(expected) {
+        return Err(StreamExecError::new(
+            "sandbox_generation_changed",
+            "exported file generation does not match expected generation",
+        ));
+    }
+    Ok(parsed)
 }
 
-fn parse_export_http_error(url: &str, status: u16, body: &str) -> HostError {
+fn parse_export_http_error(url: &str, status: u16, body: &str) -> StreamExecError {
     if let Ok(val) = serde_json::from_str::<Value>(body)
         && let Some(code) = val.get("error").and_then(Value::as_str)
     {
         let msg = val.get("message").and_then(Value::as_str).unwrap_or(code);
-        return HostError::new(code, msg);
+        return StreamExecError::new(code, msg);
     }
     if status == 413 {
-        return HostError::new("payload_too_large", "file exceeds max_bytes limit");
+        return StreamExecError::new("payload_too_large", "file exceeds max_bytes limit");
     }
-    http_status_error(url, status, body)
+    http_status_error(url, status, body).into()
 }
 
-fn validate_session_id(session_id: &str) -> Result<(), HostError> {
+fn validate_session_id(session_id: &str) -> Result<(), StreamExecError> {
     if session_id.is_empty()
         || matches!(session_id, "." | "..")
         || session_id
             .chars()
             .any(|ch| matches!(ch, '/' | '?' | '#') || ch.is_whitespace() || ch.is_control())
     {
-        return Err(HostError::new("invalid_input", "invalid session_id"));
+        return Err(StreamExecError::new("invalid_input", "invalid session_id"));
     }
     Ok(())
 }
 
-fn validate_rel_path(path: &str) -> Result<(), HostError> {
+fn validate_rel_path(path: &str) -> Result<(), StreamExecError> {
     if path.is_empty()
         || path.len() > MAX_REL_PATH_BYTES
         || path.starts_with('/')
@@ -235,7 +278,7 @@ fn validate_rel_path(path: &str) -> Result<(), HostError> {
             .split('/')
             .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
-        return Err(HostError::new(
+        return Err(StreamExecError::new(
             "invalid_path",
             "path must be a clean workspace-relative path",
         ));
@@ -243,49 +286,77 @@ fn validate_rel_path(path: &str) -> Result<(), HostError> {
     Ok(())
 }
 
+fn verify_ws_generation(
+    expected: Option<&str>,
+    actual: Option<&str>,
+) -> Result<(), StreamExecError> {
+    let Some(expected) = expected.map(str::trim).filter(|val| !val.is_empty()) else {
+        return Ok(());
+    };
+    if actual != Some(expected) {
+        return Err(StreamExecError::new(
+            "sandbox_generation_changed",
+            "sandbox generation header did not match expected_generation",
+        ));
+    }
+    Ok(())
+}
+
+fn insert_header(
+    headers: &mut tokio_tungstenite::tungstenite::http::HeaderMap,
+    name: &'static str,
+    value: &str,
+) -> Result<(), StreamExecError> {
+    let parsed = value
+        .parse()
+        .map_err(|_| StreamExecError::new("invalid_header", format!("invalid {name} header")))?;
+    headers.insert(name, parsed);
+    Ok(())
+}
+
 pub async fn open_stream_direct(
     ws_url: &str,
     api_token: Option<&str>,
     req: StreamExecOpenReq,
-) -> Result<SandboxExecStream, HostError> {
+) -> Result<SandboxExecStream, StreamExecError> {
     if req.run_id.trim().is_empty() {
-        return Err(HostError::new("invalid_input", "run_id must not be empty"));
+        return Err(StreamExecError::new(
+            "invalid_input",
+            "run_id must not be empty",
+        ));
     }
     let mut ws_req = ws_url
         .into_client_request()
-        .map_err(|err| HostError::new("invalid_url", err.to_string()))?;
+        .map_err(|err| StreamExecError::new("invalid_url", err.to_string()))?;
     if let Some(token) = api_token.filter(|val| !val.trim().is_empty()) {
-        let header = format!("Bearer {token}")
-            .parse()
-            .map_err(|_| HostError::new("invalid_header", "invalid authorization header"))?;
-        ws_req.headers_mut().insert("authorization", header);
+        insert_header(ws_req.headers_mut(), "authorization", &format!("Bearer {token}"))?;
     }
     if let Some(expected) = req
         .expected_generation
         .as_deref()
         .filter(|val| !val.trim().is_empty())
     {
-        let header = expected
-            .parse()
-            .map_err(|_| HostError::new("invalid_header", "invalid expected_generation header"))?;
-        ws_req
-            .headers_mut()
-            .insert("x-nacho-expected-generation", header);
+        insert_header(ws_req.headers_mut(), "x-nacho-expected-generation", expected)?;
     }
     let (mut socket, response) = connect_async(ws_req)
         .await
-        .map_err(|err| HostError::new("sandbox_ws_connect", err.to_string()))?;
+        .map_err(|err| StreamExecError::new("sandbox_ws_connect", err.to_string()))?;
     let generation = response
         .headers()
         .get("x-nacho-sandbox-generation")
         .and_then(|val| val.to_str().ok())
         .map(str::to_owned);
+    if let Err(err) = verify_ws_generation(req.expected_generation.as_deref(), generation.as_deref())
+    {
+        let _ = socket.close(None).await;
+        return Err(err);
+    }
     let start_json = serde_json::to_string(&req.start)
-        .map_err(|err| HostError::new("serialize", err.to_string()))?;
+        .map_err(|err| StreamExecError::new("serialize", err.to_string()))?;
     socket
         .send(Message::Text(start_json.into()))
         .await
-        .map_err(|err| HostError::new("sandbox_ws_send", err.to_string()))?;
+        .map_err(|err| StreamExecError::new("sandbox_ws_send", err.to_string()))?;
     let (cmd_tx, cmd_rx) = mpsc::channel(CHANNEL_CAP);
     let (evt_tx, evt_rx) = mpsc::channel(CHANNEL_CAP);
     let pump = tokio::spawn(pump_socket(socket, cmd_rx, evt_tx));

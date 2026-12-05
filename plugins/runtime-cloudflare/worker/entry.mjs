@@ -4,6 +4,8 @@ import workerDefault, { NachoSessionDo } from "./build/index.js";
 const SANDBOX_PORT = 8080;
 const SLEEP_AFTER_MS = 10 * 60 * 1000;
 const RENEW_INTERVAL_MS = 60 * 1000;
+const SLEEP_DRAIN_MS = 5_000;
+const SLEEP_POLL_MS = 50;
 const READY_TIMEOUT_MS = 20_000;
 const READY_POLL_MS = 150;
 const SESSION_ID_KEY = "session_id";
@@ -32,6 +34,7 @@ export class SandboxContainer extends DurableObject {
     this.inFlight = 0;
     this.sessionId = null;
     this.generation = 0;
+    this.sleeping = false;
     this.activeSockets = new Set();
     const container = ctx.container;
     ctx.blockConcurrencyWhile(async () => {
@@ -230,28 +233,16 @@ export class SandboxContainer extends DurableObject {
     }
   }
 
-  checkExpectedGeneration(request) {
-    const expected = request.headers.get("x-nacho-expected-generation");
-    if (!expected) {
-      return null;
+  async drainInFlight() {
+    const deadline = Date.now() + SLEEP_DRAIN_MS;
+    while (this.inFlight > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, SLEEP_POLL_MS));
     }
-    const current = String(this.generation);
-    if (expected !== current) {
-      return Response.json(
-        {
-          error: "sandbox_generation_changed",
-          message: "Sandbox container generation does not match expected generation",
-          generation: current,
-        },
-        { status: 409 }
-      );
-    }
-    return null;
   }
 
   async handleFileExport(request) {
     const container = this.ctx.container;
-    if (!container || !container.running) {
+    if (this.sleeping || !container || !container.running) {
       return Response.json(
         {
           error: "sandbox_unavailable",
@@ -260,9 +251,26 @@ export class SandboxContainer extends DurableObject {
         { status: 409 }
       );
     }
-    const mismatch = this.checkExpectedGeneration(request);
-    if (mismatch) {
-      return mismatch;
+    const expected = (request.headers.get("x-nacho-expected-generation") || "").trim();
+    if (!expected) {
+      return Response.json(
+        {
+          error: "invalid_input",
+          message: "expected_generation is required",
+        },
+        { status: 400 }
+      );
+    }
+    const genBefore = String(this.generation);
+    if (expected !== genBefore) {
+      return Response.json(
+        {
+          error: "sandbox_generation_changed",
+          message: "Sandbox container generation does not match expected generation",
+          generation: genBefore,
+        },
+        { status: 409 }
+      );
     }
     const port = container.getTcpPort(SANDBOX_PORT);
     const body = await request.text();
@@ -274,15 +282,35 @@ export class SandboxContainer extends DurableObject {
     this.inFlight += 1;
     try {
       const resp = await port.fetch(proxied);
+      if (this.sleeping || !container.running || String(this.generation) !== genBefore) {
+        return Response.json(
+          {
+            error: "sandbox_generation_changed",
+            message: "Sandbox generation changed during file export",
+            generation: String(this.generation),
+          },
+          { status: 409 }
+        );
+      }
       await this.renewTimeout(container);
       if (!resp.ok) {
         return resp;
       }
       const data = await resp.json();
-      data.generation = String(this.generation);
+      if (this.sleeping || !container.running || String(this.generation) !== genBefore) {
+        return Response.json(
+          {
+            error: "sandbox_generation_changed",
+            message: "Sandbox generation changed during file export",
+            generation: String(this.generation),
+          },
+          { status: 409 }
+        );
+      }
+      data.generation = genBefore;
       return Response.json(data, {
         status: resp.status,
-        headers: { "x-nacho-sandbox-generation": String(this.generation) },
+        headers: { "x-nacho-sandbox-generation": genBefore },
       });
     } finally {
       this.inFlight = Math.max(0, this.inFlight - 1);
@@ -290,6 +318,12 @@ export class SandboxContainer extends DurableObject {
   }
 
   async handleExecWs(request) {
+    if (this.sleeping) {
+      return Response.json(
+        { error: "sandbox_unavailable", message: "Sandbox container is sleeping" },
+        { status: 409 }
+      );
+    }
     const upgrade = request.headers.get("upgrade");
     if (!upgrade || upgrade.toLowerCase() !== "websocket") {
       return Response.json(
@@ -297,10 +331,10 @@ export class SandboxContainer extends DurableObject {
         { status: 426 }
       );
     }
-    const expected = request.headers.get("x-nacho-expected-generation");
+    const expected = (request.headers.get("x-nacho-expected-generation") || "").trim();
     if (expected) {
-      const container = this.ctx.container;
-      if (!container || !container.running || expected !== String(this.generation)) {
+      const existing = this.ctx.container;
+      if (!existing || !existing.running || expected !== String(this.generation)) {
         return Response.json(
           {
             error: "sandbox_generation_changed",
@@ -311,90 +345,122 @@ export class SandboxContainer extends DurableObject {
         );
       }
     }
-    const container = await this.ensureRunning();
-    const port = container.getTcpPort(SANDBOX_PORT);
-    const wsHeaders = new Headers();
-    for (const name of WS_FORWARD_HEADERS) {
-      const val = request.headers.get(name);
-      if (val) {
-        wsHeaders.set(name, val);
-      }
-    }
-    const proxied = new Request("http://sandbox.internal/exec/ws", {
-      method: "GET",
-      headers: wsHeaders,
-    });
     this.inFlight += 1;
-    const ticker = setInterval(() => {
-      void this.renewTimeout(container);
-    }, RENEW_INTERVAL_MS);
-    let upstream;
+    let ticker = null;
     try {
-      upstream = await port.fetch(proxied);
+      const container = await this.ensureRunning();
+      const genAtOpen = String(this.generation);
+      if (this.sleeping || (expected && expected !== genAtOpen)) {
+        this.inFlight = Math.max(0, this.inFlight - 1);
+        return Response.json(
+          {
+            error: this.sleeping ? "sandbox_unavailable" : "sandbox_generation_changed",
+            message: this.sleeping
+              ? "Sandbox container is sleeping"
+              : "Sandbox container generation changed",
+            generation: genAtOpen,
+          },
+          { status: 409 }
+        );
+      }
+      const port = container.getTcpPort(SANDBOX_PORT);
+      const wsHeaders = new Headers();
+      for (const name of WS_FORWARD_HEADERS) {
+        const val = request.headers.get(name);
+        if (val) {
+          wsHeaders.set(name, val);
+        }
+      }
+      const proxied = new Request("http://sandbox.internal/exec/ws", {
+        method: "GET",
+        headers: wsHeaders,
+      });
+      ticker = setInterval(() => {
+        void this.renewTimeout(container);
+      }, RENEW_INTERVAL_MS);
+      const upstream = await port.fetch(proxied);
+      if (upstream.status !== 101 || !upstream.webSocket) {
+        clearInterval(ticker);
+        this.inFlight = Math.max(0, this.inFlight - 1);
+        return upstream;
+      }
+      const containerWs = upstream.webSocket;
+      if (this.sleeping || String(this.generation) !== genAtOpen) {
+        clearInterval(ticker);
+        this.inFlight = Math.max(0, this.inFlight - 1);
+        try {
+          containerWs.accept();
+          containerWs.close(1001, "sandbox_sleeping");
+        } catch (_) {}
+        return Response.json(
+          {
+            error: this.sleeping ? "sandbox_unavailable" : "sandbox_generation_changed",
+            message: "Sandbox state changed during WebSocket upgrade",
+            generation: String(this.generation),
+          },
+          { status: 409 }
+        );
+      }
+      containerWs.accept();
+      const pair = new WebSocketPair();
+      const [clientWs, hostWs] = Object.values(pair);
+      hostWs.accept();
+      let closed = false;
+      const closeBoth = (code = 1000, reason = "closed") => {
+        if (closed) {
+          return;
+        }
+        closed = true;
+        this.activeSockets.delete(closeBoth);
+        clearInterval(ticker);
+        this.inFlight = Math.max(0, this.inFlight - 1);
+        void this.renewTimeout(container);
+        try {
+          hostWs.close(code, reason);
+        } catch (_) {}
+        try {
+          containerWs.close(code, reason);
+        } catch (_) {}
+      };
+      this.activeSockets.add(closeBoth);
+      hostWs.addEventListener("message", (event) => {
+        try {
+          containerWs.send(event.data);
+        } catch (_) {
+          closeBoth(1011, "upstream_send_failed");
+        }
+      });
+      containerWs.addEventListener("message", (event) => {
+        try {
+          hostWs.send(event.data);
+        } catch (_) {
+          closeBoth(1011, "client_send_failed");
+        }
+      });
+      hostWs.addEventListener("close", (event) => {
+        closeBoth(event.code || 1000, event.reason || "host_closed");
+      });
+      hostWs.addEventListener("error", () => {
+        closeBoth(1011, "host_error");
+      });
+      containerWs.addEventListener("close", (event) => {
+        closeBoth(event.code || 1000, event.reason || "container_closed");
+      });
+      containerWs.addEventListener("error", () => {
+        closeBoth(1011, "container_error");
+      });
+      return new Response(null, {
+        status: 101,
+        webSocket: clientWs,
+        headers: { "x-nacho-sandbox-generation": genAtOpen },
+      });
     } catch (error) {
-      clearInterval(ticker);
+      if (ticker) {
+        clearInterval(ticker);
+      }
       this.inFlight = Math.max(0, this.inFlight - 1);
       throw error;
     }
-    if (upstream.status !== 101 || !upstream.webSocket) {
-      clearInterval(ticker);
-      this.inFlight = Math.max(0, this.inFlight - 1);
-      return upstream;
-    }
-    const containerWs = upstream.webSocket;
-    containerWs.accept();
-    const pair = new WebSocketPair();
-    const [clientWs, hostWs] = Object.values(pair);
-    hostWs.accept();
-    let closed = false;
-    const closeBoth = (code = 1000, reason = "closed") => {
-      if (closed) {
-        return;
-      }
-      closed = true;
-      this.activeSockets.delete(closeBoth);
-      clearInterval(ticker);
-      this.inFlight = Math.max(0, this.inFlight - 1);
-      void this.renewTimeout(container);
-      try {
-        hostWs.close(code, reason);
-      } catch (_) {}
-      try {
-        containerWs.close(code, reason);
-      } catch (_) {}
-    };
-    this.activeSockets.add(closeBoth);
-    hostWs.addEventListener("message", (event) => {
-      try {
-        containerWs.send(event.data);
-      } catch (_) {
-        closeBoth(1011, "upstream_send_failed");
-      }
-    });
-    containerWs.addEventListener("message", (event) => {
-      try {
-        hostWs.send(event.data);
-      } catch (_) {
-        closeBoth(1011, "client_send_failed");
-      }
-    });
-    hostWs.addEventListener("close", (event) => {
-      closeBoth(event.code || 1000, event.reason || "host_closed");
-    });
-    hostWs.addEventListener("error", () => {
-      closeBoth(1011, "host_error");
-    });
-    containerWs.addEventListener("close", (event) => {
-      closeBoth(event.code || 1000, event.reason || "container_closed");
-    });
-    containerWs.addEventListener("error", () => {
-      closeBoth(1011, "container_error");
-    });
-    return new Response(null, {
-      status: 101,
-      webSocket: clientWs,
-      headers: { "x-nacho-sandbox-generation": String(this.generation) },
-    });
   }
 
   async fetch(request) {
@@ -430,15 +496,21 @@ export class SandboxContainer extends DurableObject {
       });
     }
     if (url.pathname === "/__sandbox/sleep") {
-      this.closeActiveSockets(1001, "sandbox_sleeping");
-      const container = this.ctx.container;
-      if (container && container.running) {
-        await this.snapshotToR2(container);
-        await container.destroy();
+      this.sleeping = true;
+      try {
+        this.closeActiveSockets(1001, "sandbox_sleeping");
+        await this.drainInFlight();
+        const container = this.ctx.container;
+        if (container && container.running) {
+          await this.snapshotToR2(container);
+          await container.destroy();
+        }
+        this.hydrated = false;
+        await this.ctx.storage.deleteAlarm();
+        return Response.json({ ok: true, state: "sleeping" });
+      } finally {
+        this.sleeping = false;
       }
-      this.hydrated = false;
-      await this.ctx.storage.deleteAlarm();
-      return Response.json({ ok: true, state: "sleeping" });
     }
     if (url.pathname === "/__sandbox/files/export") {
       return this.handleFileExport(request);

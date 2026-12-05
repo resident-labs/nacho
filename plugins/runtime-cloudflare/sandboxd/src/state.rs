@@ -23,6 +23,7 @@ pub struct AppState {
 #[derive(Default)]
 pub struct SandboxMeta {
     pub hydrated: bool,
+    pub workspace_id: Option<String>,
     pub baseline_hashes: BTreeMap<String, u64>,
 }
 
@@ -37,11 +38,18 @@ impl AppState {
         }
     }
 
-    pub async fn mark_hydrated(&self) {
+    pub async fn mark_hydrated(&self, workspace_id: Option<String>) {
         let hashes = scan_workspace_hashes(&self.workspace_dir);
         let mut guard = self.inner.write().await;
         guard.hydrated = true;
+        if workspace_id.is_some() {
+            guard.workspace_id = workspace_id;
+        }
         guard.baseline_hashes = hashes;
+    }
+
+    pub async fn workspace_id(&self) -> Option<String> {
+        self.inner.read().await.workspace_id.clone()
     }
 
     pub async fn refresh_baseline(&self) {

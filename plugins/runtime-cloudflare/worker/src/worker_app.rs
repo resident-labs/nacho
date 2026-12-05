@@ -419,18 +419,41 @@ impl NachoSessionDo {
         session_id: &str,
         req: &mut Request,
     ) -> Result<Response, KernelError> {
-        let hydration: RepoHydration = read_json(req).await?;
-        let payload = json!({
-            "session_id": session_id,
-            "hydration": hydration,
-        });
-        let _ = kernel
-            .call_service(
-                services::WORKSPACE,
-                "set_hydration",
-                Payload::json(&payload)?,
-            )
-            .await?;
+        let mut raw: Value = read_json(req).await?;
+        if let Some(obj) = raw.as_object_mut() {
+            obj.remove("remote_url");
+        }
+        if let Ok(mut hydration) = serde_json::from_value::<RepoHydration>(raw.clone()) {
+            hydration.remote_url = None;
+            let payload = json!({
+                "session_id": session_id,
+                "hydration": hydration,
+            });
+            let _ = kernel
+                .call_service(
+                    services::WORKSPACE,
+                    "set_hydration",
+                    Payload::json(&payload)?,
+                )
+                .await?;
+        }
+        if let Some(resp) = container_cf::hydrate_direct(&self.env, session_id, &raw)
+            .await
+            .map_err(|err| KernelError::plugin("container_hydrate", err))?
+        {
+            return Ok(resp);
+        }
+        let workspace_id = raw.get("workspace_id").and_then(Value::as_str);
+        json_response(&json!({ "ok": true, "workspace_id": workspace_id }), 200)
+    }
+
+    async fn reset_workspace(&self, session_id: &str) -> Result<Response, KernelError> {
+        if let Some(resp) = container_cf::reset(&self.env, session_id)
+            .await
+            .map_err(|err| KernelError::plugin("container_reset", err))?
+        {
+            return Ok(resp);
+        }
         json_response(&json!({ "ok": true }), 200)
     }
 
@@ -455,7 +478,18 @@ impl NachoSessionDo {
         let expected_generation = payload
             .get("expected_generation")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let Some(expected_generation) = expected_generation else {
+            return json_response(
+                &json!({
+                    "error": "invalid_input",
+                    "message": "expected_generation is required"
+                }),
+                400,
+            );
+        };
         let export_body = json!({
             "path": payload.get("path").cloned().unwrap_or(Value::Null),
             "max_bytes": payload.get("max_bytes").cloned().unwrap_or(Value::Null),
@@ -465,7 +499,7 @@ impl NachoSessionDo {
             &self.env,
             session_id,
             raw,
-            expected_generation.as_deref(),
+            Some(&expected_generation),
         )
         .await
         {
@@ -622,6 +656,7 @@ impl NachoSessionDo {
             ("GET", "workspace") => self.get_workspace(kernel, session_id).await,
             ("POST", "workspace") => self.sync_workspace(kernel, session_id, req).await,
             ("POST", "hydrate") => self.set_hydration(kernel, session_id, req).await,
+            ("POST", "reset") => self.reset_workspace(session_id).await,
             ("GET", "compute/status") => self.compute_status(session_id).await,
             ("POST", "compute/sleep") => self.compute_sleep(session_id).await,
             ("GET", "changes") => self.remote_changes(kernel, session_id).await,

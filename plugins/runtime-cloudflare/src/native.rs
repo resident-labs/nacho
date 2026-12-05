@@ -47,10 +47,10 @@ impl RuntimeCloudflareNativePlugin {
         let host = ContextHost::new(ctx);
         let config = api::load_config(&host).await.map_err(kernel_error)?;
         let ws_url = stream_exec::ws_exec_url(&config.worker_url, &req.session_id)
-            .map_err(kernel_error)?;
+            .map_err(|err| KernelError::plugin(err.code, err.message))?;
         stream_exec::open_stream_direct(&ws_url, config.api_token.as_deref(), req)
             .await
-            .map_err(kernel_error)
+            .map_err(|err| KernelError::plugin(err.code, err.message))
     }
 
     pub async fn export_workspace_file(
@@ -62,7 +62,7 @@ impl RuntimeCloudflareNativePlugin {
         let config = api::load_config(&host).await.map_err(kernel_error)?;
         stream_exec::export_file_via_host(&host, &config, req)
             .await
-            .map_err(kernel_error)
+            .map_err(|err| KernelError::plugin(err.code, err.message))
     }
 }
 

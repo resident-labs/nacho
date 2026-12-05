@@ -47,6 +47,8 @@ pub struct GitFileDiff {
 #[derive(Debug, Clone, Serialize)]
 pub struct ChangesPayload {
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     pub files: BTreeMap<String, String>,
     pub deleted_files: Vec<String>,
     pub status: GitStatusSummary,
@@ -65,10 +67,14 @@ pub async fn collect_delta(
 }
 
 pub async fn collect_changes(state: &AppState) -> ChangesPayload {
-    if state.workspace_dir.join(".git").exists() {
-        return collect_git_changes(&state.workspace_dir).await;
-    }
-    collect_hash_changes(state).await
+    let workspace_id = state.workspace_id().await;
+    let mut payload = if state.workspace_dir.join(".git").exists() {
+        collect_git_changes(&state.workspace_dir).await
+    } else {
+        collect_hash_changes(state).await
+    };
+    payload.workspace_id = workspace_id;
+    payload
 }
 
 struct ChangeAcc {
@@ -118,6 +124,7 @@ impl ChangeAcc {
     fn finish(self, source: &str, is_repo: bool, branch: Option<String>) -> ChangesPayload {
         ChangesPayload {
             source: source.to_owned(),
+            workspace_id: None,
             files: self.files,
             deleted_files: self.deleted_files,
             status: GitStatusSummary {

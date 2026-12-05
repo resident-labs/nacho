@@ -121,3 +121,27 @@ async fn hydrate_fetch_mode_updates_origin_refs_without_touching_dirty_files() {
         "keep-me\n"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hydrate_rejects_symlink_in_target_path() {
+    use std::os::unix::fs::symlink;
+    let (dir, app) = new_test_app();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap_or_else(|_| unreachable!());
+    symlink(&outside, dir.path().join("workspace").join("link_dir"))
+        .unwrap_or_else(|_| unreachable!());
+
+    let (status, _) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({
+            "target_path": "link_dir/sub",
+            "files": { "a.txt": "nope" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!outside.join("sub").exists());
+}

@@ -25,8 +25,6 @@ const CONTAINER_BASE_URL: &str = "https://sandbox.internal";
 struct HydrateBody<'a> {
     session_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    remote_url: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     branch: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     commit: Option<&'a str>,
@@ -257,6 +255,35 @@ const WS_UPGRADE_HEADERS: [&str; 6] = [
     "sec-websocket-extensions",
 ];
 
+pub async fn hydrate_direct(
+    env: &Env,
+    session_id: &str,
+    payload: &Value,
+) -> Result<Option<Response>, String> {
+    if !has_container_binding(env) {
+        return Ok(None);
+    }
+    let stub = container_stub(env, session_id)?;
+    let mut sanitized = payload.clone();
+    if let Some(obj) = sanitized.as_object_mut() {
+        obj.remove("remote_url");
+    }
+    let body = serde_json::to_string(&sanitized).map_err(|e| e.to_string())?;
+    let req = build_request(session_id, Method::Post, "/hydrate", Some(body))?;
+    let resp = stub_fetch(&stub, req).await?;
+    Ok(Some(resp))
+}
+
+pub async fn reset(env: &Env, session_id: &str) -> Result<Option<Response>, String> {
+    if !has_container_binding(env) {
+        return Ok(None);
+    }
+    let stub = container_stub(env, session_id)?;
+    let req = build_request(session_id, Method::Post, "/reset", Some("{}".to_owned()))?;
+    let resp = stub_fetch(&stub, req).await?;
+    Ok(Some(resp))
+}
+
 pub async fn export_file(
     env: &Env,
     session_id: &str,
@@ -409,7 +436,6 @@ async fn post_full_hydrate(
     let empty_files = BTreeMap::new();
     let body = HydrateBody {
         session_id: &req.session_id,
-        remote_url: req.hydration.as_ref().and_then(|h| h.remote_url.as_deref()),
         branch: req.hydration.as_ref().and_then(|h| h.branch.as_deref()),
         commit: req.hydration.as_ref().and_then(|h| h.commit.as_deref()),
         bundle_base64: req.hydration.as_ref().and_then(|h| h.bundle_base64.as_deref()),
@@ -421,7 +447,6 @@ async fn post_full_hydrate(
     if resp.status_code() == 422 && !merged.is_empty() {
         let fallback = HydrateBody {
             session_id: &req.session_id,
-            remote_url: None,
             branch: body.branch,
             commit: None,
             bundle_base64: None,

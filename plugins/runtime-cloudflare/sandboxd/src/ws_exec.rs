@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::hydrate::unique_temp_path;
 use crate::state::{AppState, safe_rel_path};
@@ -20,7 +21,9 @@ use crate::state::{AppState, safe_rel_path};
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
 const MAX_TIMEOUT_MS: u64 = 7_200_000;
 const KILL_GRACE_MS: u64 = 250;
+const KILL_POLL_MS: u64 = 25;
 const FRAME_CHANNEL_CAP: usize = 256;
+const MAX_TOOL_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct WsStartFrame {
@@ -47,6 +50,7 @@ enum HostFrame {
 }
 
 type PendingMap = Arc<Mutex<BTreeMap<String, oneshot::Sender<Value>>>>;
+type ClientTaskList = Arc<Mutex<Vec<JoinHandle<()>>>>;
 
 struct SocketGuard(PathBuf);
 
@@ -60,6 +64,18 @@ struct WsRunCtx {
     sock_path: PathBuf,
     out_tx: mpsc::Sender<String>,
     pending: PendingMap,
+}
+
+struct PipeTasks {
+    out: JoinHandle<()>,
+    err: JoinHandle<()>,
+}
+
+impl PipeTasks {
+    fn abort_all(&self) {
+        self.out.abort();
+        self.err.abort();
+    }
 }
 
 pub async fn exec_ws(State(state): State<AppState>, ws: WebSocketUpgrade) -> impl IntoResponse {
@@ -76,7 +92,13 @@ async fn handle_ws(state: AppState, socket: WebSocket) {
     let _sock_guard = SocketGuard(sock_path.clone());
     let (out_tx, mut out_rx) = mpsc::channel::<String>(FRAME_CHANNEL_CAP);
     let pending: PendingMap = Arc::new(Mutex::new(BTreeMap::new()));
-    let Some(sock_task) = spawn_tool_socket(&sock_path, out_tx.clone(), Arc::clone(&pending)) else {
+    let clients: ClientTaskList = Arc::new(Mutex::new(Vec::new()));
+    let Some(sock_task) = spawn_tool_socket(
+        &sock_path,
+        out_tx.clone(),
+        Arc::clone(&pending),
+        Arc::clone(&clients),
+    ) else {
         let _ = send_exit(&mut ws_tx, 1).await;
         return;
     };
@@ -94,8 +116,19 @@ async fn handle_ws(state: AppState, socket: WebSocket) {
         pending,
     };
     run_ws_process(&state, &start, ctx, &mut ws_rx).await;
-    sock_task.abort();
+    abort_socket_tasks(sock_task, &clients);
     let _ = writer_task.await;
+}
+
+fn abort_socket_tasks(sock_task: JoinHandle<()>, clients: &ClientTaskList) {
+    sock_task.abort();
+    let handles: Vec<JoinHandle<()>> = {
+        let mut guard = clients.lock().unwrap_or_else(|err| err.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    for handle in handles {
+        handle.abort();
+    }
 }
 
 async fn recv_start_frame<S>(ws_rx: &mut S) -> Option<WsStartFrame>
@@ -148,39 +181,60 @@ async fn run_ws_process<S>(
             return;
         }
     };
-    let out_task = tokio::spawn(pump_stdio(child.stdout.take(), "stdout", ctx.out_tx.clone()));
-    let err_task = tokio::spawn(pump_stdio(child.stderr.take(), "stderr", ctx.out_tx.clone()));
-    let exit_code = drive_child_and_ws(&mut child, timeout, &ctx.pending, ws_rx).await;
+    let pgid = child.id();
+    let pipes = PipeTasks {
+        out: tokio::spawn(pump_stdio(child.stdout.take(), "stdout", ctx.out_tx.clone())),
+        err: tokio::spawn(pump_stdio(child.stderr.take(), "stderr", ctx.out_tx.clone())),
+    };
+    let exit_code = supervise_run(&mut child, pgid, timeout, pipes, (&ctx.pending, ws_rx)).await;
     fail_all_pending(&ctx.pending);
-    let _ = out_task.await;
-    let _ = err_task.await;
     send_frame(&ctx.out_tx, json!({ "type": "exit", "code": exit_code })).await;
 }
 
-async fn drive_child_and_ws<S>(
+async fn supervise_run<S>(
     child: &mut Child,
+    pgid: Option<u32>,
     timeout: Duration,
-    pending: &PendingMap,
-    ws_rx: &mut S,
+    mut pipes: PipeTasks,
+    ws_io: (&PendingMap, &mut S),
 ) -> i32
 where
     S: futures_util::Stream<Item = Result<Message, axum::Error>> + Unpin,
 {
+    let (pending, ws_rx) = ws_io;
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
+    let mut leader_exit: Option<i32> = None;
+    let mut out_done = false;
+    let mut err_done = false;
     loop {
+        if let Some(code) = leader_exit
+            && out_done
+            && err_done
+        {
+            return code;
+        }
         tokio::select! {
-            status = child.wait() => {
-                return exit_code_from_status(status);
+            status = child.wait(), if leader_exit.is_none() => {
+                leader_exit = Some(exit_code_from_status(status));
+            }
+            _ = &mut pipes.out, if !out_done => {
+                out_done = true;
+            }
+            _ = &mut pipes.err, if !err_done => {
+                err_done = true;
             }
             () = &mut deadline => {
-                terminate_process_group(child).await;
+                fail_all_pending(pending);
+                terminate_process_group(child, pgid).await;
+                pipes.abort_all();
                 return 124;
             }
             incoming = ws_rx.next() => {
                 if handle_host_message(incoming, pending) {
                     fail_all_pending(pending);
-                    terminate_process_group(child).await;
+                    terminate_process_group(child, pgid).await;
+                    pipes.abort_all();
                     return 130;
                 }
             }
@@ -247,7 +301,8 @@ fn spawn_tool_socket(
     sock_path: &Path,
     out_tx: mpsc::Sender<String>,
     pending: PendingMap,
-) -> Option<tokio::task::JoinHandle<()>> {
+    clients: ClientTaskList,
+) -> Option<JoinHandle<()>> {
     use std::os::unix::fs::PermissionsExt;
     let listener = tokio::net::UnixListener::bind(sock_path).ok()?;
     let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600));
@@ -255,7 +310,10 @@ fn spawn_tool_socket(
         while let Ok((stream, _)) = listener.accept().await {
             let tx = out_tx.clone();
             let map = Arc::clone(&pending);
-            tokio::spawn(handle_tool_client(stream, tx, map));
+            let handle = tokio::spawn(handle_tool_client(stream, tx, map));
+            let mut guard = clients.lock().unwrap_or_else(|err| err.into_inner());
+            guard.retain(|h| !h.is_finished());
+            guard.push(handle);
         }
     }))
 }
@@ -265,8 +323,43 @@ fn spawn_tool_socket(
     _sock_path: &Path,
     _out_tx: mpsc::Sender<String>,
     _pending: PendingMap,
-) -> Option<tokio::task::JoinHandle<()>> {
+    _clients: ClientTaskList,
+) -> Option<JoinHandle<()>> {
     Some(tokio::spawn(async {}))
+}
+
+#[cfg(unix)]
+async fn read_bounded_line(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    limit: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid utf8"));
+        }
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map_or(available.len(), |pos| pos + 1);
+        if buf.len().saturating_add(take) > limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "tool line exceeds max size",
+            ));
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline_pos.is_some() {
+            return String::from_utf8(buf)
+                .map(Some)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid utf8"));
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -276,8 +369,8 @@ async fn handle_tool_client(
     pending: PendingMap,
 ) {
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    let mut buf_reader = BufReader::new(reader);
+    while let Ok(Some(line)) = read_bounded_line(&mut buf_reader, MAX_TOOL_LINE_BYTES).await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -385,26 +478,39 @@ async fn send_frame(out_tx: &mpsc::Sender<String>, payload: Value) {
 }
 
 #[cfg(unix)]
-async fn terminate_process_group(child: &mut Child) {
-    if let Some(pid) = child.id() {
-        let pgid = -(pid as libc::pid_t);
+fn pgroup_exists(pgid: libc::pid_t) -> bool {
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
+async fn terminate_process_group(child: &mut Child, pgid: Option<u32>) {
+    if let Some(raw_pid) = pgid.or_else(|| child.id()) {
+        let pgrp = raw_pid as libc::pid_t;
         unsafe {
-            libc::kill(pgid, libc::SIGTERM);
+            libc::kill(-pgrp, libc::SIGTERM);
         }
-        let waited = tokio::time::timeout(Duration::from_millis(KILL_GRACE_MS), child.wait()).await;
-        if waited.is_ok() {
-            return;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(KILL_GRACE_MS);
+        while tokio::time::Instant::now() < deadline {
+            let _ = child.try_wait();
+            if !pgroup_exists(pgrp) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(KILL_POLL_MS)).await;
         }
         unsafe {
-            libc::kill(pgid, libc::SIGKILL);
+            libc::kill(-pgrp, libc::SIGKILL);
         }
     }
     let _ = child.kill().await;
-    let _ = child.wait().await;
+    let _ = tokio::time::timeout(Duration::from_millis(KILL_GRACE_MS), child.wait()).await;
 }
 
 #[cfg(not(unix))]
-async fn terminate_process_group(child: &mut Child) {
+async fn terminate_process_group(child: &mut Child, _pgid: Option<u32>) {
     let _ = child.kill().await;
     let _ = child.wait().await;
 }

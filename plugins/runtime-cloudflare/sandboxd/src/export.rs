@@ -190,14 +190,22 @@ fn open_root_dir(root: &Path) -> ExportResult<std::os::fd::OwnedFd> {
     let cpath = CString::new(root.as_os_str().as_bytes()).map_err(|_| {
         export_err(StatusCode::INTERNAL_SERVER_ERROR, "workspace_error", "invalid workspace root")
     })?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
     if fd < 0 {
-        return Err(export_err(
-            StatusCode::NOT_FOUND,
-            "workspace_unavailable",
-            "workspace root is unavailable",
-        ));
+        let err = std::io::Error::last_os_error();
+        return Err(match err.raw_os_error() {
+            Some(libc::ELOOP) | Some(libc::ENOTDIR) => export_err(
+                StatusCode::BAD_REQUEST,
+                "invalid_path",
+                "workspace root must be a real directory",
+            ),
+            _ => export_err(
+                StatusCode::NOT_FOUND,
+                "workspace_unavailable",
+                "workspace root is unavailable",
+            ),
+        });
     }
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }

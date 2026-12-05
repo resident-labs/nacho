@@ -139,7 +139,7 @@ fn hydration_never_sends_remote_url_or_reads_git_origin() {
 }
 
 #[test]
-fn export_file_rejects_invalid_path_and_sleeping_container() {
+fn export_file_rejects_invalid_path_empty_generation_and_sleeping_container() {
     let host = with_config();
     let cfg = config();
     let bad = block_on(export_file_via_host(
@@ -149,11 +149,24 @@ fn export_file_rejects_invalid_path_and_sleeping_container() {
             session_id: "s1".to_owned(),
             path: "../secret".to_owned(),
             max_bytes: 1024,
-            expected_generation: None,
+            expected_generation: "1".to_owned(),
         },
     ))
     .expect_err("traversal");
     assert_eq!(bad.code, "invalid_path");
+
+    let empty_gen = block_on(export_file_via_host(
+        &host,
+        &cfg,
+        &ExportFileReq {
+            session_id: "s1".to_owned(),
+            path: "out/img.png".to_owned(),
+            max_bytes: 1024,
+            expected_generation: "  ".to_owned(),
+        },
+    ))
+    .expect_err("empty generation");
+    assert_eq!(empty_gen.code, "invalid_input");
     assert!(host.http_requests().is_empty());
 
     host.http_responses.lock().unwrap().push_back(json!({
@@ -171,7 +184,7 @@ fn export_file_rejects_invalid_path_and_sleeping_container() {
             session_id: "s1".to_owned(),
             path: "out/img.png".to_owned(),
             max_bytes: 1024,
-            expected_generation: None,
+            expected_generation: "1".to_owned(),
         },
     ))
     .expect_err("sleeping");
@@ -210,7 +223,7 @@ fn export_file_checks_generation_and_returns_bytes() {
             session_id: "s1".to_owned(),
             path: "out/img.png".to_owned(),
             max_bytes: 1024,
-            expected_generation: Some("2".to_owned()),
+            expected_generation: "2".to_owned(),
         },
     ))
     .expect_err("stale gen");
@@ -223,7 +236,7 @@ fn export_file_checks_generation_and_returns_bytes() {
             session_id: "s1".to_owned(),
             path: "out/img.png".to_owned(),
             max_bytes: 1024,
-            expected_generation: Some("3".to_owned()),
+            expected_generation: "3".to_owned(),
         },
     ))
     .expect("read ok");

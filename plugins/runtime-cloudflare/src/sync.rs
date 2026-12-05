@@ -9,6 +9,7 @@ use nacho_contracts::projects::{
 };
 use nacho_contracts::runtime::{ComputeState, ComputeStatus, PullChangesRes};
 use nacho_contracts::services;
+use nacho_contracts::storage::KvDeleteReq;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -29,6 +30,8 @@ const GIT_TIMEOUT_MS: u64 = 25_000;
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct RemoteChangesPayload {
     #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
     pub files: BTreeMap<String, String>,
     #[serde(default)]
     pub deleted_files: Vec<String>,
@@ -42,18 +45,62 @@ pub(crate) struct RemoteChangesPayload {
 struct HydratedWorkspace {
     project_id: String,
     root_path: String,
+    workspace_id: String,
 }
 
 fn hydrated_workspace_key(session_id: &str) -> String {
     format!("hydrated_ws:{session_id}")
 }
 
+fn make_workspace_id(project: &ProjectInfo) -> String {
+    format!("{}:{}", project.id, project.root_path)
+}
+
 async fn save_hydrated_workspace<H: Host>(host: &H, session_id: &str, project: &ProjectInfo) {
     let identity = HydratedWorkspace {
         project_id: project.id.clone(),
         root_path: project.root_path.clone(),
+        workspace_id: make_workspace_id(project),
     };
     let _ = store::put(host, NAMESPACE, &hydrated_workspace_key(session_id), &identity).await;
+}
+
+async fn delete_key<H: Host>(host: &H, key: &str) {
+    let req = KvDeleteReq {
+        namespace: NAMESPACE.to_owned(),
+        key: key.to_owned(),
+    };
+    let _ = call_void(host, services::STORAGE, "kv_delete", &req).await;
+}
+
+async fn reset_if_project_switched<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    project: &ProjectInfo,
+) -> bool {
+    let existing = store::get::<HydratedWorkspace, _>(
+        host,
+        NAMESPACE,
+        &hydrated_workspace_key(session_id),
+    )
+    .await
+    .ok()
+    .flatten();
+    let Some(prev) = existing else {
+        return true;
+    };
+    if prev.project_id == project.id && prev.root_path == project.root_path {
+        return true;
+    }
+    let url = worker_endpoint(config, session_id, "reset");
+    if post_json::<_, _, Value>(host, config, &url, &json!({})).await.is_err() {
+        return false;
+    }
+    delete_key(host, &hydrated_workspace_key(session_id)).await;
+    delete_key(host, &format!("synced:{session_id}")).await;
+    delete_key(host, &format!("sync_fp:{session_id}")).await;
+    true
 }
 
 pub(crate) async fn sync_project_workspace<H: Host>(
@@ -64,30 +111,62 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     let Some(project) = active_project(host, session_id).await else {
         return;
     };
+    if !reset_if_project_switched(host, config, session_id, &project).await {
+        return;
+    }
     let fp_key = format!("sync_fp:{session_id}");
     let current_fp = compute_repo_fingerprint(host, &project).await;
     if fingerprint_matches(host, &fp_key, current_fp.as_deref()).await {
         return;
     }
     let (hydrated_ok, commit) = push_hydration(host, config, session_id, &project).await;
+    sync_workspace_files(
+        host,
+        config,
+        session_id,
+        &project,
+        SyncMeta {
+            hydrated_ok,
+            commit,
+            fp_key,
+            current_fp,
+        },
+    )
+    .await;
+}
+
+struct SyncMeta {
+    hydrated_ok: bool,
+    commit: String,
+    fp_key: String,
+    current_fp: Option<String>,
+}
+
+async fn sync_workspace_files<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    project: &ProjectInfo,
+    meta: SyncMeta,
+) {
     let marker_key = format!("synced:{session_id}");
-    let marker_val = format!("{}:{}:{commit}", project.id, project.root_path);
+    let marker_val = format!("{}:{}:{}", project.id, project.root_path, meta.commit);
     if marker_matches(host, &marker_key, &marker_val).await {
-        sync_dirty_files(host, config, session_id, &project).await;
-        if hydrated_ok {
-            save_hydrated_workspace(host, session_id, &project).await;
+        sync_dirty_files(host, config, session_id, project).await;
+        if meta.hydrated_ok {
+            save_hydrated_workspace(host, session_id, project).await;
         }
-        save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
+        save_fingerprint(host, &meta.fp_key, meta.current_fp.as_deref()).await;
         return;
     }
-    let paths = collect_project_paths(host, &project).await;
-    let pushed_files = push_file_batches(host, config, session_id, &project, &paths).await;
-    if pushed_files || hydrated_ok {
-        save_hydrated_workspace(host, session_id, &project).await;
+    let paths = collect_project_paths(host, project).await;
+    let pushed_files = push_file_batches(host, config, session_id, project, &paths).await;
+    if meta.hydrated_ok {
+        save_hydrated_workspace(host, session_id, project).await;
     }
     if pushed_files {
         let _ = store::put(host, NAMESPACE, &marker_key, &marker_val).await;
-        save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
+        save_fingerprint(host, &meta.fp_key, meta.current_fp.as_deref()).await;
     }
 }
 
@@ -100,11 +179,21 @@ async fn push_hydration<H: Host>(
     let Some(info) = collect_git_hydration(host, project).await else {
         return (false, "nogit".to_owned());
     };
+    let ws_id = make_workspace_id(project);
     let url = worker_endpoint(config, session_id, "hydrate");
-    let ok = post_json::<_, _, Value>(host, config, &url, &info)
-        .await
-        .is_ok();
-    (ok, info.commit.unwrap_or_else(|| "nogit".to_owned()))
+    let mut payload = serde_json::to_value(&info).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("workspace_id".to_owned(), Value::String(ws_id.clone()));
+    }
+    let ack_ok = match post_json::<_, _, Value>(host, config, &url, &payload).await {
+        Ok(resp) => {
+            let remote_ws = resp.get("workspace_id").and_then(Value::as_str);
+            resp.get("ok").and_then(Value::as_bool).unwrap_or(true)
+                && remote_ws.is_none_or(|id| id == ws_id)
+        }
+        Err(_) => false,
+    };
+    (ack_ok, info.commit.unwrap_or_else(|| "nogit".to_owned()))
 }
 
 async fn fingerprint_matches<H: Host>(host: &H, key: &str, fp: Option<&str>) -> bool {
@@ -366,11 +455,11 @@ async fn run_git<H: Host>(host: &H, root: &str, command: &str) -> Result<String,
 }
 
 pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
-    let assignments: ListSessionProjectsRes =
+    let before: ListSessionProjectsRes =
         call_json(host, services::PROJECTS, "list_session_projects", &Value::Null)
             .await
             .ok()?;
-    let bound_id = assignments.assignments.get(session_id)?;
+    let bound_id = before.assignments.get(session_id)?;
     let req = GetSessionProjectReq {
         session_id: session_id.to_owned(),
     };
@@ -378,7 +467,15 @@ pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Optio
         call_json(host, services::PROJECTS, "get_session_project", &req)
             .await
             .ok()?;
-    res.project.filter(|project| &project.id == bound_id)
+    let project = res.project.filter(|p| &p.id == bound_id)?;
+    let after: ListSessionProjectsRes =
+        call_json(host, services::PROJECTS, "list_session_projects", &Value::Null)
+            .await
+            .ok()?;
+    if after.assignments.get(session_id).map(String::as_str) != Some(project.id.as_str()) {
+        return None;
+    }
+    Some(project)
 }
 
 pub(crate) fn is_syncable_path(path: &str) -> bool {
@@ -465,7 +562,7 @@ async fn verify_hydrated_workspace<H: Host>(
     host: &H,
     session_id: &str,
     project: &ProjectInfo,
-) -> Result<(), HostError> {
+) -> Result<HydratedWorkspace, HostError> {
     let stored = store::get::<HydratedWorkspace, _>(
         host,
         NAMESPACE,
@@ -475,6 +572,7 @@ async fn verify_hydrated_workspace<H: Host>(
     let expected = HydratedWorkspace {
         project_id: project.id.clone(),
         root_path: project.root_path.clone(),
+        workspace_id: make_workspace_id(project),
     };
     if stored.as_ref() != Some(&expected) {
         return Err(HostError::new(
@@ -482,7 +580,7 @@ async fn verify_hydrated_workspace<H: Host>(
             "Session workspace binding does not match hydrated workspace; rehydrate before pulling changes",
         ));
     }
-    Ok(())
+    Ok(expected)
 }
 
 pub(crate) async fn pull_changes<H: Host>(
@@ -496,16 +594,42 @@ pub(crate) async fn pull_changes<H: Host>(
             "No explicitly bound project to pull cloud changes into",
         ));
     };
-    verify_hydrated_workspace(host, session_id, &project).await?;
+    let expected = verify_hydrated_workspace(host, session_id, &project).await?;
     let url = worker_endpoint(config, session_id, "changes");
     let payload: RemoteChangesPayload = get_json(host, config, &url).await?;
+    if payload.workspace_id.as_deref() != Some(expected.workspace_id.as_str()) {
+        return Err(HostError::new(
+            "workspace_mismatch",
+            "Remote workspace identity does not match hydrated workspace",
+        ));
+    }
+    let Some(rechecked) = active_project(host, session_id).await else {
+        return Err(HostError::new(
+            "workspace_mismatch",
+            "Session project binding was removed during pull",
+        ));
+    };
+    if rechecked.id != project.id || rechecked.root_path != project.root_path {
+        return Err(HostError::new(
+            "workspace_mismatch",
+            "Session project binding changed during pull",
+        ));
+    }
+    apply_pulled_changes(host, &project.root_path, payload).await
+}
+
+async fn apply_pulled_changes<H: Host>(
+    host: &H,
+    root_path: &str,
+    payload: RemoteChangesPayload,
+) -> Result<PullChangesRes, HostError> {
     let mut applied = Vec::new();
     for (path, content) in payload.files {
         if !is_safe_rel(&path) {
             continue;
         }
         let req = LocalFsWriteReq {
-            root: project.root_path.clone(),
+            root: root_path.to_owned(),
             path: path.clone(),
             content,
         };
@@ -519,7 +643,7 @@ pub(crate) async fn pull_changes<H: Host>(
         }
         let escaped = path.replace('\'', "'\\''");
         let cmd = format!("rm -f -- '{escaped}'");
-        if run_git(host, &project.root_path, &cmd).await.is_ok() {
+        if run_git(host, root_path, &cmd).await.is_ok() {
             deleted.push(path);
         }
     }

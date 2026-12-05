@@ -33,8 +33,6 @@ pub struct GitIdentity {
 #[derive(Debug, Deserialize)]
 pub struct HydrateReq {
     #[serde(default)]
-    pub remote_url: Option<String>,
-    #[serde(default)]
     pub branch: Option<String>,
     #[serde(default)]
     pub commit: Option<String>,
@@ -50,6 +48,8 @@ pub struct HydrateReq {
     pub target_path: Option<String>,
     #[serde(default)]
     pub git_identity: Option<GitIdentity>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
     #[serde(default)]
     pub mode: HydrateMode,
 }
@@ -69,6 +69,8 @@ pub struct HydrateRes {
     pub files_written: usize,
     pub files_deleted: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
 
@@ -78,7 +80,7 @@ pub(crate) fn unique_temp_path(prefix: &str, ext: &str) -> PathBuf {
     std::env::temp_dir().join(format!("{prefix}-{pid}-{seq}.{ext}"))
 }
 
-fn validate_target_path(raw: &str) -> Result<PathBuf, (StatusCode, String)> {
+fn parse_target_segments(raw: &str) -> Result<Vec<&str>, (StatusCode, String)> {
     if raw.is_empty()
         || raw.len() > 4096
         || raw.starts_with('/')
@@ -88,24 +90,57 @@ fn validate_target_path(raw: &str) -> Result<PathBuf, (StatusCode, String)> {
     {
         return Err((StatusCode::BAD_REQUEST, "invalid target_path".to_owned()));
     }
-    let mut out = PathBuf::new();
+    let mut segs = Vec::new();
     for seg in raw.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err((StatusCode::BAD_REQUEST, "invalid target_path".to_owned()));
         }
-        out.push(seg);
+        segs.push(seg);
     }
-    Ok(out)
+    Ok(segs)
+}
+
+fn ensure_non_symlink_dir(path: &Path) -> Result<(), (StatusCode, String)> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "target_path cannot traverse symlinks or non-directories".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(path).map_err(internal_err)?;
+            let meta = fs::symlink_metadata(path).map_err(internal_err)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "target_path cannot traverse symlinks or non-directories".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) => Err(internal_err(err)),
+    }
 }
 
 fn resolve_target_root(
     workspace_dir: &Path,
     target_path: Option<&str>,
 ) -> Result<PathBuf, (StatusCode, String)> {
-    match target_path {
-        Some(raw) => Ok(workspace_dir.join(validate_target_path(raw)?)),
-        None => Ok(workspace_dir.to_path_buf()),
+    ensure_non_symlink_dir(workspace_dir)?;
+    let Some(raw) = target_path else {
+        return Ok(workspace_dir.to_path_buf());
+    };
+    let segments = parse_target_segments(raw)?;
+    let mut cur = workspace_dir.to_path_buf();
+    for seg in segments {
+        cur.push(seg);
+        ensure_non_symlink_dir(&cur)?;
     }
+    Ok(cur)
 }
 
 pub async fn hydrate(
@@ -113,7 +148,6 @@ pub async fn hydrate(
     Json(req): Json<HydrateReq>,
 ) -> Result<(StatusCode, Json<HydrateRes>), (StatusCode, String)> {
     let target_root = resolve_target_root(&state.workspace_dir, req.target_path.as_deref())?;
-    fs::create_dir_all(&target_root).map_err(internal_err)?;
     if req.mode == HydrateMode::Fetch {
         return hydrate_fetch(&state, &target_root, &req).await;
     }
@@ -135,6 +169,7 @@ async fn hydrate_fetch(
             "fetch mode requires bundle_base64".to_owned(),
         ));
     };
+    let ws_id = state.workspace_id().await;
     if let Err(err) = fetch_bundle_into_origin(target_root, bundle, req.branch.as_deref()).await {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -143,6 +178,7 @@ async fn hydrate_fetch(
                 hydrated: state.is_hydrated().await,
                 files_written: 0,
                 files_deleted: 0,
+                workspace_id: ws_id,
                 warning: Some(err),
             }),
         ));
@@ -160,6 +196,7 @@ async fn hydrate_fetch(
             hydrated: state.is_hydrated().await,
             files_written: 0,
             files_deleted: 0,
+            workspace_id: ws_id,
             warning,
         }),
     ))
@@ -187,6 +224,7 @@ async fn hydrate_checkout(
                 hydrated: false,
                 files_written: written,
                 files_deleted: deleted,
+                workspace_id: None,
                 warning,
             }),
         ));
@@ -200,7 +238,7 @@ async fn hydrate_checkout(
     {
         append_warning(&mut warning, err);
     }
-    state.mark_hydrated().await;
+    state.mark_hydrated(req.workspace_id.clone()).await;
     Ok((
         StatusCode::OK,
         Json(HydrateRes {
@@ -208,6 +246,7 @@ async fn hydrate_checkout(
             hydrated: true,
             files_written: written,
             files_deleted: deleted,
+            workspace_id: state.workspace_id().await,
             warning,
         }),
     ))
@@ -221,13 +260,6 @@ async fn hydrate_git_source(root: &Path, req: &HydrateReq) -> (bool, Option<Stri
     {
         return match unpack_bundle(root, bundle, req.branch.as_deref(), req.commit.as_deref())
             .await
-        {
-            Ok(()) => (true, None),
-            Err(err) => (false, Some(err)),
-        };
-    }
-    if let Some(remote) = req.remote_url.as_deref().filter(|s| !s.trim().is_empty()) {
-        return match clone_remote(root, remote, req.branch.as_deref(), req.commit.as_deref()).await
         {
             Ok(()) => (true, None),
             Err(err) => (false, Some(err)),
@@ -292,6 +324,7 @@ pub async fn sync(
         hydrated: state.is_hydrated().await,
         files_written: written,
         files_deleted: deleted,
+        workspace_id: state.workspace_id().await,
         warning: None,
     }))
 }
@@ -300,12 +333,14 @@ pub async fn reset(State(state): State<AppState>) -> Result<Json<HydrateRes>, (S
     clear_workspace(&state.workspace_dir).map_err(internal_err)?;
     let mut guard = state.inner.write().await;
     guard.hydrated = false;
+    guard.workspace_id = None;
     guard.baseline_hashes.clear();
     Ok(Json(HydrateRes {
         ok: true,
         hydrated: false,
         files_written: 0,
         files_deleted: 0,
+        workspace_id: None,
         warning: None,
     }))
 }
@@ -316,7 +351,8 @@ fn clear_workspace(root: &Path) -> std::io::Result<()> {
     }
     for entry in fs::read_dir(root)? {
         let path = entry?.path();
-        if path.is_dir() {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_dir() {
             fs::remove_dir_all(&path)?;
         } else {
             fs::remove_file(&path)?;
@@ -392,23 +428,33 @@ async fn fetch_bundle_refs(
     branch: Option<&str>,
 ) -> Result<(), String> {
     let heads = run_git_stdout(root, &["bundle", "list-heads", bundle_str]).await?;
-    let has_branch_refs = heads
-        .lines()
-        .any(|line| line.split_whitespace().nth(1).is_some_and(|r| r.starts_with("refs/heads/")));
-    if has_branch_refs {
-        run_git(
-            root,
-            &["fetch", "--force", bundle_str, "refs/heads/*:refs/remotes/origin/*"],
-        )
-        .await?;
-        return Ok(());
-    }
-    let target_branch = branch
-        .map(str::trim)
-        .filter(|b| !b.is_empty() && *b != "HEAD")
-        .unwrap_or("main");
-    let refspec = format!("+HEAD:refs/remotes/origin/{target_branch}");
-    run_git(root, &["fetch", "--force", bundle_str, &refspec]).await
+    let has_branch_refs = heads.lines().any(|line| {
+        line.split_whitespace()
+            .nth(1)
+            .is_some_and(|r| r.starts_with("refs/heads/"))
+    });
+    let refspec = if has_branch_refs {
+        "refs/heads/*:refs/remotes/origin/*".to_owned()
+    } else {
+        let target_branch = branch
+            .map(str::trim)
+            .filter(|b| !b.is_empty() && *b != "HEAD")
+            .unwrap_or("main");
+        format!("+HEAD:refs/remotes/origin/{target_branch}")
+    };
+    run_git(
+        root,
+        &[
+            "fetch",
+            "--force",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--no-write-fetch-head",
+            bundle_str,
+            &refspec,
+        ],
+    )
+    .await
 }
 
 async fn unpack_bundle(
@@ -419,66 +465,42 @@ async fn unpack_bundle(
 ) -> Result<(), String> {
     let bundle_path = write_temp_bundle(bundle_b64).await?;
     let bundle_str = bundle_path.to_string_lossy().into_owned();
-    let fresh = !root.join(".git").exists();
-    let res = if fresh {
+    if !root.join(".git").exists() {
         clear_workspace(root).map_err(|e| e.to_string())?;
-        run_git(root, &["clone", &bundle_str, "."]).await
-    } else {
-        run_git(root, &["fetch", &bundle_str, "--force"]).await
-    };
+        run_git(root, &["init", "-q"]).await?;
+    }
+    let res = fetch_bundle_refs(root, &bundle_str, branch).await;
     let _ = fs::remove_file(&bundle_path);
     res?;
-    if fresh {
-        let _ = run_git(root, &["remote", "remove", "origin"]).await;
-    }
-    checkout_target(root, branch, commit, false).await
-}
-
-async fn clone_remote(
-    root: &Path,
-    remote_url: &str,
-    branch: Option<&str>,
-    commit: Option<&str>,
-) -> Result<(), String> {
-    if root.join(".git").exists() {
-        run_git(root, &["fetch", "--depth=1", "origin"]).await?;
-        return checkout_target(root, branch, commit, true).await;
-    }
-    clear_workspace(root).map_err(|e| e.to_string())?;
-    let mut args = vec!["clone", "--depth=1"];
-    if let Some(b) = branch.filter(|b| !b.is_empty() && *b != "HEAD") {
-        args.push("--branch");
-        args.push(b);
-    }
-    args.push(remote_url);
-    args.push(".");
-    run_git(root, &args).await?;
-    checkout_target(root, None, commit, true).await
+    checkout_target(root, branch, commit).await
 }
 
 async fn checkout_target(
     root: &Path,
     branch: Option<&str>,
     commit: Option<&str>,
-    allow_fetch: bool,
 ) -> Result<(), String> {
     if let Some(sha) = commit.map(str::trim).filter(|s| !s.is_empty()) {
-        if run_git(root, &["checkout", "--force", sha]).await.is_ok() {
-            return Ok(());
-        }
-        if allow_fetch
-            && run_git(root, &["fetch", "--depth=1", "origin", sha])
-                .await
-                .is_ok()
-            && run_git(root, &["checkout", "--force", "FETCH_HEAD"])
-                .await
-                .is_ok()
+        return run_git(root, &["checkout", "--force", sha]).await;
+    }
+    if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty() && *s != "HEAD") {
+        let origin_ref = format!("refs/remotes/origin/{b}");
+        if run_git(root, &["checkout", "--force", "-B", b, &origin_ref])
+            .await
+            .is_ok()
         {
             return Ok(());
         }
+        return run_git(root, &["checkout", "--force", b]).await;
     }
-    if let Some(b) = branch.map(str::trim).filter(|s| !s.is_empty() && *s != "HEAD") {
-        let _ = run_git(root, &["checkout", "--force", b]).await;
+    let refs = run_git_stdout(
+        root,
+        &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"],
+    )
+    .await?;
+    if let Some(first) = refs.lines().map(str::trim).find(|s| !s.is_empty()) {
+        let local = first.strip_prefix("origin/").unwrap_or(first);
+        return run_git(root, &["checkout", "--force", "-B", local, first]).await;
     }
     Ok(())
 }

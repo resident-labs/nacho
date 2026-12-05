@@ -41,9 +41,16 @@ async fn ws_exec_streams_stdout_and_roundtrips_tool_req_res() {
     let (mut ws, _) = connect_async(format!("ws://{addr}/exec/ws"))
         .await
         .unwrap_or_else(|_| unreachable!());
-    let py = "import os,socket; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.connect(os.environ['NACHO_TOOL_SOCK']); s.sendall(b'{\"id\":\"req1\",\"method\":\"tools/call\",\"params\":{\"x\":7}}\\n'); print('RES:'+s.recv(4096).decode().strip(),flush=True)";
+    let py = concat!(
+        "import os, socket\n",
+        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n",
+        "s.connect(os.environ['NACHO_TOOL_SOCK'])\n",
+        "s.sendall(b'{\"id\":\"req1\",\"method\":\"tools/call\",\"params\":{\"x\":7}}\\n')\n",
+        "print('RES:' + s.recv(4096).decode().strip(), flush=True)\n",
+    );
     let start = json!({
-        "command": format!("python3 -c \"{py}\""),
+        "command": "python3 -c \"$PY_SCRIPT\"",
+        "env": { "PY_SCRIPT": py },
         "timeout_ms": 10000
     });
     ws.send(Message::Text(start.to_string().into()))
@@ -143,4 +150,52 @@ async fn ws_exec_eof_tears_down_child_process() {
         }
     }
     assert!(dead, "child pid {pid} should exit after ws EOF");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_exec_cancel_kills_term_ignoring_descendant_after_leader_exits() {
+    let (dir, app) = new_test_app();
+    let addr = spawn_test_server(app).await;
+    let (mut ws, _) = connect_async(format!("ws://{addr}/exec/ws"))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let pid_file = dir.path().join("workspace").join("desc.pid");
+    let start = json!({
+        "command": "(trap '' TERM; echo $BASHPID > desc.pid; echo desc-ready; exec sleep 30) &",
+        "timeout_ms": 30000
+    });
+    ws.send(Message::Text(start.to_string().into()))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    let first = next_json(&mut ws).await.unwrap_or_else(|| unreachable!());
+    assert_eq!(first["type"], json!("stdout"));
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| unreachable!());
+
+    ws.send(Message::Text(json!({ "type": "cancel" }).to_string().into()))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    let mut exit_code = None;
+    while let Some(msg) = next_json(&mut ws).await {
+        if msg["type"] == json!("exit") {
+            exit_code = msg["code"].as_i64();
+            break;
+        }
+    }
+    assert_eq!(exit_code, Some(130));
+    let mut dead = false;
+    for _ in 0..30 {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(dead, "TERM-ignoring descendant {pid} should be SIGKILLed");
 }

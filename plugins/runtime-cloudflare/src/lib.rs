@@ -36,5 +36,5 @@ pub use native::RuntimeCloudflareNativePlugin;
 #[cfg(feature = "native")]
 pub use stream_exec::{
     ExportFileReq, ExportFileRes, HostStreamCommand, SandboxExecStream, SandboxStreamEvent,
-    StreamExecOpenReq, StreamExecStart,
+    StreamExecError, StreamExecOpenReq, StreamExecStart,
 };
