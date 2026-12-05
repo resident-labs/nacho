@@ -145,12 +145,13 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 }
 
 #[test]
-fn mount_registers_twelve_github_tools_and_unmounts_cleanly() {
+fn mount_registers_thirteen_github_tools_and_unmounts_cleanly() {
     let host = FakeHost::default();
     run(api::mount(&host)).unwrap();
     let tools = host.tools.lock().unwrap().clone();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     assert!(tools.contains(&"github_create_repo".to_owned()));
+    assert!(tools.contains(&"github_commit_files".to_owned()));
     assert!(tools.contains(&"github_merge_pr".to_owned()));
     run(api::unmount(&host)).unwrap();
     assert!(host.tools.lock().unwrap().is_empty());
