@@ -58,6 +58,10 @@ async fn dispatch_turns<H: Host>(
 }
 
 async fn register<H: Host>(host: &H, request: RegisterRuntimeReq) -> Result<Value, HostError> {
+    if !host.runtime_allowed(&request.target.id) {
+        host.note_refused_runtime(&request.target.id);
+        return Ok(json!({ "registered": false }));
+    }
     let mut targets = load_targets(host).await?;
     targets.insert(request.target.id.clone(), request.target);
     store::put(host, NAMESPACE, TARGETS_KEY, &targets).await?;
@@ -82,6 +86,9 @@ async fn list<H: Host>(host: &H) -> Result<Value, HostError> {
 }
 
 async fn set_default<H: Host>(host: &H, request: SetDefaultRuntimeReq) -> Result<Value, HostError> {
+    if !host.runtime_allowed(&request.runtime_id) {
+        return Err(runtime_not_allowed(&request.runtime_id));
+    }
     store::put(host, NAMESPACE, DEFAULT_KEY, &request.runtime_id).await?;
     emit_updated(host).await?;
     Ok(Value::Null)
@@ -106,6 +113,9 @@ async fn set_thread_runtime<H: Host>(
     host: &H,
     request: SetThreadRuntimeReq,
 ) -> Result<Value, HostError> {
+    if !host.runtime_allowed(&request.runtime_id) {
+        return Err(runtime_not_allowed(&request.runtime_id));
+    }
     let (runtimes, default_id) = snapshot(host).await?;
     let previous: Option<String> = store::get(host, THREADS_NAMESPACE, &request.session_id).await?;
     let from_runtime_id = previous.as_deref().unwrap_or(default_id.as_str());
@@ -195,6 +205,13 @@ where
     H: Host,
     Req: Serialize,
 {
+    if let Some(assigned) =
+        store::get::<_, String>(host, THREADS_NAMESPACE, session_id).await?
+        && !host.runtime_allowed(&assigned)
+    {
+        let target = resolve_exact_active_target(host, &assigned, "runtime_unavailable").await?;
+        return forward(host, &target.service, method, request).await;
+    }
     let routed = match target_for_thread(host, session_id).await {
         Ok(target) => forward(host, &target.service, method, request).await,
         Err(error) => Err(error),
@@ -225,6 +242,9 @@ async fn resolve_strict_target<H: Host>(
     session_id: &str,
     expected_runtime_id: &str,
 ) -> Result<RuntimeTarget, HostError> {
+    if !host.runtime_allowed(expected_runtime_id) {
+        return Err(runtime_not_allowed(expected_runtime_id));
+    }
     let assigned: Option<String> = store::get(host, THREADS_NAMESPACE, session_id).await?;
     if assigned.as_deref() != Some(expected_runtime_id) {
         return Err(HostError::new(
@@ -329,12 +349,15 @@ async fn snapshot<H: Host>(host: &H) -> Result<(Vec<RuntimeTarget>, String), Hos
 
 async fn filtered_targets<H: Host>(host: &H) -> Result<BTreeMap<String, RuntimeTarget>, HostError> {
     let targets = load_targets(host).await?;
-    let Some(active) = active_plugins(host).await else {
-        return Ok(targets);
-    };
+    let active = active_plugins(host).await;
     Ok(targets
         .into_iter()
-        .filter(|(_, target)| active.contains(&target.plugin_id))
+        .filter(|(_, target)| {
+            host.runtime_allowed(&target.id)
+                && active
+                    .as_ref()
+                    .is_none_or(|plugins| plugins.contains(&target.plugin_id))
+        })
         .collect())
 }
 
@@ -416,6 +439,13 @@ async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
         json!({ "kind": "runtimes", "plugin_id": ID }),
     )
     .await
+}
+
+fn runtime_not_allowed(runtime_id: &str) -> HostError {
+    HostError::new(
+        "runtime_not_allowed",
+        format!("runtime {runtime_id} is not allowed by runtime-registry policy"),
+    )
 }
 
 fn unknown(service: &str, method: &str) -> HostError {

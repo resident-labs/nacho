@@ -18,6 +18,7 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::ID;
 use crate::native::RuntimeRegistryNativePlugin;
 
+mod allowlist;
 mod lifecycle;
 mod strict_dispatch;
 mod switch_guard;

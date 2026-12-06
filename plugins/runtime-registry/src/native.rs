@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 use nacho_contracts::services;
@@ -10,13 +11,25 @@ use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
 pub struct RuntimeRegistryNativePlugin {
     ctx: Mutex<Option<Context>>,
+    allowed_runtime_ids: Option<BTreeSet<String>>,
+    logged_refused: Mutex<BTreeSet<String>>,
 }
 
 impl RuntimeRegistryNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            allowed_runtime_ids: None,
+            logged_refused: Mutex::new(BTreeSet::new()),
         }
+    }
+
+    pub fn with_allowed_runtime_ids(
+        mut self,
+        ids: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_runtime_ids = Some(ids.into_iter().map(Into::into).collect());
+        self
     }
 
     fn context(&self) -> Result<Context, KernelError> {
@@ -36,11 +49,13 @@ impl Default for RuntimeRegistryNativePlugin {
     }
 }
 
-struct ContextHost {
+struct ContextHost<'a> {
     ctx: Context,
+    allowed_runtime_ids: Option<&'a BTreeSet<String>>,
+    logged_refused: &'a Mutex<BTreeSet<String>>,
 }
 
-impl Host for ContextHost {
+impl Host for ContextHost<'_> {
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -65,6 +80,21 @@ impl Host for ContextHost {
             let _ = ctx.emit(topic, payload).await.map_err(host_error)?;
             Ok(())
         })
+    }
+
+    fn runtime_allowed(&self, runtime_id: &str) -> bool {
+        self.allowed_runtime_ids
+            .is_none_or(|allowed| allowed.contains(runtime_id))
+    }
+
+    fn note_refused_runtime(&self, runtime_id: &str) {
+        let mut logged = self
+            .logged_refused
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if logged.insert(runtime_id.to_owned()) {
+            tracing::info!(runtime_id, "refused disallowed runtime registration");
+        }
     }
 }
 
@@ -105,7 +135,11 @@ impl PluginInstance for RuntimeRegistryNativePlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
+            let host = ContextHost {
+                ctx,
+                allowed_runtime_ids: self.allowed_runtime_ids.as_ref(),
+                logged_refused: &self.logged_refused,
+            };
             let value = request_json(&input)?;
             let output = api::dispatch(&host, service, method, value)
                 .await

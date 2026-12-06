@@ -35,6 +35,12 @@ pub(crate) trait Host: Sync {
     ) -> HostFuture<'a, Result<Value, HostError>>;
 
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>>;
+
+    fn runtime_allowed(&self, _runtime_id: &str) -> bool {
+        true
+    }
+
+    fn note_refused_runtime(&self, _runtime_id: &str) {}
 }
 
 pub(crate) async fn call_json<H, Req, Res>(
