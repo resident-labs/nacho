@@ -139,6 +139,32 @@ pub enum HostStreamCommand {
     Cancel,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsWireEvent {
+    Stdout {
+        chunk: String,
+    },
+    Stderr {
+        chunk: String,
+    },
+    ToolReq {
+        id: String,
+        method: String,
+        #[serde(default)]
+        params: Value,
+    },
+    Exit {
+        code: i32,
+    },
+    Cancelled,
+    Failed {
+        code: String,
+        #[serde(default)]
+        message: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamTerminal {
     Exit(i32),
@@ -205,7 +231,10 @@ impl SandboxExecStream {
     }
 
     pub async fn next_event(&mut self) -> Option<SandboxStreamEvent> {
-        if let Some(ev) = self.evt_rx.recv().await {
+        while let Some(ev) = self.evt_rx.recv().await {
+            if *self.cancel_tx.borrow() && matches!(ev, SandboxStreamEvent::ToolReq { .. }) {
+                continue;
+            }
             return Some(ev);
         }
         if !self.exit_yielded
@@ -665,10 +694,37 @@ fn set_terminal_once(tx: &watch::Sender<Option<StreamTerminal>>, terminal: Strea
     });
 }
 
+fn apply_wire_terminal(
+    event: &WsWireEvent,
+    tx: &watch::Sender<Option<StreamTerminal>>,
+) -> bool {
+    match event {
+        WsWireEvent::Exit { code } => {
+            set_terminal_once(tx, StreamTerminal::Exit(*code));
+            true
+        }
+        WsWireEvent::Cancelled => {
+            set_terminal_once(tx, StreamTerminal::Cancelled);
+            true
+        }
+        WsWireEvent::Failed { code, message } => {
+            let msg = if message.trim().is_empty() {
+                code.clone()
+            } else {
+                message.clone()
+            };
+            set_terminal_once(tx, StreamTerminal::Failed(StreamExecError::new(code, msg)));
+            true
+        }
+        WsWireEvent::Stdout { .. } | WsWireEvent::Stderr { .. } | WsWireEvent::ToolReq { .. } => {
+            false
+        }
+    }
+}
+
 async fn handle_cancel_grace(
     ws_tx: &mut futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
     ws_rx: &mut futures_util::stream::SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
-    evt_tx: &mpsc::Sender<SandboxStreamEvent>,
     ctrl: &PumpControl,
 ) {
     let cancel_json = serde_json::to_string(&HostStreamCommand::Cancel)
@@ -695,11 +751,24 @@ async fn handle_cancel_grace(
             break;
         }
         match tokio::time::timeout(deadline - now, ws_rx.next()).await {
-            Ok(frame) => {
-                if !deliver_ws_frame(frame, ws_tx, evt_tx, ctrl).await {
+            Ok(Some(Ok(Message::Text(text)))) => {
+                if let Ok(event) = serde_json::from_str::<WsWireEvent>(text.as_str())
+                    && apply_wire_terminal(&event, &ctrl.terminal_tx)
+                {
                     return;
                 }
             }
+            Ok(Some(Ok(Message::Close(_))) | Some(Err(_)) | None) => {
+                set_terminal_once(
+                    &ctrl.terminal_tx,
+                    StreamTerminal::Disconnected(StreamExecError::new(
+                        "transport_closed",
+                        "sandbox exec stream disconnected during cancel grace",
+                    )),
+                );
+                return;
+            }
+            Ok(Some(Ok(_))) => {}
             Err(_) => break,
         }
     }
@@ -777,13 +846,22 @@ async fn deliver_ws_frame(
 ) -> bool {
     match frame {
         Some(Ok(Message::Text(text))) => {
-            let Ok(event) = serde_json::from_str::<SandboxStreamEvent>(text.as_str()) else {
+            let Ok(wire) = serde_json::from_str::<WsWireEvent>(text.as_str()) else {
                 return true;
             };
-            if let SandboxStreamEvent::Exit { code } = event {
-                set_terminal_once(&ctrl.terminal_tx, StreamTerminal::Exit(code));
+            if apply_wire_terminal(&wire, &ctrl.terminal_tx) {
                 return false;
             }
+            let event = match wire {
+                WsWireEvent::Stdout { chunk } => SandboxStreamEvent::Stdout { chunk },
+                WsWireEvent::Stderr { chunk } => SandboxStreamEvent::Stderr { chunk },
+                WsWireEvent::ToolReq { id, method, params } => {
+                    SandboxStreamEvent::ToolReq { id, method, params }
+                }
+                WsWireEvent::Exit { .. } | WsWireEvent::Cancelled | WsWireEvent::Failed { .. } => {
+                    return false;
+                }
+            };
             match evt_tx.try_send(event) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_)) => {
@@ -840,7 +918,7 @@ async fn pump_socket(
         tokio::select! {
             biased;
             true = wait_cancelled(&mut ctrl.cancel_rx) => {
-                handle_cancel_grace(&mut ws_tx, &mut ws_rx, &evt_tx, &ctrl).await;
+                handle_cancel_grace(&mut ws_tx, &mut ws_rx, &ctrl).await;
                 break;
             }
             cmd = cmd_rx.recv() => {

@@ -253,19 +253,28 @@ async fn ws_exec_cancel_terminates_process_group() {
         .await
         .unwrap_or_else(|_| unreachable!());
 
-    let mut exit_code = None;
-    let wait_exit = tokio::time::timeout(Duration::from_secs(5), async {
+    let mut saw_cancelled = false;
+    let mut saw_exit = false;
+    let wait_term = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(Message::Text(text))) = ws.next().await {
             let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
-            if val["type"] == "exit" {
-                exit_code = val["code"].as_i64();
-                break;
+            match val["type"].as_str() {
+                Some("cancelled") => {
+                    saw_cancelled = true;
+                    break;
+                }
+                Some("exit") => {
+                    saw_exit = true;
+                    break;
+                }
+                _ => {}
             }
         }
     })
     .await;
-    assert!(wait_exit.is_ok());
-    assert_eq!(exit_code, Some(130));
+    assert!(wait_term.is_ok());
+    assert!(saw_cancelled, "cancel must emit typed cancelled frame");
+    assert!(!saw_exit, "cancel must not be mapped to Exit");
 
     let pid_str = std::fs::read_to_string(&pid_file).unwrap_or_default();
     let child_pid: i32 = pid_str.trim().parse().unwrap_or(0);
@@ -402,7 +411,12 @@ async fn ws_exec_delivers_exit_after_draining_full_stdout_burst() {
     let (mut ws, _) = connect_async(ws_request(addr, Some(&gen_id)))
         .await
         .unwrap_or_else(|_| unreachable!());
-    let script = "python3 -c 'import sys; [print(f\"burst-{i}\", flush=True) for i in range(220)]'";
+    let script = concat!(
+        "python3 -c 'import sys; ",
+        "pad = \"A\" * 4096; ",
+        "[sys.stdout.write(f\"chunk-{i}:{pad}\\n\") for i in range(150)]; ",
+        "sys.stdout.write(\"FINAL-MARKER\\n\"); sys.stdout.flush()'"
+    );
     ws.send(Message::Text(json!({ "command": script }).to_string().into()))
         .await
         .unwrap_or_else(|_| unreachable!());
@@ -424,10 +438,39 @@ async fn ws_exec_delivers_exit_after_draining_full_stdout_burst() {
         }
     })
     .await;
-    assert!(drained.is_ok(), "draining burst must deliver Exit");
+    assert!(drained.is_ok(), "draining full >128-chunk burst must deliver Exit");
     assert_eq!(exit_code, Some(0));
-    assert!(stdout.contains("burst-0"));
-    assert!(stdout.contains("burst-219"));
+    assert!(stdout.contains("chunk-0:"));
+    assert!(stdout.contains("FINAL-MARKER"));
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_exec_ordinary_exit_130_is_distinct_from_cancelled() {
+    let (_dir, addr, gen_id, server) = spawn_test_server().await;
+    let (mut ws, _) = connect_async(ws_request(addr, Some(&gen_id)))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    ws.send(Message::Text(json!({ "command": "exit 130" }).to_string().into()))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    let mut terminal = None;
+    let res = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+            if matches!(val["type"].as_str(), Some("exit" | "cancelled" | "failed")) {
+                terminal = Some(val);
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(res.is_ok());
+    let term = terminal.unwrap_or_else(|| unreachable!());
+    assert_eq!(term["type"], json!("exit"));
+    assert_eq!(term["code"], json!(130));
     server.abort();
 }
 
@@ -452,13 +495,19 @@ async fn ws_exec_oversized_ipc_failure_terminates_immediately() {
     .await
     .unwrap_or_else(|_| unreachable!());
 
+    let mut failed_code: Option<String> = None;
     let mut saw_exit = false;
     let closed = tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(Ok(msg)) = ws.next().await {
             if let Message::Text(text) = msg {
                 let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
-                if val["type"] == "exit" {
-                    saw_exit = true;
+                match val["type"].as_str() {
+                    Some("failed") => {
+                        failed_code = val["code"].as_str().map(str::to_owned);
+                        break;
+                    }
+                    Some("exit") => saw_exit = true,
+                    _ => {}
                 }
             } else if matches!(msg, Message::Close(_)) {
                 break;
@@ -467,6 +516,7 @@ async fn ws_exec_oversized_ipc_failure_terminates_immediately() {
     })
     .await;
     assert!(closed.is_ok(), "retained IPC failure must terminate run immediately");
+    assert_eq!(failed_code.as_deref(), Some("ipc_read_failed"));
     assert!(!saw_exit, "IPC failure must not emit synthetic Exit");
     server.abort();
 }

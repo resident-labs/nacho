@@ -9,8 +9,8 @@ use tokio_tungstenite::tungstenite::handshake::server::{Request as WsReq, Respon
 
 use super::*;
 use crate::stream_exec::{
-    ExportFileReq, SandboxStreamEvent, StreamExecOpenReq, StreamExecStart, StreamOptions,
-    StreamTerminal, build_tls_connector, export_file_via_host, open_stream_direct,
+    ExportFileReq, SandboxStreamEvent, StreamExecError, StreamExecOpenReq, StreamExecStart,
+    StreamOptions, StreamTerminal, build_tls_connector, export_file_via_host, open_stream_direct,
     open_stream_with_options, session_identity_via_host, ws_exec_url,
 };
 
@@ -362,5 +362,169 @@ fn stalled_peer_cannot_block_independent_cancel_or_event_drain() {
         assert_eq!(err.code, "cancelled");
         let _ = hold_tx.send(());
         let _ = server.await;
+    });
+}
+
+async fn spawn_scripted_ws_server(
+    frames_after_start: Vec<Value>,
+    wait_cancel_then: Vec<Value>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut ws = accept_hdr_async(tcp, |req: &WsReq, mut resp: WsResp| {
+            let expected = req
+                .headers()
+                .get("x-nacho-expected-generation")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            resp.headers_mut().insert(
+                "x-nacho-sandbox-generation",
+                expected.parse().expect("header"),
+            );
+            Ok(resp)
+        })
+        .await
+        .expect("ws accept");
+        let _ = ws.next().await;
+        for f in frames_after_start {
+            let _ = ws.send(Message::Text(f.to_string().into())).await;
+        }
+        if !wait_cancel_then.is_empty() {
+            while let Some(Ok(Message::Text(t))) = ws.next().await {
+                if t.contains("\"cancel\"") {
+                    break;
+                }
+            }
+            for f in wait_cancel_then {
+                let _ = ws.send(Message::Text(f.to_string().into())).await;
+            }
+        }
+        let _ = ws.close(None).await;
+    });
+    (addr, server)
+}
+
+#[test]
+fn cancel_ack_succeeds_with_backlogged_output_and_skips_revoked_callbacks() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let (addr, server) = spawn_scripted_ws_server(
+            vec![
+                json!({ "type": "stdout", "chunk": "a\n" }),
+                json!({ "type": "tool_req", "id": "late-1", "method": "echo", "params": {} }),
+            ],
+            vec![
+                json!({ "type": "stdout", "chunk": "b\n" }),
+                json!({ "type": "tool_req", "id": "late-2", "method": "echo", "params": {} }),
+                json!({ "type": "cancelled" }),
+            ],
+        )
+        .await;
+        let url = format!("ws://{addr}/compute/sessions/s-1/exec/ws");
+        let mut stream = open_stream_with_options(
+            &url,
+            Some("loopback-token"),
+            StreamExecOpenReq {
+                session_id: "s-1".to_owned(),
+                run_id: "r-ack".to_owned(),
+                start: StreamExecStart {
+                    command: "sleep 10".to_owned(),
+                    cwd: ".".to_owned(),
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
+                },
+                expected_generation: "boot-ack".to_owned(),
+            },
+            StreamOptions {
+                event_cap: 2,
+                write_timeout: Duration::from_millis(200),
+                cancel_grace: Duration::from_secs(1),
+            },
+        )
+        .await
+        .expect("open stream");
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stream.cancel().await.expect("cancel");
+        let mut saw_tool_req = false;
+        while let Some(ev) = stream.next_event().await {
+            if matches!(ev, SandboxStreamEvent::ToolReq { .. }) {
+                saw_tool_req = true;
+            }
+        }
+        assert!(!saw_tool_req, "revoked callbacks must not be delivered after cancel");
+        assert_eq!(stream.terminal(), Some(StreamTerminal::Cancelled));
+        let _ = server.await;
+    });
+}
+
+#[test]
+fn wire_exit_130_and_failed_map_to_distinct_terminals() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let (addr1, s1) = spawn_scripted_ws_server(vec![json!({ "type": "exit", "code": 130 })], vec![]).await;
+        let mut st1 = open_stream_with_options(
+            &format!("ws://{addr1}/compute/sessions/s-1/exec/ws"),
+            None,
+            StreamExecOpenReq {
+                session_id: "s-1".to_owned(),
+                run_id: "r-130".to_owned(),
+                start: StreamExecStart {
+                    command: "exit 130".to_owned(),
+                    cwd: ".".to_owned(),
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
+                },
+                expected_generation: "boot-130".to_owned(),
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect("open 130");
+        assert_eq!(st1.next_event().await, Some(SandboxStreamEvent::Exit { code: 130 }));
+        assert_eq!(st1.terminal(), Some(StreamTerminal::Exit(130)));
+        let _ = s1.await;
+
+        let (addr2, s2) = spawn_scripted_ws_server(
+            vec![json!({ "type": "failed", "code": "ipc_read_failed", "message": "boom" })],
+            vec![],
+        )
+        .await;
+        let mut st2 = open_stream_with_options(
+            &format!("ws://{addr2}/compute/sessions/s-1/exec/ws"),
+            None,
+            StreamExecOpenReq {
+                session_id: "s-1".to_owned(),
+                run_id: "r-fail".to_owned(),
+                start: StreamExecStart {
+                    command: "fail".to_owned(),
+                    cwd: ".".to_owned(),
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
+                },
+                expected_generation: "boot-fail".to_owned(),
+            },
+            StreamOptions::default(),
+        )
+        .await
+        .expect("open fail");
+        assert_eq!(st2.next_event().await, None);
+        assert_eq!(
+            st2.terminal(),
+            Some(StreamTerminal::Failed(StreamExecError::new(
+                "ipc_read_failed",
+                "boom"
+            )))
+        );
+        let _ = s2.await;
     });
 }

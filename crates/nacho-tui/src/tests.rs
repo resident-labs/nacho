@@ -442,3 +442,11 @@ async fn navigates_live_views_and_renders_chat_settings_and_plugins() {
         eprintln!("=== HERO ===\n{hero_frame}\n=== SETTINGS ===\n{settings_frame}\n=== PLUGINS ===\n{plugins_frame}");
     }
 }
+
+#[tokio::test]
+async fn default_wss_tls_connector_does_not_panic_under_unified_workspace_graph() {
+    let (client_io, server_io) = tokio::io::duplex(64);
+    drop(server_io);
+    let res = tokio_tungstenite::client_async_tls("wss://localhost/ws", client_io).await;
+    assert!(res.is_err());
+}
