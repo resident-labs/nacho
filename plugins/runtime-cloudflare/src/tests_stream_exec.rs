@@ -9,8 +9,9 @@ use tokio_tungstenite::tungstenite::handshake::server::{Request as WsReq, Respon
 
 use super::*;
 use crate::stream_exec::{
-    ExportFileReq, StreamExecOpenReq, StreamExecStart, export_file_via_host, open_stream_direct,
-    open_stream_with_capacity, session_identity_via_host, ws_exec_url,
+    ExportFileReq, StreamExecOpenReq, StreamExecStart, StreamOptions, build_tls_connector,
+    export_file_via_host, open_stream_direct, open_stream_with_options, session_identity_via_host,
+    ws_exec_url,
 };
 
 fn export_ok_response(size_bytes: usize, workspace_id: &str) -> Value {
@@ -218,6 +219,15 @@ async fn spawn_noisy_ws_server() -> (std::net::SocketAddr, tokio::task::JoinHand
 }
 
 #[test]
+fn wss_connector_builds_explicit_ring_provider_without_process_default() {
+    let connector = build_tls_connector().expect("explicit ring rustls connector");
+    assert!(matches!(
+        connector,
+        tokio_tungstenite::Connector::Rustls(_)
+    ));
+}
+
+#[test]
 fn noisy_stream_with_slow_consumer_does_not_stall_and_reports_overflow() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -226,7 +236,7 @@ fn noisy_stream_with_slow_consumer_does_not_stall_and_reports_overflow() {
     rt.block_on(async {
         let (addr, server) = spawn_noisy_ws_server().await;
         let url = format!("ws://{addr}/compute/sessions/s-1/exec/ws");
-        let mut stream = open_stream_with_capacity(
+        let mut stream = open_stream_with_options(
             &url,
             Some("loopback-token"),
             StreamExecOpenReq {
@@ -240,18 +250,107 @@ fn noisy_stream_with_slow_consumer_does_not_stall_and_reports_overflow() {
                 },
                 expected_generation: "boot-noisy".to_owned(),
             },
-            2,
+            StreamOptions {
+                event_cap: 2,
+                write_timeout: Duration::from_millis(200),
+            },
         )
         .await
         .expect("open stream");
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let cancel_outcome = tokio::time::timeout(Duration::from_secs(2), stream.cancel()).await;
-        assert!(cancel_outcome.is_ok(), "cancel must not stall on full event queue");
-
-        while stream.next_event().await.is_some() {}
+        let drain_res = tokio::time::timeout(Duration::from_secs(2), async {
+            while stream.next_event().await.is_some() {}
+        })
+        .await;
+        assert!(drain_res.is_ok(), "overflow drain must terminate promptly");
         let err = stream.disconnect_error().expect("overflow disconnect recorded");
         assert_eq!(err.code, "event_queue_overflow");
+        let _ = server.await;
+    });
+}
+
+async fn spawn_stalled_ws_server() -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let ws = accept_hdr_async(tcp, |req: &WsReq, mut resp: WsResp| {
+            let expected = req
+                .headers()
+                .get("x-nacho-expected-generation")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            resp.headers_mut().insert(
+                "x-nacho-sandbox-generation",
+                expected.parse().expect("header"),
+            );
+            Ok(resp)
+        })
+        .await
+        .expect("ws accept");
+        let _ = hold_rx.await;
+        drop(ws);
+    });
+    (addr, hold_tx, server)
+}
+
+#[test]
+fn stalled_peer_cannot_block_independent_cancel_or_event_drain() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let (addr, hold_tx, server) = spawn_stalled_ws_server().await;
+        let url = format!("ws://{addr}/compute/sessions/s-1/exec/ws");
+        let mut stream = open_stream_with_options(
+            &url,
+            Some("loopback-token"),
+            StreamExecOpenReq {
+                session_id: "s-1".to_owned(),
+                run_id: "r-stalled".to_owned(),
+                start: StreamExecStart {
+                    command: "sleep 30".to_owned(),
+                    cwd: ".".to_owned(),
+                    env: BTreeMap::new(),
+                    timeout_ms: None,
+                },
+                expected_generation: "boot-stalled".to_owned(),
+            },
+            StreamOptions {
+                event_cap: 4,
+                write_timeout: Duration::from_millis(150),
+            },
+        )
+        .await
+        .expect("open stream");
+
+        let big_payload = json!({ "blob": "x".repeat(64 * 1024) });
+        for i in 0..8 {
+            let _ = stream
+                .send_tool_result(format!("t-{i}"), big_payload.clone())
+                .await;
+        }
+        let cancel_res = tokio::time::timeout(Duration::from_millis(200), stream.cancel()).await;
+        assert!(cancel_res.is_ok(), "cancel must not queue behind pending tool replies");
+        let _ = hold_tx.send(());
+        let drain_res = tokio::time::timeout(Duration::from_secs(2), async {
+            while stream.next_event().await.is_some() {}
+        })
+        .await;
+        assert!(drain_res.is_ok(), "event drain must terminate promptly after cancel");
+        let err = stream.disconnect_error().expect("disconnect error recorded");
+        assert!(
+            matches!(err.code.as_str(), "cancelled" | "transport_closed" | "write_timeout"),
+            "unexpected disconnect code: {}",
+            err.code
+        );
         let _ = server.await;
     });
 }

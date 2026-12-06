@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -14,14 +14,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{Mutex, Notify, mpsc};
 
 use crate::state::AppState;
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 const START_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const KILL_GRACE_MS: u64 = 500;
+const PGID_POLL_MS: u64 = 25;
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_TOOL_LINE_BYTES: usize = 1024 * 1024;
 const MAX_TOOL_PENDING: usize = 64;
@@ -89,7 +93,28 @@ struct IpcToolRes {
     error: Option<Value>,
 }
 
-type PendingMap = Arc<Mutex<HashMap<String, mpsc::Sender<IpcToolRes>>>>;
+type PendingSet = Arc<Mutex<HashSet<String>>>;
+
+struct SpawnedRun {
+    child: Child,
+    pgid: Option<i32>,
+    ipc_res_tx: mpsc::Sender<IpcToolRes>,
+    ipc_failed: Arc<Notify>,
+    ipc_tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+struct ChildPipes {
+    stdout_done: Option<tokio::task::JoinHandle<()>>,
+    stderr_done: Option<tokio::task::JoinHandle<()>>,
+    stdout_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    stderr_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+struct RunIo {
+    pending: PendingSet,
+    out_tx: mpsc::Sender<WsOutMsg>,
+    writer_failed: Arc<Notify>,
+}
 
 pub async fn exec_ws(
     ws: WebSocketUpgrade,
@@ -136,27 +161,33 @@ pub async fn exec_ws(
 async fn handle_ws_connection(socket: WebSocket, state: AppState) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let Some(start) = read_start_frame(&mut ws_rx).await else {
-        let _ = ws_tx.close().await;
+        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.close()).await;
         return;
     };
     let (out_tx, mut out_rx) = mpsc::channel::<WsOutMsg>(EVENT_CHANNEL_CAP);
+    let writer_failed = Arc::new(Notify::new());
+    let writer_failed_tx = Arc::clone(&writer_failed);
     let writer_task = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             let Ok(text) = serde_json::to_string(&msg) else {
                 continue;
             };
             if text.len() > MAX_WS_FRAME_BYTES {
-                let _ = ws_tx.close().await;
+                writer_failed_tx.notify_waiters();
                 break;
             }
-            if ws_tx.send(Message::Text(text.into())).await.is_err() {
+            let sent =
+                tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(Message::Text(text.into())))
+                    .await;
+            if !matches!(sent, Ok(Ok(()))) {
+                writer_failed_tx.notify_waiters();
                 break;
             }
         }
-        let _ = ws_tx.close().await;
+        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.close()).await;
     });
-    run_ws_command(&state, start, ws_rx, out_tx).await;
-    let _ = writer_task.await;
+    run_ws_command(&state, start, ws_rx, out_tx, writer_failed).await;
+    let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, writer_task).await;
 }
 
 async fn read_start_frame(
@@ -189,23 +220,28 @@ async fn run_ws_command(
     start: WsStartMsg,
     ws_rx: futures_util::stream::SplitStream<WebSocket>,
     out_tx: mpsc::Sender<WsOutMsg>,
+    writer_failed: Arc<Notify>,
 ) {
     let cwd = resolve_cwd(&state.workspace_dir, &start.cwd);
     let _ = std::fs::create_dir_all(&cwd);
-    let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-    let (child, ipc_task) = match spawn_command(state, &start, &cwd, &pending, &out_tx) {
-        Ok(pair) => pair,
+    let pending: PendingSet = Arc::new(Mutex::new(HashSet::new()));
+    let spawned = match spawn_command(state, &start, &cwd, &pending, &out_tx) {
+        Ok(run) => run,
         Err(err) => {
-            let _ = out_tx.send(WsOutMsg::Stderr { chunk: err }).await;
-            let _ = out_tx.send(WsOutMsg::Exit { code: 127 }).await;
+            let _ = out_tx.try_send(WsOutMsg::Stderr { chunk: err });
+            let _ = out_tx.try_send(WsOutMsg::Exit { code: 127 });
             return;
         }
     };
-    let outcome = drive_child(child, start.timeout_ms, ws_rx, &pending, &out_tx).await;
-    ipc_task.abort();
+    let io = RunIo {
+        pending: Arc::clone(&pending),
+        out_tx: out_tx.clone(),
+        writer_failed,
+    };
+    let outcome = drive_child(spawned, start.timeout_ms, ws_rx, &io).await;
     pending.lock().await.clear();
     if let Some(code) = outcome {
-        let _ = out_tx.send(WsOutMsg::Exit { code }).await;
+        let _ = out_tx.try_send(WsOutMsg::Exit { code });
     }
 }
 
@@ -213,9 +249,11 @@ fn spawn_command(
     state: &AppState,
     start: &WsStartMsg,
     cwd: &Path,
-    pending: &PendingMap,
+    pending: &PendingSet,
     out_tx: &mpsc::Sender<WsOutMsg>,
-) -> Result<(Child, tokio::task::JoinHandle<()>), String> {
+) -> Result<SpawnedRun, String> {
+    let (ipc_res_tx, ipc_res_rx) = mpsc::channel::<IpcToolRes>(MAX_TOOL_PENDING);
+    let ipc_failed = Arc::new(Notify::new());
     #[cfg(unix)]
     {
         let (host_std, child_std) = std::os::unix::net::UnixStream::pair()
@@ -232,21 +270,42 @@ fn spawn_command(
             .spawn()
             .map_err(|e| format!("failed to spawn command: {e}"))?;
         drop(child_std);
-        let ipc_task = tokio::spawn(serve_ipc_stream(
-            host_stream,
+        let pgid = child.id().map(|pid| -(pid as i32));
+        let (read_half, write_half) = host_stream.into_split();
+        let reader_task = tokio::spawn(serve_ipc_reader(
+            read_half,
             Arc::clone(pending),
             out_tx.clone(),
+            ipc_res_tx.clone(),
+            Arc::clone(&ipc_failed),
         ));
-        Ok((child, ipc_task))
+        let writer_task = tokio::spawn(serve_ipc_writer(
+            write_half,
+            ipc_res_rx,
+            Arc::clone(&ipc_failed),
+        ));
+        Ok(SpawnedRun {
+            child,
+            pgid,
+            ipc_res_tx,
+            ipc_failed,
+            ipc_tasks: vec![reader_task, writer_task],
+        })
     }
     #[cfg(not(unix))]
     {
-        let _ = (pending, out_tx);
+        let _ = (pending, out_tx, ipc_res_rx);
         let mut cmd = build_ws_command(state, start, cwd);
         let child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn command: {e}"))?;
-        Ok((child, tokio::spawn(async {})))
+        Ok(SpawnedRun {
+            child,
+            pgid: None,
+            ipc_res_tx,
+            ipc_failed,
+            ipc_tasks: Vec::new(),
+        })
     }
 }
 
@@ -298,68 +357,112 @@ fn attach_unix_ipc(cmd: &mut Command, child_std: &std::os::unix::net::UnixStream
     }
 }
 
+fn spawn_child_pipes(child: &mut Child, out_tx: &mpsc::Sender<WsOutMsg>) -> ChildPipes {
+    let (stdout_done, stdout_rx) = match child.stdout.take() {
+        Some(stream) => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(pump_output(stream, false, out_tx.clone(), tx));
+            (Some(handle), Some(rx))
+        }
+        None => (None, None),
+    };
+    let (stderr_done, stderr_rx) = match child.stderr.take() {
+        Some(stream) => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(pump_output(stream, true, out_tx.clone(), tx));
+            (Some(handle), Some(rx))
+        }
+        None => (None, None),
+    };
+    ChildPipes {
+        stdout_done,
+        stderr_done,
+        stdout_rx,
+        stderr_rx,
+    }
+}
+
 async fn drive_child(
-    mut child: Child,
+    mut run: SpawnedRun,
     timeout_ms: Option<u64>,
     ws_rx: futures_util::stream::SplitStream<WebSocket>,
-    pending: &PendingMap,
-    out_tx: &mpsc::Sender<WsOutMsg>,
+    io: &RunIo,
 ) -> Option<i32> {
-    let stdout_task = child
-        .stdout
-        .take()
-        .map(|s| tokio::spawn(pump_output(s, false, out_tx.clone())));
-    let stderr_task = child
-        .stderr
-        .take()
-        .map(|s| tokio::spawn(pump_output(s, true, out_tx.clone())));
+    let mut pipes = spawn_child_pipes(&mut run.child, &io.out_tx);
     let limit = Duration::from_millis(
         timeout_ms
             .unwrap_or(DEFAULT_TIMEOUT_MS)
             .clamp(1_000, MAX_TIMEOUT_MS),
     );
-    let exit_code = wait_child_loop(&mut child, limit, ws_rx, pending, out_tx).await;
-    if let Some(task) = stdout_task {
-        let _ = task.await;
+    let outcome = supervise_run(&mut run, &mut pipes, limit, ws_rx, io).await;
+    for task in &run.ipc_tasks {
+        task.abort();
     }
-    if let Some(task) = stderr_task {
-        let _ = task.await;
+    if let Some(task) = pipes.stdout_done.take() {
+        task.abort();
     }
-    exit_code
+    if let Some(task) = pipes.stderr_done.take() {
+        task.abort();
+    }
+    terminate_process_group(&mut run.child, run.pgid).await;
+    outcome
 }
 
-async fn wait_child_loop(
-    child: &mut Child,
+async fn await_optional_rx(rx: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
+    match rx {
+        Some(receiver) => {
+            let _ = receiver.await;
+            *rx = None;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn wait_leader(child: &mut Child, done: bool) -> Option<i32> {
+    if done {
+        std::future::pending::<Option<i32>>().await
+    } else {
+        Some(child.wait().await.ok().and_then(|s| s.code()).unwrap_or(1))
+    }
+}
+
+async fn supervise_run(
+    run: &mut SpawnedRun,
+    pipes: &mut ChildPipes,
     limit: Duration,
     mut ws_rx: futures_util::stream::SplitStream<WebSocket>,
-    pending: &PendingMap,
-    out_tx: &mpsc::Sender<WsOutMsg>,
+    io: &RunIo,
 ) -> Option<i32> {
     let sleep = tokio::time::sleep(limit);
     tokio::pin!(sleep);
+    let mut leader_exit: Option<i32> = None;
     loop {
+        if leader_exit.is_some() && pipes.stdout_rx.is_none() && pipes.stderr_rx.is_none() {
+            return leader_exit;
+        }
         tokio::select! {
-            status = child.wait() => {
-                return Some(status.ok().and_then(|s| s.code()).unwrap_or(1));
+            code = wait_leader(&mut run.child, leader_exit.is_some()) => {
+                leader_exit = code;
             }
+            () = await_optional_rx(&mut pipes.stdout_rx) => {}
+            () = await_optional_rx(&mut pipes.stderr_rx) => {}
             () = &mut sleep => {
-                terminate_process_group(child).await;
-                let _ = out_tx.send(WsOutMsg::Stderr {
+                let _ = io.out_tx.try_send(WsOutMsg::Stderr {
                     chunk: format!("command timed out after {}ms\n", limit.as_millis()),
-                }).await;
+                });
                 return Some(124);
             }
+            () = run.ipc_failed.notified() => {
+                return None;
+            }
+            () = io.writer_failed.notified() => {
+                return None;
+            }
             frame = ws_rx.next() => {
-                match handle_incoming_frame(frame, pending).await {
+                match handle_incoming_frame(frame, &io.pending, &run.ipc_res_tx).await {
                     FrameAction::Continue => {}
-                    FrameAction::Cancel => {
-                        terminate_process_group(child).await;
-                        return Some(130);
-                    }
-                    FrameAction::Disconnected => {
-                        terminate_process_group(child).await;
-                        return None;
-                    }
+                    FrameAction::Cancel => return Some(130),
+                    FrameAction::Disconnected => return None,
                 }
             }
         }
@@ -374,7 +477,8 @@ enum FrameAction {
 
 async fn handle_incoming_frame(
     frame: Option<Result<Message, axum::Error>>,
-    pending: &PendingMap,
+    pending: &PendingSet,
+    ipc_res_tx: &mpsc::Sender<IpcToolRes>,
 ) -> FrameAction {
     match frame {
         Some(Ok(Message::Text(text))) => {
@@ -384,8 +488,13 @@ async fn handle_incoming_frame(
             match serde_json::from_str::<WsHostMsg>(text.as_str()) {
                 Ok(WsHostMsg::Cancel) => FrameAction::Cancel,
                 Ok(WsHostMsg::ToolRes { id, result, error }) => {
-                    if let Some(tx) = pending.lock().await.remove(&id) {
-                        let _ = tx.send(IpcToolRes { id, result, error }).await;
+                    let known = pending.lock().await.remove(&id);
+                    if known
+                        && ipc_res_tx
+                            .try_send(IpcToolRes { id, result, error })
+                            .is_err()
+                    {
+                        return FrameAction::Disconnected;
                     }
                     FrameAction::Continue
                 }
@@ -403,6 +512,7 @@ async fn pump_output<R: AsyncRead + Unpin>(
     mut reader: R,
     is_stderr: bool,
     out_tx: mpsc::Sender<WsOutMsg>,
+    done: tokio::sync::oneshot::Sender<()>,
 ) {
     let mut buf = [0_u8; STREAM_READ_BUF];
     loop {
@@ -421,33 +531,37 @@ async fn pump_output<R: AsyncRead + Unpin>(
             }
         }
     }
+    let _ = done.send(());
 }
 
 #[cfg(unix)]
-async fn serve_ipc_stream(
-    stream: tokio::net::UnixStream,
-    pending: PendingMap,
+async fn serve_ipc_reader(
+    read_half: tokio::net::unix::OwnedReadHalf,
+    pending: PendingSet,
     out_tx: mpsc::Sender<WsOutMsg>,
+    ipc_res_tx: mpsc::Sender<IpcToolRes>,
+    ipc_failed: Arc<Notify>,
 ) {
-    let (read_half, write_half) = stream.into_split();
-    let writer = Arc::new(Mutex::new(write_half));
     let mut reader = BufReader::new(read_half);
     let mut line_buf = Vec::new();
     loop {
         line_buf.clear();
         let Ok(n) = read_bounded_line(&mut reader, &mut line_buf, MAX_TOOL_LINE_BYTES).await else {
+            ipc_failed.notify_waiters();
             break;
         };
         if n == 0 {
             break;
         }
         let Ok(line) = std::str::from_utf8(&line_buf) else {
+            ipc_failed.notify_waiters();
             break;
         };
         let Ok(req) = serde_json::from_str::<IpcToolReq>(line.trim()) else {
             continue;
         };
-        if !dispatch_ipc_req(req, &pending, &out_tx, &writer).await {
+        if !dispatch_ipc_req(req, &pending, &out_tx, &ipc_res_tx).await {
+            ipc_failed.notify_waiters();
             break;
         }
     }
@@ -456,53 +570,66 @@ async fn serve_ipc_stream(
 #[cfg(unix)]
 async fn dispatch_ipc_req(
     req: IpcToolReq,
-    pending: &PendingMap,
+    pending: &PendingSet,
     out_tx: &mpsc::Sender<WsOutMsg>,
-    writer: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    ipc_res_tx: &mpsc::Sender<IpcToolRes>,
 ) -> bool {
-    let (res_tx, mut res_rx) = mpsc::channel::<IpcToolRes>(1);
-    {
-        let mut map = pending.lock().await;
-        if map.len() >= MAX_TOOL_PENDING || map.contains_key(&req.id) {
-            let err_res = IpcToolRes {
-                id: req.id,
-                result: None,
-                error: Some(json!({ "code": "tool_req_rejected", "message": "duplicate or saturated tool request" })),
-            };
-            let _ = write_ipc_res(writer, &err_res).await;
-            return true;
+    let admitted = {
+        let mut set = pending.lock().await;
+        if set.len() >= MAX_TOOL_PENDING || set.contains(&req.id) {
+            false
+        } else {
+            set.insert(req.id.clone());
+            true
         }
-        map.insert(req.id.clone(), res_tx);
+    };
+    if !admitted {
+        let err_res = IpcToolRes {
+            id: req.id,
+            result: None,
+            error: Some(json!({
+                "code": "tool_req_rejected",
+                "message": "duplicate or saturated tool request"
+            })),
+        };
+        return match ipc_res_tx.try_send(err_res) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_) | TrySendError::Closed(_)) => false,
+        };
     }
     let out_msg = WsOutMsg::ToolReq {
         id: req.id.clone(),
         method: req.method,
         params: req.params,
     };
-    if out_tx.send(out_msg).await.is_err() {
+    if out_tx.try_send(out_msg).is_err() {
         pending.lock().await.remove(&req.id);
         return false;
     }
-    let writer = Arc::clone(writer);
-    tokio::spawn(async move {
-        if let Some(reply) = res_rx.recv().await {
-            let _ = write_ipc_res(&writer, &reply).await;
-        }
-    });
     true
 }
 
 #[cfg(unix)]
-async fn write_ipc_res(
-    writer: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
-    reply: &IpcToolRes,
-) -> std::io::Result<()> {
-    let mut line = serde_json::to_string(reply)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    line.push('\n');
-    let mut guard = writer.lock().await;
-    guard.write_all(line.as_bytes()).await?;
-    guard.flush().await
+async fn serve_ipc_writer(
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut ipc_res_rx: mpsc::Receiver<IpcToolRes>,
+    ipc_failed: Arc<Notify>,
+) {
+    while let Some(reply) = ipc_res_rx.recv().await {
+        let Ok(mut line) = serde_json::to_string(&reply) else {
+            continue;
+        };
+        line.push('\n');
+        let wrote = tokio::time::timeout(IPC_WRITE_TIMEOUT, async {
+            write_half.write_all(line.as_bytes()).await?;
+            write_half.flush().await
+        })
+        .await;
+        if !matches!(wrote, Ok(Ok(()))) {
+            ipc_failed.notify_waiters();
+            break;
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -542,26 +669,29 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     }
 }
 
-async fn terminate_process_group(child: &mut Child) {
+async fn terminate_process_group(child: &mut Child, pgid: Option<i32>) {
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        let pgid = -(pid as i32);
+    if let Some(pgid) = pgid {
         unsafe {
             libc::kill(pgid, libc::SIGTERM);
         }
-        if tokio::time::timeout(Duration::from_millis(KILL_GRACE_MS), child.wait())
-            .await
-            .is_ok()
-        {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(KILL_GRACE_MS);
+        loop {
+            let _ = child.try_wait();
+            let alive = unsafe { libc::kill(pgid, 0) } == 0;
+            if !alive || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(PGID_POLL_MS)).await;
+        }
+        if unsafe { libc::kill(pgid, 0) } == 0 {
             unsafe {
                 libc::kill(pgid, libc::SIGKILL);
             }
-            return;
-        }
-        unsafe {
-            libc::kill(pgid, libc::SIGKILL);
         }
     }
+    #[cfg(not(unix))]
+    let _ = pgid;
     let _ = child.kill().await;
     let _ = child.wait().await;
 }

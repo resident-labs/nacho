@@ -209,18 +209,26 @@ export class SandboxContainer extends DurableObject {
     try {
       const port = container.getTcpPort(SANDBOX_PORT);
       const resp = await port.fetch(new Request("http://sandbox.internal/health"));
-      if (resp.ok) {
-        const data = await resp.json().catch(() => null);
-        if (data && typeof data.generation === "string" && data.generation.length > 0) {
-          this.generation = data.generation;
-        }
-        if (data && typeof data.workspace_id === "string" && data.workspace_id.length > 0) {
-          this.workspaceId = data.workspace_id;
-        } else {
-          this.workspaceId = null;
-        }
+      if (!resp.ok) {
+        this.generation = null;
+        this.workspaceId = null;
+        return;
       }
-    } catch (_) {}
+      const data = await resp.json().catch(() => null);
+      if (data && typeof data.generation === "string" && data.generation.length > 0) {
+        this.generation = data.generation;
+      } else {
+        this.generation = null;
+      }
+      if (data && typeof data.workspace_id === "string" && data.workspace_id.length > 0) {
+        this.workspaceId = data.workspace_id;
+      } else {
+        this.workspaceId = null;
+      }
+    } catch (_) {
+      this.generation = null;
+      this.workspaceId = null;
+    }
   }
 
   async waitUntilReady(container) {

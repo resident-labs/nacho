@@ -317,3 +317,110 @@ async fn ws_exec_eof_tears_down_child_process() {
     assert!(terminated, "child {child_pid} should terminate after ws EOF");
     server.abort();
 }
+
+#[cfg(unix)]
+async fn assert_pid_terminated(pid_file: &std::path::Path) {
+    let pid_str = std::fs::read_to_string(pid_file).unwrap_or_default();
+    let child_pid: i32 = pid_str.trim().parse().unwrap_or(0);
+    assert!(child_pid > 0, "expected pid in {}", pid_file.display());
+    for _ in 0..40 {
+        if unsafe { libc::kill(child_pid, 0) } != 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    unreachable!("descendant {child_pid} still alive after teardown");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_exec_leader_exit_still_supervises_and_kills_descendants() {
+    let (dir, addr, gen_id, server) = spawn_test_server().await;
+
+    let pid_pipe = dir.path().join("workspace").join("desc_pipe.pid");
+    let (mut ws1, _) = connect_async(ws_request(addr, Some(&gen_id)))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let cmd_pipe = format!(
+        "(trap '' TERM; echo $$ > {}; echo READY; sleep 30) &",
+        pid_pipe.display()
+    );
+    ws1.send(Message::Text(
+        json!({ "command": cmd_pipe, "timeout_ms": 1000 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap_or_else(|_| unreachable!());
+    let mut exit1 = None;
+    let res1 = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws1.next().await {
+            let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+            if val["type"] == "exit" {
+                exit1 = val["code"].as_i64();
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(res1.is_ok(), "deadline must bound descendant holding stdout");
+    assert_eq!(exit1, Some(124));
+    assert_pid_terminated(&pid_pipe).await;
+
+    let pid_detached = dir.path().join("workspace").join("desc_detached.pid");
+    let (mut ws2, _) = connect_async(ws_request(addr, Some(&gen_id)))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let cmd_detached = format!(
+        "(trap '' TERM; echo $$ > {}; sleep 30) >/dev/null 2>&1 & echo DONE",
+        pid_detached.display()
+    );
+    ws2.send(Message::Text(json!({ "command": cmd_detached }).to_string().into()))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let mut exit2 = None;
+    let res2 = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws2.next().await {
+            let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+            if val["type"] == "exit" {
+                exit2 = val["code"].as_i64();
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(res2.is_ok());
+    assert_eq!(exit2, Some(0));
+    assert_pid_terminated(&pid_detached).await;
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_exec_stalled_guest_ipc_reader_terminates_cleanly() {
+    let (_dir, addr, gen_id, server) = spawn_test_server().await;
+    let (mut ws, _) = connect_async(ws_request(addr, Some(&gen_id)))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let script = concat!(
+        "python3 -c 'import os, socket, json, time; ",
+        "s = socket.fromfd(int(os.environ[\"NACHO_TOOL_FD\"]), socket.AF_UNIX, socket.SOCK_STREAM); ",
+        "req = (json.dumps({\"id\":\"dup\",\"method\":\"noop\",\"params\":{}}) + \"\\n\").encode(); ",
+        "[s.sendall(req) for _ in range(256)]; ",
+        "time.sleep(10)'"
+    );
+    ws.send(Message::Text(json!({ "command": script }).to_string().into()))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "stalled guest IPC reader must terminate stream cleanly");
+    server.abort();
+}
