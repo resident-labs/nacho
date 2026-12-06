@@ -146,16 +146,38 @@ pub enum PinState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredComputeSource {
+    pub provider_id: String,
+    pub service: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComputePin {
     pub session_id: String,
     pub state: PinState,
-    #[serde(default)]
-    pub pinned_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired_source: Option<RetiredComputeSource>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionComputeReq {
     pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SessionCapabilitiesRes {
+    pub session_id: String,
+    #[serde(default)]
+    pub capabilities: Vec<ComputeCapability>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeInvokeReq {
+    pub request: crate::tools::InvokeToolReq,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_tier: Option<ComputeTier>,
+    #[serde(default)]
+    pub required_capabilities: Vec<ComputeCapability>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -189,6 +211,10 @@ pub struct WorkspaceExportRes {
     pub cwd: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hydration: Option<crate::exec::RepoHydration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -202,6 +228,8 @@ pub struct WorkspaceImportReq {
     pub cwd: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hydration: Option<crate::exec::RepoHydration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

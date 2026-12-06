@@ -200,6 +200,69 @@ async fn has_live_capacity<H: Host>(
     slots.saturating_sub(in_flight) > 0
 }
 
+pub(crate) async fn session_capabilities<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Vec<ComputeCapability>, HostError> {
+    let providers = active_providers(host).await?;
+    let trimmed = session_id.trim();
+    if !trimmed.is_empty()
+        && let Some(pin) = store::get_pin(host, trimmed).await?
+    {
+        return Ok(pinned_capabilities(&providers, &pin));
+    }
+    let policy = store::load_policy(host).await?;
+    let pins = store::list_pins(host).await?;
+    let override_id = if trimmed.is_empty() {
+        None
+    } else {
+        store::get_override(host, trimmed).await?
+    };
+    let req = ComputeEnsureReq {
+        session_id: trimmed.to_owned(),
+        min_tier: None,
+        required_capabilities: Vec::new(),
+    };
+    let filter = CandidateFilter {
+        policy: &policy,
+        pins: &pins,
+        req: &req,
+        override_id: override_id.as_deref(),
+        allowed_ids: None,
+    };
+    Ok(select_candidate(host, &providers, &filter)
+        .await
+        .map_or_else(|_| Vec::new(), |candidate| candidate.capabilities))
+}
+
+fn pinned_capabilities(
+    providers: &BTreeMap<String, ComputeProvider>,
+    pin: &ComputePin,
+) -> Vec<ComputeCapability> {
+    match &pin.state {
+        PinState::Active { provider_id, .. } => providers
+            .get(provider_id)
+            .filter(|provider| provider.admission != ProviderAdmission::Unavailable)
+            .map_or_else(Vec::new, |provider| provider.capabilities.clone()),
+        PinState::Promoting {
+            source_provider_id,
+            dest_provider_id,
+            ..
+        } => {
+            let source_ok = providers
+                .get(source_provider_id)
+                .is_some_and(|provider| provider.admission != ProviderAdmission::Unavailable);
+            if !source_ok {
+                return Vec::new();
+            }
+            providers
+                .get(dest_provider_id)
+                .filter(|provider| provider.admission != ProviderAdmission::Unavailable)
+                .map_or_else(Vec::new, |provider| provider.capabilities.clone())
+        }
+    }
+}
+
 pub(crate) async fn ensure_for_session<H: Host>(
     host: &H,
     req: ComputeEnsureReq,
@@ -287,7 +350,7 @@ async fn ensure_new_pin<H: Host>(
                 tier: candidate.tier,
                 generation: None,
             },
-            pinned_at_ms: host.now_ms(),
+            retired_source: None,
         };
         store::put_pin(host, &pin).await?;
         pin
@@ -311,7 +374,35 @@ async fn call_provider_ensure<H: Host>(
         let updated = with_generation(pin, response.generation.clone());
         store::put_pin(host, &updated).await?;
     }
-    Ok(response)
+    Ok(bind_pin_identity(pin, response))
+}
+
+fn bind_pin_identity(pin: &ComputePin, response: ComputeEnsureRes) -> ComputeEnsureRes {
+    match &pin.state {
+        PinState::Active {
+            provider_id,
+            service,
+            tier,
+            ..
+        } => ComputeEnsureRes {
+            session_id: pin.session_id.clone(),
+            provider_id: provider_id.clone(),
+            service: service.clone(),
+            tier: *tier,
+            ..response
+        },
+        PinState::Promoting {
+            dest_provider_id,
+            dest_service,
+            ..
+        } => ComputeEnsureRes {
+            session_id: pin.session_id.clone(),
+            provider_id: dest_provider_id.clone(),
+            service: dest_service.clone(),
+            tier: ComputeTier::Container,
+            ..response
+        },
+    }
 }
 
 fn with_generation(pin: &ComputePin, generation: Option<String>) -> ComputePin {

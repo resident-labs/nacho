@@ -1,8 +1,8 @@
 use nacho_contracts::compute::{
-    ComputeCapability, ComputeEnsureReq, ComputePoolPolicy, ComputeSessionReq, ComputeState,
-    ComputeStatus, ComputeTier, ListComputeProvidersRes, PinState, PullChangesRes,
-    RegisterComputeProviderReq, RemoteGitDiffReq, SessionComputeReq, SessionComputeRes,
-    SetSessionComputeReq, UnpinSessionReq, UnregisterComputeProviderReq,
+    ComputeCapability, ComputeEnsureReq, ComputeInvokeReq, ComputePoolPolicy, ComputeSessionReq,
+    ComputeState, ComputeStatus, ComputeTier, ListComputeProvidersRes, PinState, PullChangesRes,
+    RegisterComputeProviderReq, RemoteGitDiffReq, SessionCapabilitiesRes, SessionComputeReq,
+    SessionComputeRes, SetSessionComputeReq, UnpinSessionReq, UnregisterComputeProviderReq,
 };
 use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use nacho_contracts::services;
@@ -35,6 +35,7 @@ pub(crate) async fn dispatch<H: Host>(
         "get_session_compute" => get_session_compute(host, decode(input)?).await,
         "set_session_compute" => set_session_compute(host, decode(input)?).await,
         "unpin_session" => unpin_session(host, decode(input)?).await,
+        "capabilities" => capabilities(host, decode_session_compute_req(input)?).await,
         _ => dispatch_execution(host, method, input).await,
     }
 }
@@ -46,7 +47,7 @@ async fn dispatch_execution<H: Host>(
 ) -> Result<Value, HostError> {
     match method {
         "ensure" => ensure(host, decode(input)?).await,
-        "invoke_tool" => invoke_tool(host, decode(input)?).await,
+        "invoke_tool" => invoke_tool(host, decode_invoke_req(input)?).await,
         "status" => status(host, decode(input)?).await,
         "sleep" => sleep(host, decode(input)?).await,
         "clear" => clear(host, decode(input)?).await,
@@ -102,6 +103,40 @@ async fn configure_pool<H: Host>(
 
 async fn get_pool<H: Host>(host: &H) -> Result<Value, HostError> {
     encode(&store::load_policy(host).await?)
+}
+
+async fn capabilities<H: Host>(
+    host: &H,
+    request: SessionComputeReq,
+) -> Result<Value, HostError> {
+    let caps = placement::session_capabilities(host, &request.session_id).await?;
+    encode(&SessionCapabilitiesRes {
+        session_id: request.session_id,
+        capabilities: caps,
+    })
+}
+
+fn decode_session_compute_req(input: Value) -> Result<SessionComputeReq, HostError> {
+    if input.is_null() {
+        Ok(SessionComputeReq {
+            session_id: String::new(),
+        })
+    } else {
+        decode(input)
+    }
+}
+
+fn decode_invoke_req(input: Value) -> Result<ComputeInvokeReq, HostError> {
+    if input.get("request").is_some() {
+        decode(input)
+    } else {
+        let request: InvokeToolReq = decode(input)?;
+        Ok(ComputeInvokeReq {
+            request,
+            min_tier: None,
+            required_capabilities: Vec::new(),
+        })
+    }
 }
 
 async fn get_session_compute<H: Host>(
@@ -171,6 +206,9 @@ async fn clear_session_pin<H: Host>(host: &H, session_id: &str) -> Result<Value,
             forward(host, source_service, "clear", &clear_req).await?;
         }
     }
+    if let Some(retired) = &pin.retired_source {
+        forward(host, &retired.service, "clear", &clear_req).await?;
+    }
     store::delete_pin(host, session_id).await?;
     emit_updated(host).await?;
     Ok(Value::Null)
@@ -181,24 +219,32 @@ async fn ensure<H: Host>(host: &H, request: ComputeEnsureReq) -> Result<Value, H
     encode(&response)
 }
 
-async fn invoke_tool<H: Host>(host: &H, request: InvokeToolReq) -> Result<Value, HostError> {
-    let required_capabilities = tool_capabilities(&request.tool_name);
-    let min_tier = requested_min_tier(&request.arguments);
+async fn invoke_tool<H: Host>(host: &H, invoke: ComputeInvokeReq) -> Result<Value, HostError> {
     let ensure_req = ComputeEnsureReq {
-        session_id: request.session_id.clone(),
-        min_tier,
-        required_capabilities: required_capabilities.clone(),
+        session_id: invoke.request.session_id.clone(),
+        min_tier: invoke.min_tier,
+        required_capabilities: invoke.required_capabilities.clone(),
     };
     let ensured = placement::ensure_for_session(host, ensure_req).await?;
-    match forward(host, &ensured.service, "invoke_tool", &request).await {
+    let service = pinned_active_service(host, &invoke.request.session_id).await?;
+    match forward(host, &service, "invoke_tool", &invoke.request).await {
         Ok(value) => Ok(value),
         Err(error)
             if error.code == "needs_container" && ensured.tier == ComputeTier::Isolate =>
         {
-            promote_and_invoke(host, &request, &required_capabilities).await
+            promote_and_invoke(host, &invoke.request, &invoke.required_capabilities).await
         }
         Err(error) => Err(error),
     }
+}
+
+async fn pinned_active_service<H: Host>(host: &H, session_id: &str) -> Result<String, HostError> {
+    active_pin_service(host, session_id).await?.ok_or_else(|| {
+        HostError::new(
+            "compute_unavailable",
+            format!("session {session_id} has no active compute pin"),
+        )
+    })
 }
 
 async fn promote_and_invoke<H: Host>(
@@ -230,8 +276,9 @@ async fn promote_and_invoke<H: Host>(
         min_tier: Some(ComputeTier::Container),
         required_capabilities: required_capabilities.to_vec(),
     };
-    let promoted = promote::promote_session(host, &pin, source, &promote_req).await?;
-    forward(host, &promoted.service, "invoke_tool", request).await
+    let _ = promote::promote_session(host, &pin, source, &promote_req).await?;
+    let service = pinned_active_service(host, &request.session_id).await?;
+    forward(host, &service, "invoke_tool", request).await
 }
 
 async fn status<H: Host>(host: &H, request: ComputeSessionReq) -> Result<Value, HostError> {
@@ -331,24 +378,6 @@ async fn active_pin_service<H: Host>(
         PinState::Active { service, .. } => Some(service),
         PinState::Promoting { .. } => None,
     })
-}
-
-fn tool_capabilities(tool_name: &str) -> Vec<ComputeCapability> {
-    match tool_name {
-        "read_file" | "write_file" | "edit_file" | "list_files" | "search_files" => {
-            vec![ComputeCapability::WorkspaceFiles]
-        }
-        "run_command" => vec![ComputeCapability::Shell],
-        "code_exec" => vec![ComputeCapability::CodeExec],
-        _ => Vec::new(),
-    }
-}
-
-fn requested_min_tier(arguments: &Value) -> Option<ComputeTier> {
-    match arguments.get("backend").and_then(Value::as_str) {
-        Some("container") => Some(ComputeTier::Container),
-        _ => None,
-    }
 }
 
 fn tier_label(tier: ComputeTier) -> &'static str {

@@ -15,6 +15,7 @@ use nacho_contracts::projects::{
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
+use nacho_contracts::topics;
 use nacho_contracts::workspace::{ListFilesRes, ReadFileRes, SnapshotRes, WriteFileReq};
 use serde_json::{Value, json};
 
@@ -26,18 +27,29 @@ use crate::manifest::{PROVIDER_ID, SERVICE};
 struct FakeHost {
     project: Mutex<Option<ProjectInfo>>,
     workspace: Mutex<BTreeMap<String, String>>,
+    active_services: Mutex<Vec<String>>,
     calls: Mutex<Vec<String>>,
     registered: Mutex<Option<RegisterComputeProviderReq>>,
     unregistered: Mutex<Option<UnregisterComputeProviderReq>>,
 }
 
 impl FakeHost {
+    fn with_codemode() -> Self {
+        let host = Self::default();
+        *host.active_services.lock().unwrap() = vec![services::CODEMODE.to_owned()];
+        host
+    }
+
     fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
 
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match (service, method) {
+            (services::KERNEL_CONTROL, "status") => Ok(json!({
+                "plugins": [],
+                "active_services": self.active_services.lock().unwrap().clone()
+            })),
             (services::COMPUTE, "register") => {
                 *self.registered.lock().unwrap() = Some(serde_json::from_value(input).unwrap());
                 Ok(Value::Null)
@@ -163,11 +175,12 @@ fn invoke(host: &FakeHost, tool_name: &str, arguments: Value) -> InvokeToolRes {
 
 #[test]
 fn mount_registers_and_unmount_unregisters() {
-    let host = FakeHost::default();
+    let host = FakeHost::with_codemode();
     run(api::mount(&host)).unwrap();
     let reg = host.registered.lock().unwrap().clone().unwrap();
     assert_eq!(reg.provider.id, PROVIDER_ID);
     assert_eq!(reg.provider.tier, ComputeTier::Container);
+    assert_eq!(reg.provider.priority, 100);
     assert_eq!(reg.provider.admission, ProviderAdmission::Open);
     assert_eq!(
         reg.provider.capabilities,
@@ -182,6 +195,28 @@ fn mount_registers_and_unmount_unregisters() {
     assert_eq!(
         host.unregistered.lock().unwrap().as_ref().unwrap().id,
         PROVIDER_ID
+    );
+}
+
+#[test]
+fn omits_code_exec_capability_when_codemode_is_unloaded() {
+    let host = FakeHost::default();
+    run(api::mount(&host)).unwrap();
+    let reg = host.registered.lock().unwrap().clone().unwrap();
+    assert_eq!(reg.provider.priority, 100);
+    assert_eq!(
+        reg.provider.capabilities,
+        vec![ComputeCapability::WorkspaceFiles, ComputeCapability::Shell]
+    );
+
+    let host_with_cm = FakeHost::with_codemode();
+    run(api::mount(&host_with_cm)).unwrap();
+    host_with_cm.active_services.lock().unwrap().clear();
+    run(api::on_event(&host_with_cm, topics::PLUGIN_DEACTIVATED)).unwrap();
+    let updated = host_with_cm.registered.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        updated.provider.capabilities,
+        vec![ComputeCapability::WorkspaceFiles, ComputeCapability::Shell]
     );
 }
 

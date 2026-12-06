@@ -1,6 +1,5 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -64,12 +63,6 @@ pub(crate) trait Host: Sync {
     ) -> HostFuture<'a, Result<Value, HostError>>;
 
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>>;
-
-    fn now_ms(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_millis() as u64)
-    }
 
     fn acquire_placement_lock<'a>(&'a self) -> HostFuture<'a, PlacementGuard> {
         Box::pin(async { PlacementGuard::none() })

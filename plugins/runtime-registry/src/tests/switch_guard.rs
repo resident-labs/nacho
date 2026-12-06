@@ -37,8 +37,22 @@ fn pin_json(session_id: &str, provider_id: &str) -> Value {
             "service": format!("service.compute.{provider_id}"),
             "tier": "container",
             "generation": "gen-1"
-        },
-        "pinned_at_ms": 1
+        }
+    })
+}
+
+fn promoting_pin_json(session_id: &str) -> Value {
+    json!({
+        "session_id": session_id,
+        "state": {
+            "kind": "promoting",
+            "source_provider_id": "cf-isolate",
+            "source_service": "service.compute.cf-isolate",
+            "source_generation": "iso-1",
+            "dest_provider_id": "cf-container",
+            "dest_service": "service.compute.cf-container",
+            "dest_generation": "ctr-1"
+        }
     })
 }
 
@@ -61,30 +75,33 @@ fn rejects_switch_from_local_to_remote_when_local_compute_pin_exists() {
 }
 
 #[test]
-fn rejects_switch_from_remote_to_local_when_remote_compute_is_live() {
-    let host = FakeHost::default();
-    register_pair(&host);
-    ok(
-        &host,
-        "set_thread_runtime",
-        json!({ "session_id": "s1", "runtime_id": "remote" }),
-    );
-    host.remote_status.lock().unwrap().insert(
-        "service.runtime.remote".to_owned(),
-        Ok(json!({
-            "session_id": "s1",
-            "runtime_id": "remote",
-            "state": "awake"
-        })),
-    );
-    let err = call(
-        &host,
-        "set_thread_runtime",
-        json!({ "session_id": "s1", "runtime_id": "local" }),
-    )
-    .expect_err("must reject live remote compute");
-    assert_eq!(err.code, "incompatible_compute_pin");
-    assert_eq!(host.stored("runtime_threads", "s1"), Some(json!("remote")));
+fn rejects_switch_from_remote_to_local_when_remote_pin_is_active_promoting_or_sleeping() {
+    for pin in [pin_json("s1", "cf-container"), promoting_pin_json("s1")] {
+        let host = FakeHost::default();
+        register_pair(&host);
+        ok(
+            &host,
+            "set_thread_runtime",
+            json!({ "session_id": "s1", "runtime_id": "remote" }),
+        );
+        host.remote_compute.lock().unwrap().insert(
+            "service.runtime.remote".to_owned(),
+            Ok(json!({
+                "session_id": "s1",
+                "override_provider_id": null,
+                "pin": pin
+            })),
+        );
+        let err = call(
+            &host,
+            "set_thread_runtime",
+            json!({ "session_id": "s1", "runtime_id": "local" }),
+        )
+        .expect_err("must reject live remote compute pin");
+        assert_eq!(err.code, "incompatible_compute_pin");
+        assert_eq!(host.stored("runtime_threads", "s1"), Some(json!("remote")));
+        assert!(!host.calls().iter().any(|entry| entry.ends_with(".ensure")));
+    }
 }
 
 #[test]
@@ -120,26 +137,37 @@ fn fails_closed_when_local_authority_read_errors() {
 }
 
 #[test]
-fn fails_closed_when_remote_authority_status_errors() {
-    let host = FakeHost::default();
-    register_pair(&host);
-    ok(
-        &host,
-        "set_thread_runtime",
-        json!({ "session_id": "s1", "runtime_id": "remote" }),
-    );
-    host.remote_status.lock().unwrap().insert(
-        "service.runtime.remote".to_owned(),
-        Err(HostError::new("transport", "network timeout")),
-    );
-    let err = call(
-        &host,
-        "set_thread_runtime",
-        json!({ "session_id": "s1", "runtime_id": "local" }),
-    )
-    .expect_err("must fail closed on remote read error");
-    assert_eq!(err.code, "compute_authority_unreachable");
-    assert_eq!(host.stored("runtime_threads", "s1"), Some(json!("remote")));
+fn fails_closed_when_remote_authority_returns_unknown_method_or_error() {
+    for error in [
+        HostError::new("unknown_method", "unsupported call"),
+        HostError::new("transport", "network timeout"),
+    ] {
+        let host = FakeHost::default();
+        register_pair(&host);
+        ok(
+            &host,
+            "set_thread_runtime",
+            json!({ "session_id": "s1", "runtime_id": "remote" }),
+        );
+        host.remote_compute
+            .lock()
+            .unwrap()
+            .insert("service.runtime.remote".to_owned(), Err(error));
+        let before = host.calls().len();
+        let err = call(
+            &host,
+            "set_thread_runtime",
+            json!({ "session_id": "s1", "runtime_id": "local" }),
+        )
+        .expect_err("must fail closed on remote read error");
+        assert_eq!(err.code, "compute_authority_unreachable");
+        assert_eq!(host.stored("runtime_threads", "s1"), Some(json!("remote")));
+        assert!(
+            !host.calls()[before..]
+                .iter()
+                .any(|entry| entry == "service.compute.get_session_compute")
+        );
+    }
 }
 
 #[test]

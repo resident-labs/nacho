@@ -1,6 +1,7 @@
+use nacho_contracts::compute::{ComputeInvokeReq, ComputeTier};
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::builtin;
 use crate::host::{Host, HostError, call_json};
@@ -45,10 +46,24 @@ async fn compute_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
-    match call_json(host, services::COMPUTE, "invoke_tool", request).await {
+    let invoke_req = ComputeInvokeReq {
+        request: request.clone(),
+        min_tier: requested_min_tier(&request.arguments),
+        required_capabilities: builtin::required_capability(&request.tool_name)
+            .into_iter()
+            .collect(),
+    };
+    match call_json(host, services::COMPUTE, "invoke_tool", &invoke_req).await {
         Ok(response) => Ok(response),
         Err(error) if is_compute_unavailable(&error) => Err(compute_unavailable(error)),
         Err(error) => Err(error),
+    }
+}
+
+fn requested_min_tier(arguments: &Value) -> Option<ComputeTier> {
+    match arguments.get("backend").and_then(Value::as_str) {
+        Some("container") => Some(ComputeTier::Container),
+        _ => None,
     }
 }
 

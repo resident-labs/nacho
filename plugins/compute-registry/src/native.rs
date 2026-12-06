@@ -73,7 +73,15 @@ impl ComputeRegistryNativePlugin {
         if !needs_session_lock(method) {
             return None;
         }
-        let session_id = value.get("session_id").and_then(Value::as_str)?;
+        let session_id = value
+            .get("session_id")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                value
+                    .get("request")
+                    .and_then(|req| req.get("session_id"))
+                    .and_then(Value::as_str)
+            })?;
         Some(self.session_locks.lock_for(session_id).lock_owned().await)
     }
 }

@@ -1,5 +1,6 @@
 use std::sync::Mutex;
 
+use nacho_contracts::topics;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
@@ -75,6 +76,7 @@ impl PluginInstance for ComputeLocalNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let _ = ctx.provide_service(SERVICE)?;
+            let _ = ctx.subscribe(topics::PLUGIN_DEACTIVATED)?;
             let host = ContextHost { ctx: ctx.clone() };
             api::mount(&host).await.map_err(kernel_error)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
@@ -111,6 +113,18 @@ impl PluginInstance for ComputeLocalNativePlugin {
                 .await
                 .map_err(kernel_error)?;
             Payload::json(&output)
+        })
+    }
+
+    fn on_event<'a>(
+        &'a self,
+        topic: &'a str,
+        _data: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            let ctx = self.context()?;
+            let host = ContextHost { ctx };
+            api::on_event(&host, topic).await.map_err(kernel_error)
         })
     }
 }
