@@ -1,0 +1,22 @@
+[package]
+name = "nacho-media-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone modal media viewer plugin providing service.media_viewer for Nacho."
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+nacho-contracts = { workspace = true }
+nacho-kernel = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+nacho-file-store-local = { path = "../file-store-local" }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

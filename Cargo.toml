@@ -9,6 +9,7 @@ members = [
     "crates/nacho-tui",
     "crates/nacho-web",
     "plugins/file-store-local",
+    "plugins/media-viewer",
 ]
 exclude = [
     "plugins/runtime-cloudflare/worker",

@@ -237,6 +237,7 @@ fn is_single_row_leaf(node: &UiNode) -> bool {
             | UiNode::Progress { .. }
             | UiNode::Image { .. }
             | UiNode::ImageGallery { .. }
+            | UiNode::FilePreview { .. }
     )
 }
 

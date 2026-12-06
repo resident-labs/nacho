@@ -31,6 +31,7 @@ pub mod services {
     pub const DEVTOOLS: &str = "service.devtools";
     pub const TIMER: &str = "service.timer";
     pub const FILE_STORE: &str = "service.file_store";
+    pub const MEDIA_VIEWER: &str = "service.media_viewer";
 }
 
 pub mod topics {
@@ -77,3 +78,4 @@ pub mod orchestration;
 pub mod swarm;
 pub mod github;
 pub mod file_store;
+pub mod media_viewer;

@@ -86,12 +86,14 @@
  * @typedef {{ trigger: string, items?: Suggestion[] }} SuggestGroup
  * @typedef {{ type: "composer", field_id: string, placeholder?: string, service?: string, plugin_id?: string, action_id: string, supports_attachments?: boolean, attachment_scope?: string | null, attachment_hint?: string | null, bottom_left?: UiNode[], bottom_right?: UiNode[], suggest?: SuggestGroup[] }} ComposerNode
  * @typedef {{ type: "image_gallery", id: string, images?: ImageAttachment[], thumb_size?: number | null }} ImageGalleryNode
+ * @typedef {"image" | "markdown" | "code" | "text" | "pdf" | "frame" | "file"} FilePreviewKind
+ * @typedef {{ type: "file_preview", id: string, url: string, name: string, mime_type?: string, size_bytes?: number, kind?: FilePreviewKind | string, rendered?: boolean, preview_url?: string | null }} FilePreviewNode
  * @typedef {{ type: "key_value", key: string, value: string }} KeyValueNode
  * @typedef {{ type: "progress", value: number, max: number, label?: string | null }} ProgressNode
  * @typedef {{ type: "window_controls" }} WindowControlsNode
  * @typedef {{ type: "divider" }} DividerNode
  *
- * @typedef {BoxNode | ClickableNode | ScrollNode | OverlayNode | SplitPaneNode | SpacerNode | ColumnNode | RowNode | GridNode | SpinnerNode | DropdownNode | CardNode | TextNode | SelectableTextNode | RichTextNode | MarkdownNode | IconNode | ImageNode | AvatarNode | StatusDotNode | CodeNode | DiffViewNode | BadgeNode | ButtonNode | ActionButtonNode | ListItemNode | ToggleSwitchNode | CollapsibleNode | TextInputNode | ComposerNode | ImageGalleryNode | KeyValueNode | ProgressNode | WindowControlsNode | DividerNode} UiNode
+ * @typedef {BoxNode | ClickableNode | ScrollNode | OverlayNode | SplitPaneNode | SpacerNode | ColumnNode | RowNode | GridNode | SpinnerNode | DropdownNode | CardNode | TextNode | SelectableTextNode | RichTextNode | MarkdownNode | IconNode | ImageNode | AvatarNode | StatusDotNode | CodeNode | DiffViewNode | BadgeNode | ButtonNode | ActionButtonNode | ListItemNode | ToggleSwitchNode | CollapsibleNode | TextInputNode | ComposerNode | ImageGalleryNode | FilePreviewNode | KeyValueNode | ProgressNode | WindowControlsNode | DividerNode} UiNode
  *
  * @typedef {{
  *   mode?: string | null, canvas?: string | null, surface?: string | null, panel?: string | null,

@@ -4,6 +4,7 @@ import { renderContentNode } from "./content.js";
 import { renderControlNode } from "./controls.js";
 import { renderDropdown } from "./dropdown.js";
 import { renderComposer } from "./composer.js";
+import { renderFilePreview } from "./file-preview.js";
 
 /**
  * @typedef {import("./h.js").VNode} VNode
@@ -221,6 +222,15 @@ function patchNode(node, next, ns, created) {
   return node;
 }
 
+/** @param {Node} node */
+function unmount(node) {
+  for (const child of Array.from(node.childNodes)) unmount(child);
+  const v = vnodes.get(node);
+  if (!v || typeof v === "string") return;
+  const resolved = v.kind === "memo" ? v.resolved : v;
+  if (resolved && resolved.kind === "el") resolved.hooks?.remove?.(node);
+}
+
 /**
  * @param {Element} parent
  * @param {VChild[]} children
@@ -265,6 +275,7 @@ function reconcile(parent, children, ns, created) {
   while (parent.childNodes.length > children.length) {
     const last = parent.lastChild;
     if (!last) break;
+    unmount(last);
     parent.removeChild(last);
   }
 }
@@ -302,6 +313,7 @@ export function nodeKey(node) {
     case "toggle_switch":
     case "collapsible":
     case "image_gallery":
+    case "file_preview":
       return `${node.type}:${node.id}`;
     default:
       return undefined;
@@ -359,6 +371,8 @@ function renderVariant(node, ctx) {
       return renderDropdown(node, ctx);
     case "composer":
       return renderComposer(node, ctx);
+    case "file_preview":
+      return renderFilePreview(node, ctx);
     case "button":
     case "action_button":
     case "list_item":
