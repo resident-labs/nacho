@@ -1,8 +1,8 @@
-use nacho_contracts::compute::ComputeState;
+use nacho_contracts::compute::{ComputeState, UnpinSessionReq};
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_contracts::workspace::{DeleteFileReq, SnapshotReq, SnapshotRes};
-use nacho_kernel::{Context, KernelError, Payload};
+use nacho_kernel::{Context, Kernel, KernelError, Payload};
 use serde_json::Value;
 
 pub fn should_full_hydrate(state: ComputeState, hydrated: bool, snapshot_kind: &str) -> bool {
@@ -35,6 +35,31 @@ pub fn parse_do_error(status: u16, body: &str, default_code: &str) -> (u16, Stri
         trimmed.to_owned()
     };
     (status, default_code.to_owned(), msg)
+}
+
+pub fn validate_session_segment(session_id: &str) -> Result<(), KernelError> {
+    if session_id.is_empty()
+        || session_id == "."
+        || session_id == ".."
+        || !session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+    {
+        return Err(KernelError::plugin(
+            "invalid_session_id",
+            "session_id must be a single ASCII unreserved path segment",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn unpin_session(kernel: &Kernel, session_id: &str) -> Result<Payload, KernelError> {
+    let req = UnpinSessionReq {
+        session_id: session_id.to_owned(),
+    };
+    kernel
+        .call_service(services::COMPUTE, "unpin_session", Payload::json(&req)?)
+        .await
 }
 
 pub async fn invoke_tool(

@@ -2,30 +2,7 @@ use nacho_contracts::agent::TurnRes;
 use nacho_contracts::runtime::RuntimeReadiness;
 use serde_json::{Value, json};
 
-use super::{FakeHost, call, decode, ok, register, target, with_kernel};
-
-fn register_neutral_pair(host: &FakeHost) {
-    register(
-        host,
-        target(
-            "local",
-            "nacho.runtime.local",
-            "service.runtime.local",
-            50,
-            RuntimeReadiness::Ready,
-        ),
-    );
-    register(
-        host,
-        target(
-            "remote-a",
-            "nacho.runtime.remote",
-            "service.runtime.remote",
-            100,
-            RuntimeReadiness::Ready,
-        ),
-    );
-}
+use super::{FakeHost, call, decode, ok, register, register_neutral_pair, target, with_kernel};
 
 fn turn_input(session_id: &str, expected_runtime_id: Option<&str>) -> Value {
     let mut val = json!({

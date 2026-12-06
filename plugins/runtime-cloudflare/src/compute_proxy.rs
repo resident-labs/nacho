@@ -105,7 +105,7 @@ fn extract_session_id(input: &Value) -> Result<String, HostError> {
         .ok_or_else(|| HostError::new("invalid_request", "missing session_id"))
 }
 
-async fn post_compute_json<H: Host>(
+pub(crate) async fn post_compute_json<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     url: &str,

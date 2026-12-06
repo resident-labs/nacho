@@ -2,10 +2,11 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, SteerReq};
+use nacho_contracts::compute::ComputeSessionReq;
 use nacho_contracts::runtime::{
-    GetThreadRuntimeReq, ListRuntimesRes, ListThreadRuntimesRes, RegisterRuntimeReq,
-    RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, SetThreadRuntimeReq, ThreadRuntimeRes,
-    UnregisterRuntimeReq,
+    GetThreadRuntimeReq, ListRuntimesRes, ListThreadRuntimesRes, METHOD_UNPIN_COMPUTE,
+    RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq,
+    SetThreadRuntimeReq, ThreadRuntimeRes, UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq};
@@ -51,6 +52,7 @@ async fn dispatch_turns<H: Host>(
         "steer" => steer(host, decode(input)?).await,
         "cancel_turn" => cancel_turn(host, decode(input)?).await,
         "turn_status" => turn_status(host, decode(input)?).await,
+        METHOD_UNPIN_COMPUTE => unpin_compute(host, decode(input)?).await,
         _ => Err(unknown(services::RUNTIMES, method)),
     }
 }
@@ -165,6 +167,22 @@ async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value,
 
 async fn turn_status<H: Host>(host: &H, request: TurnStatusReq) -> Result<Value, HostError> {
     forward_turn_call(host, &request.session_id, "turn_status", &request).await
+}
+
+async fn unpin_compute<H: Host>(
+    host: &H,
+    request: ComputeSessionReq,
+) -> Result<Value, HostError> {
+    let assigned: Option<String> =
+        store::get(host, THREADS_NAMESPACE, &request.session_id).await?;
+    let Some(runtime_id) = assigned else {
+        return Err(HostError::new(
+            "runtime_unbound",
+            format!("thread {} has no bound runtime", request.session_id),
+        ));
+    };
+    let target = resolve_exact_active_target(host, &runtime_id, "runtime_unavailable").await?;
+    forward(host, &target.service, METHOD_UNPIN_COMPUTE, &request).await
 }
 
 async fn forward_turn_call<H, Req>(

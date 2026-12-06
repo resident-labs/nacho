@@ -21,6 +21,7 @@ use crate::native::RuntimeRegistryNativePlugin;
 mod lifecycle;
 mod strict_dispatch;
 mod switch_guard;
+mod unpin_compute;
 
 #[derive(Default)]
 struct FakeHost {
@@ -55,6 +56,17 @@ impl FakeHost {
             }
             ("service.runtime.remote" | "service.runtime.cloudflare", "get_session_compute") => {
                 self.remote_session_compute(service, input)
+            }
+            ("service.runtime.local" | "service.runtime.remote" | "service.runtime.cloudflare", "unpin_compute") => {
+                if let Some(error) = self
+                    .compute_error
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone()
+                {
+                    return Err(error);
+                }
+                Ok(Value::Null)
             }
             ("service.runtime.local" | "service.runtime.remote", "steer") => {
                 Ok(json!({ "queued": 1 }))
@@ -696,6 +708,29 @@ fn get_thread_runtime_preserves_assigned_runtime_id_when_bound_runtime_is_disabl
     .expect("disabled");
     assert_eq!(disabled.runtime_id, "local");
     assert_eq!(disabled.assigned_runtime_id.as_deref(), Some("cloudflare"));
+}
+
+fn register_neutral_pair(host: &FakeHost) {
+    register(
+        host,
+        target(
+            "local",
+            "nacho.runtime.local",
+            "service.runtime.local",
+            50,
+            RuntimeReadiness::Ready,
+        ),
+    );
+    register(
+        host,
+        target(
+            "remote-a",
+            "nacho.runtime.remote",
+            "service.runtime.remote",
+            100,
+            RuntimeReadiness::Ready,
+        ),
+    );
 }
 
 fn register_standard_pair(host: &FakeHost) {
