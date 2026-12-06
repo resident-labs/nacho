@@ -136,6 +136,8 @@ fn sample_pr(number: u64, merged_at: Value, author: Option<&str>, labels: &[&str
         "state": "closed",
         "draft": false,
         "merged_at": merged_at,
+        "merge_commit_sha": "merge-sha-1",
+        "updated_at": "2026-01-02T03:04:05Z",
         "user": user,
         "labels": label_objs,
         "html_url": format!("https://github.com/octocat/demo/pull/{number}"),
@@ -190,6 +192,8 @@ fn list_prs_partial_page_sets_has_more_false_and_nullable_author() {
     assert_eq!(partial["page"], 3);
     assert_eq!(partial["per_page"], 2);
     assert_eq!(partial["has_more"], false);
+    assert_eq!(partial["pull_requests"][0]["updated_at"], "2026-01-02T03:04:05Z");
+    assert_eq!(partial["pull_requests"][0]["merge_commit_sha"], "merge-sha-1");
     assert!(partial["pull_requests"][0]["author"].is_null());
     assert_eq!(partial["pull_requests"][0]["labels"], json!([]));
 }
