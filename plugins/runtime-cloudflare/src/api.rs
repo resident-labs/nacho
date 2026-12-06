@@ -2,11 +2,13 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::accounts::{AccountProvider, AccountStatus, RegisterAccountReq};
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
+use nacho_contracts::compute::{
+    ComputeSessionReq, RemoteGitDiffReq, SessionComputeReq, SessionComputeRes,
+};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::runtime::{
-    ComputeSessionReq, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeAuthPrompt, RuntimeDeployPlan,
-    RuntimeDeploymentInventory, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq,
-    UnregisterRuntimeReq,
+    RegisterRuntimeReq, RuntimeAuthPrompt, RuntimeDeployPlan, RuntimeDeploymentInventory,
+    RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{AppendEventReq, GetEventsReq, GetEventsRes};
@@ -19,9 +21,12 @@ use serde_json::{Value, json};
 
 use crate::auth;
 use crate::cancel;
+use crate::compute_proxy;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::inventory;
-use crate::manifest::{CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE};
+use crate::manifest::{
+    COMPUTE_SERVICE, CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE,
+};
 use crate::provision;
 use crate::store;
 use crate::sync;
@@ -46,6 +51,7 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
 }
 
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
+    compute_proxy::unregister_providers(host).await;
     let request = UnregisterRuntimeReq {
         id: RUNTIME_ID.to_owned(),
     };
@@ -59,6 +65,7 @@ async fn mount_connected<H: Host>(host: &H, config: CloudflareConfig) -> Result<
         .ok()
         .flatten()
         .unwrap_or_else(|| inventory::baseline_inventory(&config));
+    compute_proxy::register_providers(host, &config).await?;
     register_target_full(
         host,
         RuntimeReadiness::Ready,
@@ -83,6 +90,9 @@ pub(crate) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    if service == COMPUTE_SERVICE {
+        return compute_proxy::dispatch(host, service, method, input).await;
+    }
     if service != SERVICE {
         return Err(unknown(service, method));
     }
@@ -126,6 +136,7 @@ async fn dispatch_runtime<H: Host>(
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
         "cancel_turn" => cancel::cancel_turn(host, decode(input)?).await,
+        "get_session_compute" => get_session_compute(host, decode(input)?).await,
         "compute_status" => compute_status(host, decode(input)?).await,
         "sleep_compute" => sleep_compute(host, decode(input)?).await,
         "pull_changes" => pull_changes(host, decode(input)?).await,
@@ -133,6 +144,63 @@ async fn dispatch_runtime<H: Host>(
         "remote_git_diff" => remote_git_diff(host, decode(input)?).await,
         _ => Err(unknown(SERVICE, method)),
     }
+}
+
+async fn post_do_compute<H, Req, Res>(
+    host: &H,
+    session_id: &str,
+    method: &str,
+    req: &Req,
+) -> Result<Value, HostError>
+where
+    H: Host,
+    Req: Serialize,
+    Res: DeserializeOwned + Serialize,
+{
+    let config = load_config(host).await?;
+    let action = format!("service/{}/{method}", services::COMPUTE);
+    let url = worker_endpoint(&config, session_id, &action);
+    let res: Res = post_json(host, &config, &url, req).await?;
+    encode(&res)
+}
+
+async fn get_session_compute<H: Host>(
+    host: &H,
+    req: SessionComputeReq,
+) -> Result<Value, HostError> {
+    post_do_compute::<_, _, SessionComputeRes>(host, &req.session_id, "get_session_compute", &req)
+        .await
+}
+
+async fn compute_status<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    encode(&sync::compute_status(host, &config, &req.session_id).await)
+}
+
+async fn sleep_compute<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    let status = sync::sleep_compute(host, &config, &req.session_id).await?;
+    emit_updated(host).await?;
+    encode(&status)
+}
+
+async fn pull_changes<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    let res = sync::pull_changes_from_session(host, &config, &req.session_id).await?;
+    emit_updated(host).await?;
+    encode(&res)
+}
+
+async fn remote_git_status<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    encode(&sync::remote_git_status(host, &config, &req.session_id).await)
+}
+
+async fn remote_git_diff<H: Host>(host: &H, req: RemoteGitDiffReq) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    encode(
+        &sync::remote_git_diff(host, &config, &req.session_id, req.path.as_deref()).await,
+    )
 }
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
@@ -348,6 +416,7 @@ async fn finish_sign_in<H: Host>(
     store::put(host, NAMESPACE, CONFIG_KEY, &config).await?;
     let inv = inventory::baseline_inventory(&config);
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
+    compute_proxy::register_providers(host, &config).await?;
     register_target_full(
         host,
         RuntimeReadiness::Ready,
@@ -379,6 +448,7 @@ async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
         };
         let _ = call_void(host, services::STORAGE, "kv_delete", &del).await;
     }
+    compute_proxy::unregister_providers(host).await;
     register_target(host, RuntimeReadiness::NeedsAuth, None).await?;
     register_account(host, AccountStatus::SignedOut, None, None).await;
     set_default(host, LOCAL).await?;
@@ -430,8 +500,40 @@ async fn reset_onboarding<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
 
 const MAX_DO_RESET_RETRIES: usize = 2;
 
+async fn ensure_compatible_compute_pin<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<(), HostError> {
+    let req = SessionComputeReq {
+        session_id: session_id.to_owned(),
+    };
+    let res: SessionComputeRes =
+        call_json(host, services::COMPUTE, "get_session_compute", &req)
+            .await
+            .map_err(|error| {
+                HostError::new(
+                    "incompatible_compute_pin",
+                    format!(
+                        "failed to verify session compute pin before Cloudflare turn: {}",
+                        error.message
+                    ),
+                )
+            })?;
+    if let Some(pin) = res.pin {
+        return Err(HostError::new(
+            "incompatible_compute_pin",
+            format!(
+                "session {session_id} holds a live native compute pin ({}); clear or unpin compute before running turns on Cloudflare",
+                pin.provider_id
+            ),
+        ));
+    }
+    Ok(())
+}
+
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
+    ensure_compatible_compute_pin(host, &request.session_id).await?;
     begin_turn_local(host, &request).await?;
     sync::sync_project_workspace(host, &config, &request.session_id).await;
     let result = execute_turn_with_recovery(host, &config, &request).await;
@@ -533,52 +635,6 @@ async fn clear_exec_stream<H: Host>(host: &H, session_id: &str) {
     let _ = call_void(host, services::STORAGE, "kv_delete", &req).await;
 }
 
-async fn compute_status<H: Host>(
-    host: &H,
-    request: ComputeSessionReq,
-) -> Result<Value, HostError> {
-    let config = load_config(host).await?;
-    encode(&sync::compute_status(host, &config, &request.session_id).await)
-}
-
-async fn sleep_compute<H: Host>(
-    host: &H,
-    request: ComputeSessionReq,
-) -> Result<Value, HostError> {
-    let config = load_config(host).await?;
-    let status = sync::sleep_compute(host, &config, &request.session_id).await?;
-    emit_updated(host).await?;
-    encode(&status)
-}
-
-async fn pull_changes<H: Host>(
-    host: &H,
-    request: ComputeSessionReq,
-) -> Result<Value, HostError> {
-    let config = load_config(host).await?;
-    let res = sync::pull_changes(host, &config, &request.session_id).await?;
-    emit_updated(host).await?;
-    encode(&res)
-}
-
-async fn remote_git_status<H: Host>(
-    host: &H,
-    request: ComputeSessionReq,
-) -> Result<Value, HostError> {
-    let config = load_config(host).await?;
-    encode(&sync::remote_git_status(host, &config, &request.session_id).await)
-}
-
-async fn remote_git_diff<H: Host>(
-    host: &H,
-    request: RemoteGitDiffReq,
-) -> Result<Value, HostError> {
-    let config = load_config(host).await?;
-    encode(
-        &sync::remote_git_diff(host, &config, &request.session_id, request.path.as_deref()).await,
-    )
-}
-
 async fn post_stream<H, Req>(
     host: &H,
     config: &CloudflareConfig,
@@ -618,6 +674,15 @@ where
 }
 
 fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
+    if let Ok(parsed) = serde_json::from_str::<Value>(body)
+        && let Some(code) = parsed.get("code").and_then(Value::as_str)
+    {
+        let message = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Cloudflare request failed");
+        return HostError::new(code, message);
+    }
     let snippet: String = body.trim().chars().take(240).collect();
     let msg = if snippet.is_empty() {
         format!("POST {url} returned status {status}")
@@ -666,6 +731,7 @@ async fn set_loop_running<H: Host>(host: &H, session_id: &str, running: bool) {
 
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
+    ensure_compatible_compute_pin(host, &request.session_id).await?;
     let url = worker_endpoint(&config, &request.session_id, "resume");
     let response: TurnRes = post_json(host, &config, &url, &request).await?;
     sync_remote_events(host, &config, &request.session_id).await;

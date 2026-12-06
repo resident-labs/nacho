@@ -112,6 +112,7 @@ pub(crate) async fn inherit_project<H: Host>(
 ) {
     let req = GetSessionProjectReq {
         session_id: parent_session_id.to_owned(),
+        explicit_only: false,
     };
     let Ok(res) =
         call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)

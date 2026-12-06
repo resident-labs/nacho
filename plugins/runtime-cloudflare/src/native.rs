@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use nacho_contracts::runtime::{ComputeSessionReq, RemoteGitDiffReq};
+use nacho_contracts::compute::{ComputeSessionReq, RemoteGitDiffReq};
 use nacho_contracts::ui::UiActionReq;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
@@ -13,16 +13,16 @@ use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 
 pub struct RuntimeCloudflareNativePlugin {
     ctx: Mutex<Option<Context>>,
-    cache: RemoteCache,
     login: LoginManager,
+    cache: RemoteCache,
 }
 
 impl RuntimeCloudflareNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
-            cache: RemoteCache::default(),
             login: LoginManager::default(),
+            cache: RemoteCache::default(),
         }
     }
 
@@ -97,8 +97,10 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
         _config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            let _ = ctx.provide_service(SERVICE)?;
-            let host = ContextHost { ctx: ctx.clone() };
+            for service in PROVIDES {
+                let _ = ctx.provide_service(service)?;
+            }
+            let host = ContextHost::new(ctx.clone());
             api::mount(&host).await.map_err(kernel_error)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             Ok(())
@@ -114,7 +116,7 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
                 .unwrap_or_else(|error| error.into_inner())
                 .take();
             if let Some(ctx) = ctx {
-                let host = ContextHost { ctx };
+                let host = ContextHost::new(ctx);
                 let _ = api::unmount(&host).await;
             }
             Ok(())
@@ -142,7 +144,7 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             }
             let session_to_clear = session_for_invalidation(method, &value);
             let clear_all = method == "sign_out" || method == "sleep_all";
-            let host = ContextHost { ctx };
+            let host = ContextHost::new(ctx);
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
@@ -183,6 +185,7 @@ impl RuntimeCloudflareNativePlugin {
         let out = res.map_err(kernel_error)?;
         Ok(Some(Payload::json(&out)?))
     }
+
     async fn try_cached(
         &self,
         ctx: Context,
@@ -253,7 +256,10 @@ fn response_json(payload: &Payload) -> Result<Value, HostError> {
 }
 
 fn host_error(error: KernelError) -> HostError {
-    HostError::new("kernel", error.to_string())
+    match error {
+        KernelError::Plugin { code, message } => HostError::new(code, message),
+        other => HostError::new("kernel", other.to_string()),
+    }
 }
 
 fn kernel_error(error: HostError) -> KernelError {

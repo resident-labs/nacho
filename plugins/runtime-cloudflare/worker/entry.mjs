@@ -20,6 +20,7 @@ export class SandboxContainer extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.hydrated = false;
+    this.generation = null;
     this.inFlight = 0;
     this.sessionId = null;
     const container = ctx.container;
@@ -175,6 +176,19 @@ export class SandboxContainer extends DurableObject {
     return container;
   }
 
+  async refreshHealthGeneration(container) {
+    try {
+      const port = container.getTcpPort(SANDBOX_PORT);
+      const resp = await port.fetch(new Request("http://sandbox.internal/health"));
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && typeof data.generation === "string" && data.generation.length > 0) {
+          this.generation = data.generation;
+        }
+      }
+    } catch (_) {}
+  }
+
   async waitUntilReady(container) {
     const deadline = Date.now() + READY_TIMEOUT_MS;
     const port = container.getTcpPort(SANDBOX_PORT);
@@ -182,6 +196,10 @@ export class SandboxContainer extends DurableObject {
       try {
         const resp = await port.fetch(new Request("http://sandbox.internal/health"));
         if (resp.ok) {
+          const data = await resp.json().catch(() => null);
+          if (data && typeof data.generation === "string" && data.generation.length > 0) {
+            this.generation = data.generation;
+          }
           return;
         }
       } catch (_) {}
@@ -203,6 +221,7 @@ export class SandboxContainer extends DurableObject {
       } catch (_) {}
     }
     this.hydrated = false;
+    this.generation = null;
   }
 
   async fetch(request) {
@@ -214,6 +233,7 @@ export class SandboxContainer extends DurableObject {
           state: "isolate_only",
           instance_size: null,
           hydrated: false,
+          generation: null,
           r2_enabled: Boolean(this.r2Bucket()),
           detail: "Zero-container isolate (deploy with [[containers]] to enable Linux builds)",
         });
@@ -221,12 +241,16 @@ export class SandboxContainer extends DurableObject {
       const running = Boolean(this.ctx.container.running);
       if (!running) {
         this.hydrated = false;
+        this.generation = null;
+      } else if (!this.generation) {
+        await this.refreshHealthGeneration(this.ctx.container);
       }
       const r2Tag = this.r2Bucket() ? " · R2 persist" : "";
       return Response.json({
         state: running ? "awake" : "sleeping",
         instance_size: this.instanceSize(),
         hydrated: running && this.hydrated,
+        generation: running ? this.generation : null,
         r2_enabled: Boolean(this.r2Bucket()),
         detail: running
           ? this.hydrated
@@ -242,6 +266,7 @@ export class SandboxContainer extends DurableObject {
         await container.destroy();
       }
       this.hydrated = false;
+      this.generation = null;
       await this.ctx.storage.deleteAlarm();
       return Response.json({ ok: true, state: "sleeping" });
     }

@@ -5,7 +5,10 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use nacho_contracts::agent::TurnRes;
-use nacho_contracts::projects::ShellRunReq;
+use nacho_contracts::projects::{
+    ListProjectsRes, ListSessionProjectsRes, LocalFileEntry, LocalFsListRes, LocalFsReadRes,
+    ProjectInfo, SessionProjectRes, ShellRunReq,
+};
 use nacho_contracts::runtime::{RegisterRuntimeReq, RuntimeReadiness, SetDefaultRuntimeReq};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvPutReq};
@@ -15,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::api::{self, CloudflareConfig};
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::{ID, RUNTIME_ID, SERVICE};
+use crate::manifest::{COMPUTE_SERVICE, ID, RUNTIME_ID, SERVICE};
 use crate::native::RuntimeCloudflareNativePlugin;
 use crate::provision;
 
@@ -25,12 +28,19 @@ struct FakeHost {
     calls: Mutex<Vec<String>>,
     emitted: Mutex<Vec<String>>,
     registered: Mutex<Vec<Value>>,
+    compute_registered: Mutex<Vec<Value>>,
+    compute_unregistered: Mutex<Vec<String>>,
+    session_pins: Mutex<BTreeMap<String, Value>>,
+    fail_compute_read: Mutex<bool>,
     shell_responses: Mutex<VecDeque<Value>>,
     shell_requests: Mutex<Vec<ShellRunReq>>,
     http: Mutex<Option<Value>>,
     http_responses: Mutex<VecDeque<Value>>,
     http_requests: Mutex<Vec<Value>>,
     appended_events: Mutex<Vec<Value>>,
+    projects: Mutex<Vec<ProjectInfo>>,
+    session_projects: Mutex<BTreeMap<String, String>>,
+    local_files: Mutex<BTreeMap<String, String>>,
 }
 
 impl FakeHost {
@@ -49,6 +59,28 @@ impl FakeHost {
             (services::RUNTIMES, "register") => self.register(input),
             (services::RUNTIMES, "set_default") => self.set_default(input),
             (services::RUNTIMES, "list") => Ok(self.runtimes_list()),
+            (services::COMPUTE, "register") => {
+                self.compute_registered
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(input);
+                Ok(Value::Null)
+            }
+            (services::COMPUTE, "unregister") => {
+                if let Some(id) = input.get("id").and_then(Value::as_str) {
+                    self.compute_unregistered
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(id.to_owned());
+                }
+                Ok(Value::Null)
+            }
+            (services::COMPUTE, "get_session_compute") => self.get_session_compute(input),
+            (services::PROJECTS, "list_session_projects") => self.list_session_projects(),
+            (services::PROJECTS, "get_session_project") => self.get_session_project(input),
+            (services::PROJECTS, "list") => self.list_projects(),
+            (services::FS_LOCAL, "list") => self.fs_local_list(),
+            (services::FS_LOCAL, "read") => self.fs_local_read(input),
             (services::ACCOUNTS, "register") => Ok(Value::Null),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
             (services::HTTP, "request") => self.http_request(input),
@@ -96,6 +128,32 @@ impl FakeHost {
         Ok(Value::Null)
     }
 
+    fn get_session_compute(&self, input: Value) -> Result<Value, HostError> {
+        if *self
+            .fail_compute_read
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+        {
+            return Err(HostError::new("storage_error", "compute store unavailable"));
+        }
+        let session_id = input
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let pin = self
+            .session_pins
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&session_id)
+            .cloned();
+        Ok(json!({
+            "session_id": session_id,
+            "override_provider_id": Value::Null,
+            "pin": pin,
+        }))
+    }
+
     fn shell_run(&self, input: Value) -> Result<Value, HostError> {
         let request: ShellRunReq = decode(input)?;
         self.shell_requests
@@ -107,6 +165,95 @@ impl FakeHost {
             .unwrap_or_else(|error| error.into_inner())
             .pop_front()
             .ok_or_else(|| HostError::new("missing", "missing shell response"))
+    }
+
+    fn list_session_projects(&self) -> Result<Value, HostError> {
+        let assignments = self
+            .session_projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        Ok(serde_json::to_value(ListSessionProjectsRes { assignments }).expect("assignments"))
+    }
+
+    fn get_session_project(&self, input: Value) -> Result<Value, HostError> {
+        let session_id = input
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let explicit_only = input
+            .get("explicit_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let projects = self
+            .projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let assigned_id = self
+            .session_projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&session_id)
+            .cloned();
+        let project = assigned_id
+            .and_then(|id| projects.iter().find(|p| p.id == id).cloned())
+            .or_else(|| (!explicit_only).then(|| projects.first().cloned()).flatten());
+        Ok(serde_json::to_value(SessionProjectRes {
+            session_id,
+            project,
+        })
+        .expect("session project"))
+    }
+
+    fn list_projects(&self) -> Result<Value, HostError> {
+        let projects = self
+            .projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let active_project_id = projects.first().map(|p| p.id.clone());
+        Ok(serde_json::to_value(ListProjectsRes {
+            projects,
+            active_project_id,
+        })
+        .expect("projects list"))
+    }
+
+    fn fs_local_list(&self) -> Result<Value, HostError> {
+        let entries = self
+            .local_files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .map(|(path, content)| LocalFileEntry {
+                path: path.clone(),
+                is_dir: false,
+                size_bytes: content.len() as u64,
+            })
+            .collect();
+        Ok(serde_json::to_value(LocalFsListRes { entries }).expect("fs list"))
+    }
+
+    fn fs_local_read(&self, input: Value) -> Result<Value, HostError> {
+        let path = input
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let content = self
+            .local_files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(path)
+            .cloned()
+            .ok_or_else(|| HostError::new("not_found", "missing file"))?;
+        let total_lines = u32::try_from(content.lines().count()).unwrap_or(u32::MAX);
+        Ok(serde_json::to_value(LocalFsReadRes {
+            content,
+            total_lines,
+        })
+        .expect("fs read"))
     }
 
     fn http_request(&self, input: Value) -> Result<Value, HostError> {
@@ -692,12 +839,16 @@ fn native_manifest_matches_cloudflare_contract() {
     let plugin = RuntimeCloudflareNativePlugin::new();
     let manifest = plugin.describe();
     assert_eq!(manifest.id, ID);
-    assert_eq!(manifest.provides, vec![SERVICE.to_owned()]);
+    assert_eq!(
+        manifest.provides,
+        vec![SERVICE.to_owned(), COMPUTE_SERVICE.to_owned()]
+    );
     assert_eq!(
         manifest.requires,
         vec![
             services::STORAGE.to_owned(),
             services::RUNTIMES.to_owned(),
+            services::COMPUTE.to_owned(),
             services::HTTP.to_owned()
         ]
     );
@@ -705,3 +856,6 @@ fn native_manifest_matches_cloudflare_contract() {
 
 #[path = "tests_auth.rs"]
 mod tests_auth;
+
+#[path = "tests_compute.rs"]
+mod tests_compute;

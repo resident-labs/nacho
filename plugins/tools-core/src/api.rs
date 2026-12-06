@@ -1,9 +1,12 @@
 use std::collections::BTreeSet;
 
+use nacho_contracts::compute::{
+    ComputeCapability, SessionCapabilitiesRes, SessionComputeReq,
+};
 use nacho_contracts::services;
 use nacho_contracts::tools::{
-    GetSessionToolModeReq, InvokeToolReq, InvokeToolRes, ListToolsRes, RegisterToolReq,
-    SessionToolModeRes, SetSessionToolModeReq, ToolMode,
+    GetSessionToolModeReq, InvokeToolReq, InvokeToolRes, ListToolsReq, ListToolsRes,
+    RegisterToolReq, SessionToolModeRes, SetSessionToolModeReq, ToolMode,
 };
 use nacho_contracts::topics;
 use serde::Deserialize;
@@ -11,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::builtin;
 use crate::execute;
-use crate::host::{Host, HostError, decode, encode};
+use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::store::{self, StoredTool};
 
 pub(crate) async fn dispatch<H: Host>(
@@ -24,7 +27,7 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
-        "list_defs" => list_defs(host, input).await,
+        "list_defs" => list_defs(host, decode_list_req(input)?).await,
         "register_tool" => register_tool(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
         "set_disabled_builtins" => set_disabled_builtins(host, decode(input)?).await,
@@ -35,22 +38,21 @@ pub(crate) async fn dispatch<H: Host>(
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct ListDefsInput {
-    #[serde(default)]
-    session_id: Option<String>,
+fn decode_list_req(input: Value) -> Result<ListToolsReq, HostError> {
+    if input.is_null() {
+        Ok(ListToolsReq::default())
+    } else {
+        decode(input)
+    }
 }
 
-async fn list_defs<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
-    let session_id = if input.is_null() {
-        None
-    } else {
-        decode::<ListDefsInput>(input)?.session_id
-    };
+async fn list_defs<H: Host>(host: &H, request: ListToolsReq) -> Result<Value, HostError> {
+    let capabilities = available_capabilities(host, request.session_id.as_deref()).await;
     let mut tools = builtin::definitions();
-    if !has_shell_service(host).await {
-        tools.retain(|tool| tool.name != builtin::RUN_COMMAND);
-    }
+    tools.retain(|tool| {
+        builtin::required_capability(&tool.name)
+            .is_none_or(|capability| capabilities.contains(&capability))
+    });
     let registered = store::list_tools(host).await;
     let disabled = store::disabled_builtins(host).await;
     tools.retain(|tool| {
@@ -62,7 +64,7 @@ async fn list_defs<H: Host>(host: &H, input: Value) -> Result<Value, HostError> 
             tools.push(stored.def);
         }
     }
-    if let Some(session_id) = session_id.as_deref() {
+    if let Some(session_id) = request.session_id.as_deref() {
         let mode = store::session_tool_mode(host, session_id).await;
         if mode != ToolMode::All {
             tools.retain(|tool| mode.allows_tool(&tool.name));
@@ -71,26 +73,16 @@ async fn list_defs<H: Host>(host: &H, input: Value) -> Result<Value, HostError> 
     encode(&ListToolsRes { tools })
 }
 
-#[derive(Deserialize)]
-struct KernelServicesRes {
-    #[serde(default)]
-    active_services: Vec<String>,
-}
-
-async fn has_shell_service<H: Host>(host: &H) -> bool {
-    let Ok(value) = host
-        .call(services::KERNEL_CONTROL, "status", Value::Null)
+async fn available_capabilities<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+) -> Vec<ComputeCapability> {
+    let req = SessionComputeReq {
+        session_id: session_id.map(str::trim).unwrap_or_default().to_owned(),
+    };
+    call_json::<_, _, SessionCapabilitiesRes>(host, services::COMPUTE, "capabilities", &req)
         .await
-    else {
-        return true;
-    };
-    let Ok(status) = serde_json::from_value::<KernelServicesRes>(value) else {
-        return true;
-    };
-    status
-        .active_services
-        .iter()
-        .any(|service| service == services::SHELL_LOCAL || service == services::EXEC)
+        .map_or_else(|_| Vec::new(), |res| res.capabilities)
 }
 
 async fn register_tool<H: Host>(host: &H, request: RegisterToolReq) -> Result<Value, HostError> {

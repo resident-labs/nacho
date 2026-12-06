@@ -12,10 +12,9 @@ use serde_json::json;
 use super::DurableLoopNativePlugin;
 use crate::tests::block_on;
 
-const STUBBED: [&str; 4] = [
+const STUBBED: [&str; 3] = [
     services::SESSION,
     services::LLM,
-    services::CODEMODE,
     services::STORAGE,
 ];
 

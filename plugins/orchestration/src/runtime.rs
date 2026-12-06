@@ -144,6 +144,7 @@ async fn parent_project_id<H: Host>(host: &H, parent_session_id: Option<&str>) -
     let parent = parent_session_id?;
     let req = GetSessionProjectReq {
         session_id: parent.to_owned(),
+        explicit_only: false,
     };
     let res: SessionProjectRes =
         call_json(host, services::PROJECTS, "get_session_project", &req)
@@ -160,6 +161,7 @@ pub(crate) async fn create_worktree<H: Host>(
 ) -> Result<Option<(String, String)>, HostError> {
     let req = GetSessionProjectReq {
         session_id: parent_session_id.to_owned(),
+        explicit_only: false,
     };
     let Ok(res) =
         call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
@@ -204,6 +206,7 @@ pub(crate) async fn cleanup_worktree<H: Host>(
     let _ = call_json::<_, _, Value>(host, services::PROJECTS, "set_session_root", &clear).await;
     let req = GetSessionProjectReq {
         session_id: parent_session_id.to_owned(),
+        explicit_only: false,
     };
     let Ok(res) =
         call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)

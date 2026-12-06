@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nacho_contracts::compute::{ComputeState, ComputeStatus};
 use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
-use nacho_contracts::runtime::{ComputeState, ComputeStatus};
 use nacho_contracts::topics;
 use nacho_kernel::Context;
 use serde_json::json;

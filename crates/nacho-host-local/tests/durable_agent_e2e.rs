@@ -11,7 +11,7 @@ use nacho_contracts::session::{
 };
 use nacho_contracts::workspace::{ReadFileReq, ReadFileRes};
 use nacho_host_local::{
-    LocalHttpPlugin, LocalWasmExecPlugin, SqliteStoragePlugin, WasmtimeLoader,
+    KernelControlPlugin, LocalHttpPlugin, LocalWasmExecPlugin, SqliteStoragePlugin, WasmtimeLoader,
 };
 use nacho_kernel::{Kernel, Payload, PluginState};
 
@@ -19,6 +19,9 @@ struct Phase2Plugins {
     session_log: Vec<u8>,
     llm: Vec<u8>,
     codemode: Vec<u8>,
+    compute_registry: Vec<u8>,
+    compute_local: Vec<u8>,
+    tools_core: Vec<u8>,
     durable_loop: Vec<u8>,
 }
 
@@ -65,6 +68,9 @@ fn build_all_plugins() -> Result<Phase2Plugins, Box<dyn Error>> {
         session_log: build_wasip2("session-log", "session_log")?,
         llm: build_wasip2("llm", "llm")?,
         codemode: build_wasip2("codemode", "nacho_codemode")?,
+        compute_registry: build_wasip2("compute-registry", "nacho_compute_registry")?,
+        compute_local: build_wasip2("compute-local", "nacho_compute_local")?,
+        tools_core: build_wasip2("tools-core", "nacho_tools_core")?,
         durable_loop: build_wasip2("durable-loop", "nacho_durable_loop")?,
     })
 }
@@ -77,10 +83,19 @@ async fn boot_kernel_with_db(
     let kernel = Kernel::with_loader(loader);
 
     kernel
+        .load_bytes(&plugins.codemode, Payload::empty())
+        .await?;
+    kernel
         .load_bytes(&plugins.durable_loop, Payload::empty())
         .await?;
     kernel
-        .load_bytes(&plugins.codemode, Payload::empty())
+        .load_bytes(&plugins.tools_core, Payload::empty())
+        .await?;
+    kernel
+        .load_bytes(&plugins.compute_registry, Payload::empty())
+        .await?;
+    kernel
+        .load_bytes(&plugins.compute_local, Payload::empty())
         .await?;
     kernel.load_bytes(&plugins.llm, Payload::empty()).await?;
     kernel
@@ -90,15 +105,21 @@ async fn boot_kernel_with_db(
     let pre = kernel.status();
     assert!(pre.active_services.is_empty());
 
-    let storage = SqliteStoragePlugin::open(db_path)?;
     kernel
-        .register_plugin(Arc::new(storage), Payload::empty())
+        .register_plugin(
+            Arc::new(KernelControlPlugin::new(kernel.clone())),
+            Payload::empty(),
+        )
         .await?;
     kernel
         .register_plugin(Arc::new(LocalHttpPlugin::new()), Payload::empty())
         .await?;
     kernel
         .register_plugin(Arc::new(LocalWasmExecPlugin::new()), Payload::empty())
+        .await?;
+    let storage = SqliteStoragePlugin::open(db_path)?;
+    kernel
+        .register_plugin(Arc::new(storage), Payload::empty())
         .await?;
 
     let post = kernel.status();

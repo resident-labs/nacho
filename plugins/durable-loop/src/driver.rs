@@ -1,9 +1,8 @@
 use nacho_contracts::agent::{
     LoopCheckpoint, LoopPhase, PromptUsage, ResumeReq, RunTurnReq, TurnRes,
 };
-use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ToolDef};
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes};
+use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsReq, ListToolsRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
@@ -15,7 +14,6 @@ use crate::host::{Host, HostError, call_json};
 use crate::machine::{self, Advance, ExecCall};
 use crate::store;
 
-const CODE_EXEC: &str = "code_exec";
 const MOCK_PROVIDER: &str = "mock";
 
 pub(crate) async fn run_turn<H: Host>(
@@ -316,7 +314,7 @@ async fn model_step<H: Host>(
     let request = CompleteReq {
         config: checkpoint.model_config.clone(),
         messages: hooks::messages_for_model(checkpoint),
-        tools: tool_definitions(host).await,
+        tools: tool_definitions(host, &checkpoint.session_id).await,
         stream_session_id: stream_session(checkpoint),
         headers: Default::default(),
     };
@@ -344,18 +342,14 @@ fn stream_session(checkpoint: &LoopCheckpoint) -> Option<String> {
     }
 }
 
-async fn tool_definitions<H: Host>(host: &H) -> Vec<ToolDef> {
-    let tools = call_json::<_, _, ListToolsRes>(host, services::TOOLS, "list_defs", &Value::Null)
+async fn tool_definitions<H: Host>(host: &H, session_id: &str) -> Vec<ToolDef> {
+    let request = ListToolsReq {
+        session_id: Some(session_id.to_owned()),
+    };
+    call_json::<_, _, ListToolsRes>(host, services::TOOLS, "list_defs", &request)
         .await
         .ok()
         .map(|response| response.tools)
-        .unwrap_or_default();
-    if !tools.is_empty() {
-        return tools;
-    }
-    call_json::<_, _, ToolDef>(host, services::CODEMODE, "tool_def", &Value::Null)
-        .await
-        .map(|tool| vec![tool])
         .unwrap_or_default()
 }
 
@@ -499,7 +493,7 @@ async fn exec_step<H: Host>(
     call: ExecCall,
 ) -> Result<(), HostError> {
     emit_tool_call(host, checkpoint, &call).await?;
-    let exposed = tools_expose(host, &call.name).await;
+    let exposed = tools_expose(host, &checkpoint.session_id, &call.name).await;
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
     }
@@ -508,7 +502,7 @@ async fn exec_step<H: Host>(
             let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
             (value, ok)
         }
-        Err(error) => (failure_value(&error.message), false),
+        Err(error) => (failure_value(&error.code, &error.message), false),
     };
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
@@ -529,8 +523,8 @@ async fn exec_step<H: Host>(
     Ok(())
 }
 
-fn failure_value(message: &str) -> Value {
-    json!({"ok": false, "summary": "tool failed", "output": message})
+fn failure_value(code: &str, message: &str) -> Value {
+    json!({"ok": false, "code": code, "summary": "tool failed", "output": message})
 }
 
 async fn execute_call<H: Host>(
@@ -542,17 +536,17 @@ async fn execute_call<H: Host>(
     if exposed {
         return invoke_tool(host, checkpoint, call).await;
     }
-    if call.name == CODE_EXEC {
-        return run_code(host, checkpoint, call).await;
-    }
     Err(HostError::new(
         "tool_unavailable",
-        format!("tool {} is not available", call.name),
+        format!("tool_unavailable: tool {} is not available", call.name),
     ))
 }
 
-async fn tools_expose<H: Host>(host: &H, name: &str) -> bool {
-    call_json::<_, _, ListToolsRes>(host, services::TOOLS, "list_defs", &Value::Null)
+async fn tools_expose<H: Host>(host: &H, session_id: &str, name: &str) -> bool {
+    let request = ListToolsReq {
+        session_id: Some(session_id.to_owned()),
+    };
+    call_json::<_, _, ListToolsRes>(host, services::TOOLS, "list_defs", &request)
         .await
         .map(|response| response.tools.iter().any(|tool| tool.name == name))
         .unwrap_or(false)
@@ -571,28 +565,6 @@ async fn invoke_tool<H: Host>(
     let response: InvokeToolRes = call_json(host, services::TOOLS, "invoke", &request).await?;
     serde_json::to_value(&response)
         .map_err(|error| HostError::new("tool_encode", error.to_string()))
-}
-
-async fn run_code<H: Host>(
-    host: &H,
-    checkpoint: &LoopCheckpoint,
-    call: &ExecCall,
-) -> Result<Value, HostError> {
-    let request = CodeModeRunReq {
-        session_id: checkpoint.session_id.clone(),
-        code: call.code.clone(),
-        language: call.language.clone(),
-        backend: call.backend,
-        timeout_ms: None,
-    };
-    let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &request).await?;
-    let ok = response.exit_code == 0;
-    let mut value = serde_json::to_value(&response)
-        .map_err(|error| HostError::new("exec_encode", error.to_string()))?;
-    if let Value::Object(map) = &mut value {
-        map.insert("ok".to_owned(), json!(ok));
-    }
-    Ok(value)
 }
 
 async fn recover_model_error<H: Host>(

@@ -26,6 +26,8 @@ struct FakeHost {
     compute: Mutex<Value>,
     remote_status: Mutex<Value>,
     remote_running: Mutex<Vec<String>>,
+    thread_runtimes: Mutex<BTreeMap<String, String>>,
+    remote_compute_error: Mutex<Option<HostError>>,
     calls: Mutex<Vec<String>>,
 }
 
@@ -49,6 +51,8 @@ impl FakeHost {
                     { "id": "sess-3", "title": "Earlier run", "parent_session_id": null, "forked_from_seq": null }
                 ]
             })),
+            (services::RUNTIMES, "get_thread_runtime") => self.thread_runtime(input),
+            (services::RUNTIMES, "list") => Ok(runtimes_list()),
             (services::RUNTIMES, "turn_status") if self.remote_mounted() => {
                 let running = self
                     .remote_running
@@ -68,21 +72,71 @@ impl FakeHost {
             ("service.ui.shell", "register_slot_provider") => Ok(Value::Null),
             ("service.ui.shell", "list_extensions") => Ok(json!({ "drawer_tabs": [] })),
             ("service.ui.shell", "render_slot") => Ok(json!({ "nodes": [] })),
-            (services::RUNTIMES, "compute_status") => Ok(self.get(&self.compute)),
-            (services::RUNTIMES, "sleep_compute") => Ok(json!({
+            (services::COMPUTE, _) => self.handle_local_compute(method, input),
+            ("service.runtime.cloudflare", _) => self.handle_remote_compute(method, input),
+            _ => Err(HostError::new("unknown", "unknown call")),
+        }
+    }
+
+    fn thread_runtime(&self, input: Value) -> Result<Value, HostError> {
+        let sid = input["session_id"].as_str().unwrap_or_default().to_owned();
+        let runtime_id = self
+            .thread_runtimes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&sid)
+            .cloned()
+            .unwrap_or_else(|| "local".to_owned());
+        Ok(json!({ "session_id": sid, "runtime_id": runtime_id }))
+    }
+
+    fn handle_local_compute(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "status" => Ok(self.get(&self.compute)),
+            "sleep" => Ok(json!({
                 "session_id": input["session_id"],
-                "runtime_id": "remote",
+                "runtime_id": "local",
                 "state": "sleeping",
                 "can_sleep": false,
                 "can_pull_changes": true
             })),
-            (services::RUNTIMES, "remote_git_status") => Ok(self.get(&self.remote_status)),
-            (services::RUNTIMES, "pull_changes") => Ok(json!({
+            "git_status" => Ok(self.get(&self.remote_status)),
+            "git_diff" => Ok(self.get(&self.diff)),
+            "pull_changes" => Ok(json!({
                 "applied_files": ["src/main.rs"],
                 "deleted_files": [],
                 "message": "Pulled 1 modified file"
             })),
-            _ => Err(HostError::new("unknown", "unknown call")),
+            _ => Err(HostError::new("unknown_method", method)),
+        }
+    }
+
+    fn handle_remote_compute(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        if let Some(error) = self
+            .remote_compute_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        {
+            return Err(error);
+        }
+        match method {
+            "compute_status" => Ok(self.get(&self.compute)),
+            "sleep_compute" => Ok(json!({
+                "session_id": input["session_id"],
+                "runtime_id": "cloudflare",
+                "state": "sleeping",
+                "can_sleep": false,
+                "can_pull_changes": true
+            })),
+            "remote_git_status" => Ok(self.get(&self.remote_status)),
+            "remote_git_diff" => Ok(self.get(&self.diff)),
+            "pull_changes" => Ok(json!({
+                "applied_files": ["src/main.rs"],
+                "deleted_files": [],
+                "message": "Pulled 1 remote file"
+            })),
+            _ => Err(HostError::new("unknown_method", method)),
         }
     }
 
@@ -251,6 +305,30 @@ fn status() -> Value {
         }],
         "total_additions": 12,
         "total_deletions": 3
+    })
+}
+
+fn runtimes_list() -> Value {
+    json!({
+        "runtimes": [
+            {
+                "id": "local",
+                "plugin_id": "nacho.runtime.local",
+                "service": "service.runtime.local",
+                "label": "Local",
+                "icon": "laptop",
+                "description": "Local"
+            },
+            {
+                "id": "cloudflare",
+                "plugin_id": "nacho.runtime.cloudflare",
+                "service": "service.runtime.cloudflare",
+                "label": "Cloudflare",
+                "icon": "cloud",
+                "description": "Cloudflare"
+            }
+        ],
+        "default_runtime_id": "local"
     })
 }
 
@@ -471,4 +549,70 @@ fn compute_section_renders_awake_container_with_sleep_and_pull_actions() {
     assert!(slept.ok);
     let pulled = action(&host, "pull_changes", json!({"session_id": "sess-1"}));
     assert!(pulled.ok);
+    let calls = host
+        .calls
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    assert!(calls.contains(&"service.compute.status".to_owned()));
+    assert!(calls.contains(&"service.compute.git_status".to_owned()));
+    assert!(calls.contains(&"service.compute.sleep".to_owned()));
+    assert!(calls.contains(&"service.compute.pull_changes".to_owned()));
+}
+
+#[test]
+fn remote_runtime_thread_routes_compute_to_remote_authority_and_surfaces_errors() {
+    let host = FakeHost {
+        projects: Mutex::new(projects()),
+        status: Mutex::new(json!({"is_repo": true, "branch": "main", "files": [], "total_additions": 0, "total_deletions": 0})),
+        compute: Mutex::new(json!({
+            "session_id": "sess-1",
+            "runtime_id": "cloudflare",
+            "state": "awake",
+            "tier": "container",
+            "instance_size": "standard-3",
+            "can_sleep": true,
+            "can_pull_changes": true
+        })),
+        remote_status: Mutex::new(status()),
+        diff: Mutex::new(diff()),
+        ..FakeHost::default()
+    };
+    host.thread_runtimes
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert("sess-1".to_owned(), "cloudflare".to_owned());
+    host.seed_studio(json!({
+        "selected_session_id": "sess-1",
+        "selected_file": "src/main.rs",
+        "drawer": "changes"
+    }));
+    let tree = render(&host);
+    assert!(tree.contains("Container · Awake"));
+    assert!(action(&host, "sleep_compute", json!({"session_id": "sess-1"})).ok);
+    assert!(action(&host, "pull_changes", json!({"session_id": "sess-1"})).ok);
+
+    let calls = host
+        .calls
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    assert!(calls.contains(&"service.runtime.cloudflare.compute_status".to_owned()));
+    assert!(calls.contains(&"service.runtime.cloudflare.remote_git_status".to_owned()));
+    assert!(calls.contains(&"service.runtime.cloudflare.remote_git_diff".to_owned()));
+    assert!(calls.contains(&"service.runtime.cloudflare.sleep_compute".to_owned()));
+    assert!(calls.contains(&"service.runtime.cloudflare.pull_changes".to_owned()));
+    assert!(!calls.iter().any(|call| call.starts_with("service.compute.")));
+
+    *host
+        .remote_compute_error
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) =
+        Some(HostError::new("remote_error", "do unreachable"));
+    let failed_sleep = action(&host, "sleep_compute", json!({"session_id": "sess-1"}));
+    assert!(!failed_sleep.ok);
+    assert_eq!(failed_sleep.message.as_deref(), Some("do unreachable"));
+    let failed_pull = action(&host, "pull_changes", json!({"session_id": "sess-1"}));
+    assert!(!failed_pull.ok);
+    assert_eq!(failed_pull.message.as_deref(), Some("do unreachable"));
 }

@@ -19,6 +19,7 @@ use crate::manifest::ID;
 use crate::native::RuntimeRegistryNativePlugin;
 
 mod lifecycle;
+mod switch_guard;
 
 #[derive(Default)]
 struct FakeHost {
@@ -27,6 +28,9 @@ struct FakeHost {
     emitted: Mutex<Vec<String>>,
     kernel: Mutex<Option<Value>>,
     bindings: Mutex<Vec<Option<Value>>>,
+    compute_pins: Mutex<BTreeMap<String, Value>>,
+    compute_error: Mutex<Option<HostError>>,
+    remote_compute: Mutex<BTreeMap<String, Result<Value, HostError>>>,
 }
 
 impl FakeHost {
@@ -37,11 +41,20 @@ impl FakeHost {
             (services::STORAGE, "kv_delete") => self.kv_delete(input),
             (services::STORAGE, "kv_list") => self.kv_list(input),
             (services::KERNEL_CONTROL, "status") => self.kernel_status(),
+            (services::COMPUTE, "get_session_compute") => self.get_session_compute(input),
             ("service.runtime.local", "run_turn") => {
                 self.record_binding(&input);
                 Ok(turn_response(input))
             }
-            ("service.runtime.local", "resume") => Ok(turn_response(input)),
+            ("service.runtime.remote" | "service.runtime.cloudflare", "run_turn") => {
+                Ok(turn_response(input))
+            }
+            ("service.runtime.local" | "service.runtime.remote" | "service.runtime.cloudflare", "resume") => {
+                Ok(turn_response(input))
+            }
+            ("service.runtime.remote" | "service.runtime.cloudflare", "get_session_compute") => {
+                self.remote_session_compute(service, input)
+            }
             ("service.runtime.local" | "service.runtime.remote", "steer") => {
                 Ok(json!({ "queued": 1 }))
             }
@@ -63,6 +76,46 @@ impl FakeHost {
             })),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn get_session_compute(&self, input: Value) -> Result<Value, HostError> {
+        if let Some(error) = self
+            .compute_error
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        {
+            return Err(error);
+        }
+        let session_id = input["session_id"].as_str().unwrap_or_default().to_owned();
+        let pin = self
+            .compute_pins
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&session_id)
+            .cloned();
+        Ok(json!({
+            "session_id": session_id,
+            "override_provider_id": null,
+            "pin": pin
+        }))
+    }
+
+    fn remote_session_compute(&self, service: &str, input: Value) -> Result<Value, HostError> {
+        if let Some(result) = self
+            .remote_compute
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(service)
+            .cloned()
+        {
+            return result;
+        }
+        Ok(json!({
+            "session_id": input["session_id"],
+            "override_provider_id": null,
+            "pin": null
+        }))
     }
 
     fn kv_get(&self, input: Value) -> Result<Value, HostError> {

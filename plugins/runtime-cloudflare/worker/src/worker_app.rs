@@ -1,17 +1,22 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use crate::{container_cf, exec_cf, http_cf, kernel_control_cf, storage_do, stream_cf};
+use crate::{
+    compute_cf, container_cf, exec_cf, http_cf, kernel_control_cf, storage_do, stream_cf,
+};
 
 use llm::LlmNativePlugin;
 use nacho_accounts::AccountsNativePlugin;
 use nacho_codemode::CodeModeNativePlugin;
 use nacho_commands::CommandsNativePlugin;
+use nacho_compute_registry::ComputeRegistryNativePlugin;
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
+use nacho_contracts::compute::{ComputePoolPolicy, ComputeSessionReq};
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::services;
 use nacho_contracts::session::GetEventsReq;
-use nacho_contracts::workspace::{SnapshotReq, SnapshotRes, WriteFileReq};
+use nacho_contracts::storage::{KvGetReq, KvGetRes};
+use nacho_contracts::workspace::{SnapshotReq, WriteFileReq};
 use nacho_durable_loop::DurableLoopNativePlugin;
 use nacho_github::GithubNativePlugin;
 use nacho_kernel::{Kernel, KernelError, Payload, PluginInstance};
@@ -42,6 +47,7 @@ use worker::{
     durable_object, event, Context as WorkerContext, DurableObject, Env, Request, Response, State,
 };
 
+pub use compute_cf::ComputeCfPlugin;
 pub use exec_cf::CfExecRouterPlugin;
 pub use http_cf::CfHttpPlugin;
 pub use storage_do::DoSqliteStoragePlugin;
@@ -105,12 +111,25 @@ fn json_response<T: Serialize>(value: &T, status: u16) -> Result<Response, Kerne
 }
 
 fn error_response(error: &KernelError) -> worker::Result<Response> {
-    let status = match error {
-        KernelError::ServiceNotFound(_) | KernelError::PluginNotFound(_) => 404,
-        _ => 500,
+    let (status, body) = match error {
+        KernelError::ServiceNotFound(_) | KernelError::PluginNotFound(_) => (
+            404,
+            json!({ "code": "not_found", "error": error.to_string() }),
+        ),
+        KernelError::Plugin { code, message } => {
+            let status = match code.as_str() {
+                "unknown_method" => 404,
+                "invalid_request" | "invalid_arguments" => 400,
+                _ => 500,
+            };
+            (status, json!({ "code": code, "error": message }))
+        }
+        _ => (
+            500,
+            json!({ "code": "internal", "error": error.to_string() }),
+        ),
     };
-    Response::from_json(&json!({ "error": error.to_string() }))
-        .map(|response| response.with_status(status))
+    Response::from_json(&body).map(|response| response.with_status(status))
 }
 
 fn payload_response(payload: Payload) -> Result<Response, KernelError> {
@@ -144,6 +163,15 @@ fn split_service_path(path: &str) -> Option<(&str, &str)> {
     Some((service, method))
 }
 
+fn split_compute_path(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/compute/sessions/")?;
+    let (session, method) = rest.split_once('/')?;
+    if session.is_empty() || method.is_empty() || method.contains('/') {
+        return None;
+    }
+    Some((session, method))
+}
+
 fn is_ui_path(path: &str) -> bool {
     matches!(path, "/ui" | "/ui/action")
 }
@@ -151,6 +179,9 @@ fn is_ui_path(path: &str) -> bool {
 fn object_name(path: &str) -> Option<&str> {
     if is_ui_path(path) {
         return Some(UI_OBJECT);
+    }
+    if let Some((session_id, _)) = split_compute_path(path) {
+        return Some(session_id);
     }
     split_session_path(path).map(|(session_id, _)| session_id)
 }
@@ -183,12 +214,31 @@ async fn read_json<T: DeserializeOwned>(req: &mut Request) -> Result<T, KernelEr
     serde_json::from_str(&text).map_err(json_failure)
 }
 
+async fn compute_payload(session_id: &str, req: &mut Request) -> Result<Payload, KernelError> {
+    let text = req.text().await.map_err(worker_failure)?;
+    let mut value = if text.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str::<Value>(&text).map_err(json_failure)?
+    };
+    if let Some(map) = value.as_object_mut() {
+        map.insert("session_id".to_owned(), Value::String(session_id.to_owned()));
+        if let Some(nested) = map.get_mut("request").and_then(Value::as_object_mut) {
+            nested.insert("session_id".to_owned(), Value::String(session_id.to_owned()));
+        }
+    }
+    Payload::json(&value)
+}
+
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Response> {
     if let Some(denied) = check_auth(&req, &env) {
         return denied;
     }
     let path = req.path();
+    if let Some((_, "capacity")) = split_compute_path(&path) {
+        return Response::from_json(&compute_cf::capacity_res());
+    }
     let Some(name) = object_name(&path) else {
         return not_found_response();
     };
@@ -197,15 +247,74 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
     stub.fetch_with_request(req).await
 }
 
+async fn ensure_default_pool_policy(kernel: &Kernel) {
+    let check = KvGetReq {
+        namespace: "compute_pool".to_owned(),
+        key: "policy".to_owned(),
+    };
+    let existing = match Payload::json(&check) {
+        Ok(payload) => kernel
+            .call_service(services::STORAGE, "kv_get", payload)
+            .await
+            .ok()
+            .and_then(|out| out.parse_json::<KvGetRes>().ok())
+            .and_then(|res| res.value),
+        Err(_) => None,
+    };
+    if existing.is_some() {
+        return;
+    }
+    let policy = ComputePoolPolicy {
+        isolate_first: true,
+        tiers: Vec::new(),
+    };
+    if let Ok(payload) = Payload::json(&policy) {
+        let _ = kernel
+            .call_service(services::COMPUTE, "configure_pool", payload)
+            .await;
+    }
+}
+
 #[durable_object]
 pub struct NachoSessionDo {
     kernel: RefCell<Option<Kernel>>,
+    compute_kernel: RefCell<Option<Kernel>>,
+    exec_router: Arc<CfExecRouterPlugin>,
     hub: StreamHub,
     state: State,
     env: Env,
 }
 
 impl NachoSessionDo {
+    async fn boot_compute_kernel(&self) -> Result<Kernel, KernelError> {
+        let kernel = Kernel::new();
+        let storage = DoSqliteStoragePlugin::new(self.state.storage().sql(), self.hub.clone());
+        let plugins: Vec<Arc<dyn PluginInstance>> = vec![
+            Arc::new(storage),
+            Arc::new(CfHttpPlugin::default()),
+            Arc::clone(&self.exec_router) as Arc<dyn PluginInstance>,
+            Arc::new(CodeModeNativePlugin::new()),
+            Arc::new(ComputeRegistryNativePlugin::new()),
+            Arc::new(ComputeCfPlugin::new(self.env.clone())),
+        ];
+        for plugin in plugins {
+            kernel.register_plugin(plugin, Payload::empty()).await?;
+        }
+        Ok(kernel)
+    }
+
+    async fn compute_kernel(&self) -> Result<Kernel, KernelError> {
+        if let Some(kernel) = self.kernel.borrow().clone() {
+            return Ok(kernel);
+        }
+        if let Some(kernel) = self.compute_kernel.borrow().clone() {
+            return Ok(kernel);
+        }
+        let kernel = self.boot_compute_kernel().await?;
+        *self.compute_kernel.borrow_mut() = Some(kernel.clone());
+        Ok(kernel)
+    }
+
     async fn boot_kernel(&self) -> Result<Kernel, KernelError> {
         let kernel = Kernel::new();
         let storage = DoSqliteStoragePlugin::new(self.state.storage().sql(), self.hub.clone());
@@ -213,12 +322,14 @@ impl NachoSessionDo {
         let plugins: Vec<Arc<dyn PluginInstance>> = vec![
             Arc::new(storage),
             Arc::new(CfHttpPlugin::default()),
-            Arc::new(CfExecRouterPlugin::new(self.env.clone(), self.hub.clone())),
+            Arc::clone(&self.exec_router) as Arc<dyn PluginInstance>,
+            Arc::new(CodeModeNativePlugin::new()),
+            Arc::new(ComputeRegistryNativePlugin::new()),
+            Arc::new(ComputeCfPlugin::new(self.env.clone())),
             Arc::new(bridge),
             Arc::new(kernel_control_cf::CfKernelControlPlugin::new(kernel.clone())),
             Arc::new(SessionLogNativePlugin::new()),
             Arc::new(LlmNativePlugin::new()),
-            Arc::new(CodeModeNativePlugin::new()),
             Arc::new(ProjectsNativePlugin::new()),
             Arc::new(ToolsCoreNativePlugin::new()),
             Arc::new(CommandsNativePlugin::new()),
@@ -246,6 +357,7 @@ impl NachoSessionDo {
         for plugin in plugins {
             kernel.register_plugin(plugin, Payload::empty()).await?;
         }
+        ensure_default_pool_policy(&kernel).await;
         kernel_control_cf::apply_persisted_disabled(&kernel).await;
         tracing::debug!("cloud kernel booted");
         Ok(kernel)
@@ -448,37 +560,13 @@ impl NachoSessionDo {
         kernel: &Kernel,
         session_id: &str,
     ) -> Result<Response, KernelError> {
-        if let Ok(Some(container_changes)) = container_cf::fetch_changes(&self.env, session_id).await
-        {
-            return json_response(&container_changes, 200);
-        }
-        let snapshot_req = SnapshotReq {
+        let req = ComputeSessionReq {
             session_id: session_id.to_owned(),
         };
         let out = kernel
-            .call_service(
-                services::WORKSPACE,
-                "snapshot",
-                Payload::json(&snapshot_req)?,
-            )
+            .call_service(compute_cf::SERVICE, "changes", Payload::json(&req)?)
             .await?;
-        let snap: SnapshotRes = out.parse_json()?;
-        json_response(
-            &json!({
-                "source": "isolate_vfs",
-                "files": snap.files,
-                "deleted_files": [],
-                "status": {
-                    "is_repo": false,
-                    "branch": null,
-                    "files": [],
-                    "total_additions": 0,
-                    "total_deletions": 0
-                },
-                "diffs": {}
-            }),
-            200,
-        )
+        payload_response(out)
     }
 
     async fn get_workspace(
@@ -527,8 +615,25 @@ impl NachoSessionDo {
         }
     }
 
+    async fn dispatch_compute(
+        &self,
+        session_id: &str,
+        method: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let kernel = self.compute_kernel().await?;
+        let input = compute_payload(session_id, req).await?;
+        let out = kernel
+            .call_service(compute_cf::SERVICE, method, input)
+            .await?;
+        payload_response(out)
+    }
+
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
+        if let Some((session_id, method)) = split_compute_path(&path) {
+            return self.dispatch_compute(session_id, method, req).await;
+        }
         if is_ui_path(&path) {
             return self.dispatch_ui(&path, req).await;
         }
@@ -570,9 +675,13 @@ impl NachoSessionDo {
 
 impl DurableObject for NachoSessionDo {
     fn new(state: State, env: Env) -> Self {
+        let hub = StreamHub::default();
+        let exec_router = Arc::new(CfExecRouterPlugin::new(env.clone(), hub.clone()));
         Self {
             kernel: RefCell::new(None),
-            hub: StreamHub::default(),
+            compute_kernel: RefCell::new(None),
+            exec_router,
+            hub,
             state,
             env,
         }

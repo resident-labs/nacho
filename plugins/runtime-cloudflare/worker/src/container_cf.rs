@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use futures_util::StreamExt;
 use js_sys::{Array, Function, Promise, Reflect};
+use nacho_contracts::compute::{ComputeState, ComputeStatus};
 use nacho_contracts::exec::{ExecRequest, ExecResult};
-use nacho_contracts::runtime::{ComputeState, ComputeStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wasm_bindgen::{JsCast, JsValue};
@@ -58,7 +58,14 @@ struct SandboxStatusPayload {
     #[serde(default)]
     hydrated: bool,
     #[serde(default)]
+    generation: Option<String>,
+    #[serde(default)]
     detail: Option<String>,
+}
+
+pub struct SandboxStatusInfo {
+    pub status: ComputeStatus,
+    pub generation: Option<String>,
 }
 
 pub struct ExecContext<'a> {
@@ -163,19 +170,23 @@ async fn stub_fetch(stub: &Stub, req: Request) -> Result<Response, String> {
         .map_err(|e| e.to_string())
 }
 
-pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
+pub async fn status_info(env: &Env, session_id: &str) -> Result<SandboxStatusInfo, String> {
     let Ok(stub) = container_stub(env, session_id) else {
-        return isolate_only_status(session_id);
+        return Ok(SandboxStatusInfo {
+            status: isolate_only_status(session_id),
+            generation: None,
+        });
     };
-    let Ok(req) = build_request(session_id, Method::Get, "/__sandbox/status", None) else {
-        return sleeping_status(session_id, None);
-    };
-    let Ok(mut resp) = stub_fetch(&stub, req).await else {
-        return sleeping_status(session_id, None);
-    };
-    let Ok(text) = resp.text().await else {
-        return sleeping_status(session_id, None);
-    };
+    let req = build_request(session_id, Method::Get, "/__sandbox/status", None)?;
+    let mut resp = stub_fetch(&stub, req).await?;
+    if resp.status_code() >= 400 {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "container status failed ({}): {text}",
+            resp.status_code()
+        ));
+    }
+    let text = resp.text().await.map_err(|e| e.to_string())?;
     let parsed: SandboxStatusPayload = serde_json::from_str(&text).unwrap_or_default();
     let state = match parsed.state.as_str() {
         "awake" => ComputeState::Awake,
@@ -184,7 +195,8 @@ pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
         _ => ComputeState::Sleeping,
     };
     let awake = matches!(state, ComputeState::Awake | ComputeState::Waking);
-    ComputeStatus {
+    let generation = parsed.generation.filter(|value| !value.trim().is_empty());
+    let status = ComputeStatus {
         session_id: session_id.to_owned(),
         runtime_id: "cloudflare".to_owned(),
         state,
@@ -199,7 +211,15 @@ pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
         }),
         can_sleep: awake,
         can_pull_changes: true,
-    }
+    };
+    Ok(SandboxStatusInfo { status, generation })
+}
+
+pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
+    status_info(env, session_id)
+        .await
+        .map(|info| info.status)
+        .unwrap_or_else(|_| sleeping_status(session_id, None))
 }
 
 fn isolate_only_status(session_id: &str) -> ComputeStatus {
@@ -238,6 +258,20 @@ pub async fn sleep(env: &Env, session_id: &str) -> Result<ComputeStatus, String>
     )?;
     let _ = stub_fetch(&stub, req).await?;
     Ok(status(env, session_id).await)
+}
+
+pub async fn reset(env: &Env, session_id: &str) -> Result<(), String> {
+    let stub = container_stub(env, session_id)?;
+    let req = build_request(session_id, Method::Post, "/reset", Some("{}".to_owned()))?;
+    let mut resp = stub_fetch(&stub, req).await?;
+    if resp.status_code() >= 400 {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "container reset failed ({}): {text}",
+            resp.status_code()
+        ));
+    }
+    Ok(())
 }
 
 pub async fn fetch_changes(env: &Env, session_id: &str) -> Result<Option<Value>, String> {

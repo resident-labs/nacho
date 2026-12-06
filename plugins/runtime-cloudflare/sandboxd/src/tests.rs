@@ -187,3 +187,18 @@ async fn storage_export_and_import_roundtrips_persist_scope() {
         .unwrap_or_default();
     assert_eq!(restored, "survives-sleep-via-r2");
 }
+
+#[tokio::test]
+async fn health_returns_unique_per_boot_generation() {
+    let (_dir1, app1) = new_test_app();
+    let (_dir2, app2) = new_test_app();
+    let (status1, health1) = call_json(&app1, Method::GET, "/health", None).await;
+    let (status2, health2) = call_json(&app2, Method::GET, "/health", None).await;
+    assert_eq!(status1, StatusCode::OK);
+    assert_eq!(status2, StatusCode::OK);
+    let gen1 = health1["generation"].as_str().unwrap_or_default();
+    let gen2 = health2["generation"].as_str().unwrap_or_default();
+    assert!(!gen1.is_empty());
+    assert!(!gen2.is_empty());
+    assert_ne!(gen1, gen2);
+}

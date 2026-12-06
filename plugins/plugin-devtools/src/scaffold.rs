@@ -93,6 +93,7 @@ fn sanitize_slug(raw: &str) -> Result<String, HostError> {
 async fn resolve_target_root<H: Host>(host: &H, session_id: &str) -> Option<String> {
     let req = GetSessionProjectReq {
         session_id: session_id.to_owned(),
+        explicit_only: false,
     };
     if let Ok(res) =
         call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)

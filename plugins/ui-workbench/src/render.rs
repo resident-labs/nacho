@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
+use nacho_contracts::compute::ComputeStatus;
 use nacho_contracts::projects::{
     GitChangedFile, GitDiffRes, GitStatusRes, LocalFileEntry, ProjectInfo,
 };
-use nacho_contracts::runtime::ComputeStatus;
 use nacho_contracts::ui::{
     Axis, ButtonVariant, DiffLine, DiffLineKind, NodeStyle, TextSize, UiNode, UiSurface, UiTone,
 };
