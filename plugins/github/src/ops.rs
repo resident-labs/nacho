@@ -6,6 +6,10 @@ use serde_json::{Value, json};
 
 use crate::client;
 use crate::host::{Host, HostError};
+use crate::url::{
+    encode_path_segments, percent_encode_segment, repo_prefix, validate_and_encode_file_path,
+    validate_positive_number, validate_ref_name, validate_state,
+};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreateRepoArgs {
@@ -158,16 +162,21 @@ pub(crate) async fn create_branch<H: Host>(
     host: &H,
     args: CreateBranchArgs,
 ) -> Result<Value, HostError> {
+    let prefix = repo_prefix(&args.owner, &args.repo)?;
+    validate_ref_name("from_branch", &args.from_branch)?;
+    if args.branch.trim().is_empty() {
+        return Err(HostError::new("invalid_argument", "branch is required"));
+    }
     let cfg = client::require_config(host).await?;
     let ref_path = format!(
-        "/repos/{}/{}/git/ref/heads/{}",
-        args.owner, args.repo, args.from_branch
+        "{prefix}/git/ref/heads/{}",
+        encode_path_segments(&args.from_branch),
     );
     let base_ref = client::request_json(host, &cfg, "GET", &ref_path, None).await?;
     let sha = base_ref["object"]["sha"]
         .as_str()
         .ok_or_else(|| HostError::new("missing_sha", "could not resolve base branch SHA"))?;
-    let create_path = format!("/repos/{}/{}/git/refs", args.owner, args.repo);
+    let create_path = format!("{prefix}/git/refs");
     let body = json!({
         "ref": format!("refs/heads/{}", args.branch),
         "sha": sha,
@@ -181,16 +190,20 @@ pub(crate) async fn create_branch<H: Host>(
 }
 
 pub(crate) async fn get_file<H: Host>(host: &H, args: GetFileArgs) -> Result<Value, HostError> {
+    let prefix = repo_prefix(&args.owner, &args.repo)?;
+    let encoded_path = validate_and_encode_file_path(&args.path)?;
+    let encoded_ref = match args.ref_name.as_deref().filter(|v| !v.is_empty()) {
+        Some(reference) => {
+            validate_ref_name("ref_name", reference)?;
+            Some(percent_encode_segment(reference))
+        }
+        None => None,
+    };
     let cfg = client::require_config(host).await?;
-    let mut path = format!(
-        "/repos/{}/{}/contents/{}",
-        args.owner,
-        args.repo,
-        args.path.trim_start_matches('/')
-    );
-    if let Some(reference) = args.ref_name.as_deref().filter(|v| !v.is_empty()) {
-        path.push_str(&format!("?ref={reference}"));
-    }
+    let path = match encoded_ref {
+        Some(reference) => format!("{prefix}/contents/{encoded_path}?ref={reference}"),
+        None => format!("{prefix}/contents/{encoded_path}"),
+    };
     let res = client::request_json(host, &cfg, "GET", &path, None).await?;
     let encoded = res["content"]
         .as_str()
@@ -209,12 +222,22 @@ pub(crate) async fn get_file<H: Host>(host: &H, args: GetFileArgs) -> Result<Val
 }
 
 pub(crate) async fn put_file<H: Host>(host: &H, args: PutFileArgs) -> Result<Value, HostError> {
+    let prefix = repo_prefix(&args.owner, &args.repo)?;
+    let encoded_path = validate_and_encode_file_path(&args.path)?;
+    let branch = args.branch.filter(|v| !v.is_empty());
+    let encoded_branch = match branch.as_deref() {
+        Some(name) => {
+            validate_ref_name("branch", name)?;
+            Some(percent_encode_segment(name))
+        }
+        None => None,
+    };
     let cfg = client::require_config(host).await?;
-    let clean_path = args.path.trim_start_matches('/');
-    let mut get_path = format!("/repos/{}/{}/contents/{clean_path}", args.owner, args.repo);
-    if let Some(branch) = args.branch.as_deref().filter(|v| !v.is_empty()) {
-        get_path.push_str(&format!("?ref={branch}"));
-    }
+    let put_path = format!("{prefix}/contents/{encoded_path}");
+    let get_path = match encoded_branch {
+        Some(ref_val) => format!("{put_path}?ref={ref_val}"),
+        None => put_path.clone(),
+    };
     let existing_sha = client::request_json(host, &cfg, "GET", &get_path, None)
         .await
         .ok()
@@ -223,13 +246,12 @@ pub(crate) async fn put_file<H: Host>(host: &H, args: PutFileArgs) -> Result<Val
         "message": args.message,
         "content": STANDARD.encode(args.content.as_bytes()),
     });
-    if let Some(branch) = args.branch.filter(|v| !v.is_empty()) {
+    if let Some(branch) = branch {
         body["branch"] = json!(branch);
     }
     if let Some(sha) = existing_sha {
         body["sha"] = json!(sha);
     }
-    let put_path = format!("/repos/{}/{}/contents/{clean_path}", args.owner, args.repo);
     let res = client::request_json(host, &cfg, "PUT", &put_path, Some(&body)).await?;
     Ok(json!({
         "path": res["content"]["path"],
@@ -239,8 +261,9 @@ pub(crate) async fn put_file<H: Host>(host: &H, args: PutFileArgs) -> Result<Val
 }
 
 pub(crate) async fn create_pr<H: Host>(host: &H, args: CreatePrArgs) -> Result<Value, HostError> {
+    let prefix = repo_prefix(&args.owner, &args.repo)?;
     let cfg = client::require_config(host).await?;
-    let path = format!("/repos/{}/{}/pulls", args.owner, args.repo);
+    let path = format!("{prefix}/pulls");
     let body = json!({
         "title": args.title,
         "head": args.head,
@@ -253,11 +276,10 @@ pub(crate) async fn create_pr<H: Host>(host: &H, args: CreatePrArgs) -> Result<V
 }
 
 pub(crate) async fn list_prs<H: Host>(host: &H, args: ListPrsArgs) -> Result<Value, HostError> {
+    let prefix = repo_prefix(&args.owner, &args.repo)?;
+    let state = validate_state(&args.state)?;
     let cfg = client::require_config(host).await?;
-    let path = format!(
-        "/repos/{}/{}/pulls?state={}&per_page=20",
-        args.owner, args.repo, args.state
-    );
+    let path = format!("{prefix}/pulls?state={state}&per_page=20");
     let res = client::request_json(host, &cfg, "GET", &path, None).await?;
     let items: Vec<Value> = res
         .as_array()
@@ -267,16 +289,18 @@ pub(crate) async fn list_prs<H: Host>(host: &H, args: ListPrsArgs) -> Result<Val
 }
 
 pub(crate) async fn read_pr<H: Host>(host: &H, args: ReadPrArgs) -> Result<Value, HostError> {
+    let prefix = repo_prefix(&args.owner, &args.repo)?;
+    validate_positive_number(args.number)?;
     let cfg = client::require_config(host).await?;
-    let path = format!("/repos/{}/{}/pulls/{}", args.owner, args.repo, args.number);
+    let path = format!("{prefix}/pulls/{}", args.number);
     let pr = client::request_json(host, &cfg, "GET", &path, None).await?;
     let sha = pr["head"]["sha"].as_str().unwrap_or_default();
     let checks = if sha.is_empty() {
         Value::Null
     } else {
         let check_path = format!(
-            "/repos/{}/{}/commits/{sha}/check-runs",
-            args.owner, args.repo
+            "{prefix}/commits/{}/check-runs",
+            percent_encode_segment(sha),
         );
         client::request_json(host, &cfg, "GET", &check_path, None)
             .await
@@ -293,11 +317,10 @@ pub(crate) async fn read_pr<H: Host>(host: &H, args: ReadPrArgs) -> Result<Value
 }
 
 pub(crate) async fn merge_pr<H: Host>(host: &H, args: MergePrArgs) -> Result<Value, HostError> {
+    let prefix = repo_prefix(&args.owner, &args.repo)?;
+    validate_positive_number(args.number)?;
     let cfg = client::require_config(host).await?;
-    let path = format!(
-        "/repos/{}/{}/pulls/{}/merge",
-        args.owner, args.repo, args.number
-    );
+    let path = format!("{prefix}/pulls/{}/merge", args.number);
     let body = json!({ "merge_method": args.method });
     let res = client::request_json(host, &cfg, "PUT", &path, Some(&body)).await?;
     Ok(json!({
@@ -311,8 +334,9 @@ pub(crate) async fn create_issue<H: Host>(
     host: &H,
     args: CreateIssueArgs,
 ) -> Result<Value, HostError> {
+    let prefix = repo_prefix(&args.owner, &args.repo)?;
     let cfg = client::require_config(host).await?;
-    let path = format!("/repos/{}/{}/issues", args.owner, args.repo);
+    let path = format!("{prefix}/issues");
     let body = json!({
         "title": args.title,
         "body": args.body.unwrap_or_default(),
@@ -326,11 +350,10 @@ pub(crate) async fn list_issues<H: Host>(
     host: &H,
     args: ListIssuesArgs,
 ) -> Result<Value, HostError> {
+    let prefix = repo_prefix(&args.owner, &args.repo)?;
+    let state = validate_state(&args.state)?;
     let cfg = client::require_config(host).await?;
-    let path = format!(
-        "/repos/{}/{}/issues?state={}&per_page=20",
-        args.owner, args.repo, args.state
-    );
+    let path = format!("{prefix}/issues?state={state}&per_page=20");
     let res = client::request_json(host, &cfg, "GET", &path, None).await?;
     let items: Vec<Value> = res
         .as_array()
@@ -348,11 +371,10 @@ pub(crate) async fn comment_issue<H: Host>(
     host: &H,
     args: CommentIssueArgs,
 ) -> Result<Value, HostError> {
+    let prefix = repo_prefix(&args.owner, &args.repo)?;
+    validate_positive_number(args.number)?;
     let cfg = client::require_config(host).await?;
-    let path = format!(
-        "/repos/{}/{}/issues/{}/comments",
-        args.owner, args.repo, args.number
-    );
+    let path = format!("{prefix}/issues/{}/comments", args.number);
     let body = json!({ "body": args.body });
     let res = client::request_json(host, &cfg, "POST", &path, Some(&body)).await?;
     Ok(json!({

@@ -146,6 +146,7 @@ All service keys are defined in `nacho_contracts::services`:
 | `service.fs_local` | `read`, `write`, `edit`, `list`, `search` | Scoped local filesystem operations. |
 | `service.shell_local` | `run`, `cancel` | Scoped local shell execution. |
 | `service.git_local` | `status`, `diff`, `worktree_add`, `worktree_remove` | Local git inspection & worktrees. |
+| `service.github` | `status`, `configure`, `sign_in`, `sign_out`, `get_credential`, `whoami`, `create_repo`, `create_branch`, `get_file`, `put_file`, `create_pr`, `list_prs`, `read_pr`, `merge_pr`, `create_issue`, `list_issues`, `comment_issue`, `invoke_tool`, `ui_action` | GitHub REST API plugin (`nacho.github`) over `service.http`. Validates repository owner/repo segments, file paths, branch/ref names, `state` (`open`/`closed`/`all`), and positive issue/PR numbers (`>= 1`), and percent-encodes path segments and query parameters before issuing HTTP requests. |
 | `service.file_store` | `put`, `get_meta`, `resolve_local`, `resolve_for_session`, `read_bytes`, `delete` | Scoped file attachment storage backing `/files` HTTP upload and download routes (`nacho.file-store-local`). `put` takes `bytes_base64` (any backend) or a host-staged `staged_name` (local fast-path); `resolve_local` and `resolve_for_session`'s optional `session_path` are local-only, and `/files/{id}` falls back to `get_meta` + `read_bytes` for stores without them. |
 | `service.devtools` | `get_permissions`, `set_permission`, `reset_overrides`, `invoke_tool`, `ui_action` | Self-editing devtools & scoped agent permissions. |
 
