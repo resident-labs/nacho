@@ -15,6 +15,8 @@ use crate::export_changes::{
     self, ExportChangesReq, ExportChangesRes, MarkPublishedReq, MarkPublishedRes,
 };
 #[cfg(not(target_arch = "wasm32"))]
+use crate::hydrate_repo::{self, HydrateRepoReq, HydrateRepoRes, ProbeRepoReq, ProbeRepoRes};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::stream_exec::{
     self, ExportFileReq, ExportFileRes, SandboxExecStream, SandboxIdentity, StreamExecOpenReq,
 };
@@ -104,6 +106,36 @@ impl RuntimeCloudflareNativePlugin {
         let host = ContextHost::new(ctx);
         let config = api::load_config(&host).await.map_err(kernel_error)?;
         export_changes::mark_published_direct(&config, req)
+            .await
+            .map_err(|err| KernelError::plugin(err.code, err.message))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn hydrate_workspace_repo<R>(
+        &self,
+        req: &HydrateRepoReq,
+        archive: R,
+    ) -> Result<HydrateRepoRes, KernelError>
+    where
+        R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    {
+        let ctx = self.context()?;
+        let host = ContextHost::new(ctx);
+        let config = api::load_config(&host).await.map_err(kernel_error)?;
+        hydrate_repo::hydrate_repo_direct(&config, req, archive)
+            .await
+            .map_err(|err| KernelError::plugin(err.code, err.message))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn probe_workspace_repo(
+        &self,
+        req: &ProbeRepoReq,
+    ) -> Result<ProbeRepoRes, KernelError> {
+        let ctx = self.context()?;
+        let host = ContextHost::new(ctx);
+        let config = api::load_config(&host).await.map_err(kernel_error)?;
+        hydrate_repo::probe_repo_direct(&config, req)
             .await
             .map_err(|err| KernelError::plugin(err.code, err.message))
     }

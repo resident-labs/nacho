@@ -40,6 +40,7 @@ use nacho_ui_sidebar::SidebarNativePlugin;
 use nacho_ui_theme_obsidian::ThemeObsidianNativePlugin;
 use nacho_ui_workbench::WorkbenchNativePlugin;
 use session_log::SessionLogNativePlugin;
+use futures_util::StreamExt;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -210,6 +211,89 @@ fn query_usize(url: &worker::Url, key: &str) -> Option<usize> {
     url.query_pairs()
         .find(|(name, _)| name.as_ref() == key)
         .and_then(|(_, value)| value.parse().ok())
+}
+
+fn map_direct_op_response(
+    result: Result<Response, container_cf::DirectOpError>,
+) -> Result<Response, KernelError> {
+    match result {
+        Ok(resp) => Ok(resp),
+        Err(container_cf::DirectOpError::Unavailable(_)) => json_response(
+            &json!({
+                "error": "sandbox_unavailable",
+                "message": "Sandbox container binding is unavailable"
+            }),
+            409,
+        ),
+        Err(container_cf::DirectOpError::Transport(message)) => json_response(
+            &json!({
+                "error": "container_transport_error",
+                "message": message
+            }),
+            502,
+        ),
+    }
+}
+
+async fn read_capped_request_text(
+    req: &mut Request,
+    max_bytes: usize,
+) -> Result<String, (u16, Value)> {
+    if let Ok(Some(len_raw)) = req.headers().get("content-length")
+        && let Ok(len) = len_raw.trim().parse::<usize>()
+        && len > max_bytes
+    {
+        return Err((
+            413,
+            json!({
+                "error": "payload_too_large",
+                "message": "request body exceeds maximum allowed size"
+            }),
+        ));
+    }
+    let Ok(mut stream) = req.stream() else {
+        let text = req.text().await.map_err(|err| {
+            (
+                400,
+                json!({ "error": "invalid_input", "message": err.to_string() }),
+            )
+        })?;
+        if text.len() > max_bytes {
+            return Err((
+                413,
+                json!({
+                    "error": "payload_too_large",
+                    "message": "request body exceeds maximum allowed size"
+                }),
+            ));
+        }
+        return Ok(text);
+    };
+    let mut out = Vec::new();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|err| {
+            (
+                400,
+                json!({ "error": "invalid_input", "message": err.to_string() }),
+            )
+        })?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err((
+                413,
+                json!({
+                    "error": "payload_too_large",
+                    "message": "request body exceeds maximum allowed size"
+                }),
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    String::from_utf8(out).map_err(|_| {
+        (
+            400,
+            json!({ "error": "invalid_input", "message": "request body must be valid UTF-8" }),
+        )
+    })
 }
 
 async fn body_payload(req: &mut Request) -> Result<Payload, KernelError> {
@@ -727,6 +811,65 @@ impl NachoSessionDo {
         }
     }
 
+    async fn compute_hydrate_repo(
+        &self,
+        session_id: &str,
+        req: &Request,
+    ) -> Result<Response, KernelError> {
+        crate::compute_ops::validate_session_segment(session_id)?;
+        let header_val = |name: &str| req.headers().get(name).ok().flatten();
+        let content_type = header_val("content-type");
+        let expected_gen = header_val("x-nacho-expected-generation");
+        let expected_ws = header_val("x-nacho-expected-workspace-id");
+        let repo_subpath = header_val("x-nacho-repo-subpath");
+        let branch = header_val("x-nacho-branch");
+        let base_commit = header_val("x-nacho-base-commit");
+        let expected_tree = header_val("x-nacho-expected-tree-sha");
+        let git_user_name = header_val("x-nacho-git-user-name");
+        let git_user_email = header_val("x-nacho-git-user-email");
+        let inputs = crate::compute_ops::HydrateRepoHeaderInputs {
+            content_type: content_type.as_deref(),
+            expected_generation: expected_gen.as_deref(),
+            expected_workspace_id: expected_ws.as_deref(),
+            repo_subpath: repo_subpath.as_deref(),
+            branch: branch.as_deref(),
+            base_commit: base_commit.as_deref(),
+            expected_tree_sha: expected_tree.as_deref(),
+            git_user_name: git_user_name.as_deref(),
+            git_user_email: git_user_email.as_deref(),
+        };
+        let validated = match crate::compute_ops::validate_hydrate_repo_headers(&inputs) {
+            Ok(v) => v,
+            Err((status, body)) => return json_response(&body, status),
+        };
+        map_direct_op_response(
+            container_cf::hydrate_repo(&self.env, session_id, req, &validated).await,
+        )
+    }
+
+    async fn compute_hydrate_probe(
+        &self,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        crate::compute_ops::validate_session_segment(session_id)?;
+        let raw = match read_capped_request_text(req, crate::compute_ops::MAX_PROBE_BODY_BYTES).await
+        {
+            Ok(text) => text,
+            Err((status, body)) => return json_response(&body, status),
+        };
+        let forward = match crate::compute_ops::parse_hydrate_probe_forward(&raw) {
+            Ok(fwd) => fwd,
+            Err((status, body)) => return json_response(&body, status),
+        };
+        let id = container_cf::DirectOpIdentity {
+            session_id,
+            expected_generation: &forward.expected_generation,
+            expected_workspace_id: &forward.expected_workspace_id,
+        };
+        map_direct_op_response(container_cf::probe_repo(&self.env, forward.body, id).await)
+    }
+
     async fn compute_exec_ws(
         &self,
         session_id: &str,
@@ -798,6 +941,12 @@ impl NachoSessionDo {
                 }
                 crate::compute_ops::ComputeRoute::ChangesPublished(sid) => {
                     self.compute_mark_published(sid, req).await
+                }
+                crate::compute_ops::ComputeRoute::HydrateRepo(sid) => {
+                    self.compute_hydrate_repo(sid, req).await
+                }
+                crate::compute_ops::ComputeRoute::HydrateProbe(sid) => {
+                    self.compute_hydrate_probe(sid, req).await
                 }
                 crate::compute_ops::ComputeRoute::UnpinSession(sid) => {
                     self.compute_unpin_session(sid).await

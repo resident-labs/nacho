@@ -79,6 +79,8 @@ pub enum ComputeRoute<'a> {
     ExportFile(&'a str),
     ChangesExport(&'a str),
     ChangesPublished(&'a str),
+    HydrateRepo(&'a str),
+    HydrateProbe(&'a str),
     UnpinSession(&'a str),
     Method(&'a str, &'a str),
     NotFound,
@@ -95,6 +97,8 @@ pub fn classify_compute_route<'a>(method: &str, path: &'a str) -> Option<Compute
         ("POST", "export") => Some(ComputeRoute::ExportFile(session_id)),
         ("POST", "changes/export") => Some(ComputeRoute::ChangesExport(session_id)),
         ("POST", "changes/published") => Some(ComputeRoute::ChangesPublished(session_id)),
+        ("POST", "hydrate/repo") => Some(ComputeRoute::HydrateRepo(session_id)),
+        ("POST", "hydrate/probe") => Some(ComputeRoute::HydrateProbe(session_id)),
         ("POST", "unpin_session") => Some(ComputeRoute::UnpinSession(session_id)),
         _ if tail.contains('/') => Some(ComputeRoute::NotFound),
         _ => Some(ComputeRoute::Method(session_id, tail)),
@@ -133,6 +137,12 @@ pub struct ValidatedChangesForward {
     pub body: String,
 }
 
+pub const MAX_PROBE_BODY_BYTES: usize = 16 * 1024;
+
+fn is_printable_ascii(raw: &str) -> bool {
+    raw.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
 fn is_hex_oid(raw: &str) -> bool {
     raw.len() == 40 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -150,9 +160,13 @@ fn invalid_input_err(message: impl Into<String>) -> (u16, Value) {
 fn validate_identity_pair(gen_raw: &str, ws_raw: &str) -> Result<(String, String), (u16, Value)> {
     let gen_id = gen_raw.trim();
     let ws_id = ws_raw.trim();
-    if gen_id.is_empty() || ws_id.is_empty() {
+    if gen_id.is_empty()
+        || ws_id.is_empty()
+        || !is_printable_ascii(gen_id)
+        || !is_printable_ascii(ws_id)
+    {
         return Err(invalid_input_err(
-            "expected_generation and expected_workspace_id are required",
+            "expected_generation and expected_workspace_id must be non-empty printable ASCII",
         ));
     }
     Ok((gen_id.to_owned(), ws_id.to_owned()))
@@ -166,6 +180,24 @@ fn validate_oid_field(raw: &str, field: &str) -> Result<String, (u16, Value)> {
         )));
     }
     Ok(trimmed.to_ascii_lowercase())
+}
+
+fn encode_forward<T: Serialize>(
+    expected_generation: String,
+    expected_workspace_id: String,
+    payload: &T,
+) -> Result<ValidatedChangesForward, (u16, Value)> {
+    let body = serde_json::to_string(payload).map_err(|_| {
+        (
+            500,
+            json!({ "error": "serialize_failed", "message": "failed to encode request" }),
+        )
+    })?;
+    Ok(ValidatedChangesForward {
+        expected_generation,
+        expected_workspace_id,
+        body,
+    })
 }
 
 pub fn parse_export_changes_forward(raw: &str) -> Result<ValidatedChangesForward, (u16, Value)> {
@@ -188,17 +220,172 @@ pub fn parse_export_changes_forward(raw: &str) -> Result<ValidatedChangesForward
         max_file_bytes: req.max_file_bytes,
         max_total_bytes: req.max_total_bytes,
     };
-    let body = serde_json::to_string(&forward).map_err(|_| {
-        (
-            500,
-            json!({ "error": "serialize_failed", "message": "failed to encode request" }),
-        )
-    })?;
-    Ok(ValidatedChangesForward {
+    encode_forward(expected_generation, expected_workspace_id, &forward)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorkerHydrateProbeReq {
+    repo_subpath: String,
+    expected_base_tree_sha: String,
+    expected_generation: String,
+    expected_workspace_id: String,
+}
+
+pub struct HydrateRepoHeaderInputs<'a> {
+    pub content_type: Option<&'a str>,
+    pub expected_generation: Option<&'a str>,
+    pub expected_workspace_id: Option<&'a str>,
+    pub repo_subpath: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub base_commit: Option<&'a str>,
+    pub expected_tree_sha: Option<&'a str>,
+    pub git_user_name: Option<&'a str>,
+    pub git_user_email: Option<&'a str>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ValidatedHydrateRepoHeaders {
+    pub content_type: String,
+    pub expected_generation: String,
+    pub expected_workspace_id: String,
+    pub repo_subpath: String,
+    pub branch: String,
+    pub base_commit: String,
+    pub expected_tree_sha: String,
+    pub git_user_name: Option<String>,
+    pub git_user_email: Option<String>,
+}
+
+fn validate_repo_subpath(raw: &str) -> Result<String, (u16, Value)> {
+    if raw.is_empty()
+        || raw.len() > 4096
+        || !is_printable_ascii(raw)
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.contains('\\')
+    {
+        return Err(invalid_input_err(
+            "repo_subpath must be a clean ASCII workspace-relative path",
+        ));
+    }
+    let mut segs = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg == ".git" {
+            return Err(invalid_input_err(
+                "repo_subpath must not contain empty, '.', '..', or '.git' segments",
+            ));
+        }
+        segs.push(seg);
+    }
+    Ok(segs.join("/"))
+}
+
+fn validate_branch_name(raw: &str) -> Result<String, (u16, Value)> {
+    let invalid_char = |ch: char| {
+        ch.is_control()
+            || matches!(
+                ch,
+                ' ' | '~' | '^' | ':' | '?' | '*' | '[' | '\\' | '\x7f'
+            )
+    };
+    if raw.is_empty()
+        || raw.len() > 255
+        || !is_printable_ascii(raw)
+        || raw.trim() != raw
+        || raw == "HEAD"
+        || raw == "@"
+        || raw.starts_with('/')
+        || raw.ends_with('/')
+        || raw.starts_with('.')
+        || raw.ends_with('.')
+        || raw.contains("..")
+        || raw.contains("//")
+        || raw.contains("@{")
+        || raw.chars().any(invalid_char)
+        || raw
+            .split('/')
+            .any(|seg| seg.is_empty() || seg.starts_with('.') || seg.ends_with(".lock"))
+    {
+        return Err(invalid_input_err(
+            "branch must be a valid ASCII local Git branch name",
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+fn validate_optional_git_identity(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, (u16, Value)> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if val.len() > 256 || !is_printable_ascii(val) {
+        return Err(invalid_input_err(format!("{field} header is invalid")));
+    }
+    Ok(Some(val.to_owned()))
+}
+
+pub fn validate_hydrate_repo_headers(
+    inputs: &HydrateRepoHeaderInputs<'_>,
+) -> Result<ValidatedHydrateRepoHeaders, (u16, Value)> {
+    let media = inputs
+        .content_type
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if !media.eq_ignore_ascii_case("application/gzip")
+        && !media.eq_ignore_ascii_case("application/octet-stream")
+    {
+        return Err(invalid_input_err(
+            "content-type must be application/gzip or application/octet-stream",
+        ));
+    }
+    let (expected_generation, expected_workspace_id) = validate_identity_pair(
+        inputs.expected_generation.unwrap_or(""),
+        inputs.expected_workspace_id.unwrap_or(""),
+    )?;
+    let repo_subpath = validate_repo_subpath(inputs.repo_subpath.unwrap_or("").trim())?;
+    let branch = validate_branch_name(inputs.branch.unwrap_or("").trim())?;
+    let base_commit = validate_oid_field(inputs.base_commit.unwrap_or(""), "x-nacho-base-commit")?;
+    let expected_tree_sha = validate_oid_field(
+        inputs.expected_tree_sha.unwrap_or(""),
+        "x-nacho-expected-tree-sha",
+    )?;
+    let git_user_name =
+        validate_optional_git_identity(inputs.git_user_name, "x-nacho-git-user-name")?;
+    let git_user_email =
+        validate_optional_git_identity(inputs.git_user_email, "x-nacho-git-user-email")?;
+    Ok(ValidatedHydrateRepoHeaders {
+        content_type: media.to_ascii_lowercase(),
         expected_generation,
         expected_workspace_id,
-        body,
+        repo_subpath,
+        branch,
+        base_commit,
+        expected_tree_sha,
+        git_user_name,
+        git_user_email,
     })
+}
+
+pub fn parse_hydrate_probe_forward(raw: &str) -> Result<ValidatedChangesForward, (u16, Value)> {
+    let req: WorkerHydrateProbeReq = serde_json::from_str(raw)
+        .map_err(|err| invalid_input_err(format!("invalid hydrate probe request: {err}")))?;
+    let (expected_generation, expected_workspace_id) =
+        validate_identity_pair(&req.expected_generation, &req.expected_workspace_id)?;
+    let repo_subpath = validate_repo_subpath(req.repo_subpath.trim())?;
+    let expected_base_tree_sha =
+        validate_oid_field(&req.expected_base_tree_sha, "expected_base_tree_sha")?;
+    let forward = WorkerHydrateProbeReq {
+        repo_subpath,
+        expected_base_tree_sha,
+        expected_generation: expected_generation.clone(),
+        expected_workspace_id: expected_workspace_id.clone(),
+    };
+    encode_forward(expected_generation, expected_workspace_id, &forward)
 }
 
 pub fn parse_mark_published_forward(raw: &str) -> Result<ValidatedChangesForward, (u16, Value)> {
@@ -213,17 +400,7 @@ pub fn parse_mark_published_forward(raw: &str) -> Result<ValidatedChangesForward
         expected_generation: expected_generation.clone(),
         expected_workspace_id: expected_workspace_id.clone(),
     };
-    let body = serde_json::to_string(&forward).map_err(|_| {
-        (
-            500,
-            json!({ "error": "serialize_failed", "message": "failed to encode request" }),
-        )
-    })?;
-    Ok(ValidatedChangesForward {
-        expected_generation,
-        expected_workspace_id,
-        body,
-    })
+    encode_forward(expected_generation, expected_workspace_id, &forward)
 }
 
 pub fn should_hydrate_on_ensure(
@@ -1293,6 +1470,73 @@ mod tests {
         assert_eq!(
             parsed_pub["snapshot_tree_sha"],
             json!("cccccccccccccccccccccccccccccccccccccccc")
+        );
+    }
+
+    #[test]
+    fn worker_hydrate_repo_and_probe_routes_and_validation() {
+        assert_eq!(
+            classify_compute_route("POST", "/compute/sessions/s1/hydrate/repo"),
+            Some(ComputeRoute::HydrateRepo("s1"))
+        );
+        assert_eq!(
+            classify_compute_route("POST", "/compute/sessions/s1/hydrate/probe"),
+            Some(ComputeRoute::HydrateProbe("s1"))
+        );
+        assert_eq!(
+            classify_compute_route("GET", "/compute/sessions/s1/hydrate/repo"),
+            Some(ComputeRoute::NotFound)
+        );
+
+        let valid = validate_hydrate_repo_headers(&HydrateRepoHeaderInputs {
+            content_type: Some("application/gzip"),
+            expected_generation: Some("boot-1"),
+            expected_workspace_id: Some("ws-1"),
+            repo_subpath: Some("owner/repo"),
+            branch: Some("feat/test"),
+            base_commit: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            expected_tree_sha: Some("BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+            git_user_name: Some("Alice"),
+            git_user_email: Some("alice@example.com"),
+        })
+        .unwrap();
+        assert_eq!(valid.repo_subpath, "owner/repo");
+        assert_eq!(valid.base_commit, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(
+            valid.expected_tree_sha,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+
+        let bad_branch = validate_hydrate_repo_headers(&HydrateRepoHeaderInputs {
+            content_type: Some("application/gzip"),
+            expected_generation: Some("boot-1"),
+            expected_workspace_id: Some("ws-1"),
+            repo_subpath: Some("owner/repo"),
+            branch: Some("../bad"),
+            base_commit: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            expected_tree_sha: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            git_user_name: None,
+            git_user_email: None,
+        })
+        .unwrap_err();
+        assert_eq!(bad_branch.0, 400);
+
+        let probe_ok = parse_hydrate_probe_forward(
+            &json!({
+                "session_id": "ignored",
+                "repo_subpath": "owner/repo",
+                "expected_base_tree_sha": "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+                "expected_generation": "boot-1",
+                "expected_workspace_id": "ws-1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let probe_json: Value = serde_json::from_str(&probe_ok.body).unwrap();
+        assert!(probe_json.get("session_id").is_none());
+        assert_eq!(
+            probe_json["expected_base_tree_sha"],
+            json!("dddddddddddddddddddddddddddddddddddddddd")
         );
     }
 }

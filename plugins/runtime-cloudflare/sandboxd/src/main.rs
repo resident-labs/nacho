@@ -5,8 +5,10 @@ mod export;
 mod export_changes;
 mod files;
 mod hydrate;
+mod hydrate_repo;
 mod state;
 mod storage;
+mod tar_unpack;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -58,6 +60,11 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/hydrate", post(hydrate::hydrate))
+        .route(
+            "/hydrate/repo",
+            post(hydrate_repo::hydrate_repo).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/hydrate/probe", post(hydrate_repo::probe_repo))
         .route("/sync", post(hydrate::sync))
         .route("/reset", post(hydrate::reset))
         .route("/exec", post(exec::exec_sync))

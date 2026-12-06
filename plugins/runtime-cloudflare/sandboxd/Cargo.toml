@@ -9,10 +9,13 @@ description = "Container-side execution and workspace sync daemon for Nacho remo
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 bytes = "1"
+flate2 = "1"
 futures-util = "0.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 zstd = "0.14"
@@ -21,7 +24,6 @@ zstd = "0.14"
 libc = "0.2"
 
 [dev-dependencies]
-tempfile = "3"
 tokio-tungstenite = "0.29"
 tower = { version = "0.5", features = ["util"] }
 

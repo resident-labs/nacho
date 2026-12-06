@@ -1131,7 +1131,7 @@ export function createSandboxContainer(BaseClass) {
       return container;
     }
 
-    async handleDirectJsonPost(request, targetPath) {
+    async handleDirectPost(request, targetPath, buildProxied) {
       if (this.admissionClosed || this.sleepPromise || this.clearPromise || this.wakePromise) {
         return directOpErrorResponse(
           409,
@@ -1154,12 +1154,7 @@ export function createSandboxContainer(BaseClass) {
       try {
         const container = await this.verifyAwakeAdmittedForDirectOp();
         const port = container.getTcpPort(SANDBOX_PORT);
-        const body = await request.text();
-        const proxied = new Request(`http://sandbox.internal${targetPath}`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body,
-        });
+        const proxied = await buildProxied(`http://sandbox.internal${targetPath}`);
         ticker = setInterval(() => {
           void this.renewTimeout(container);
         }, RENEW_INTERVAL_MS);
@@ -1200,8 +1195,51 @@ export function createSandboxContainer(BaseClass) {
       }
     }
 
+    async handleDirectJsonPost(request, targetPath) {
+      return await this.handleDirectPost(request, targetPath, async (url) => {
+        const body = await request.text();
+        return new Request(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body,
+        });
+      });
+    }
+
     async handleFileExport(request) {
       return await this.handleDirectJsonPost(request, "/files/export");
+    }
+
+    async handleHydrateRepo(request) {
+      return await this.handleDirectPost(request, "/hydrate/repo", async (url) => {
+        const forwardHeaders = new Headers();
+        const allowed = [
+          "content-type",
+          "x-nacho-expected-generation",
+          "x-nacho-expected-workspace-id",
+          "x-nacho-repo-subpath",
+          "x-nacho-branch",
+          "x-nacho-base-commit",
+          "x-nacho-expected-tree-sha",
+          "x-nacho-git-user-name",
+          "x-nacho-git-user-email",
+        ];
+        for (const name of allowed) {
+          const val = request.headers.get(name);
+          if (val !== null) {
+            forwardHeaders.set(name, val);
+          }
+        }
+        const init = {
+          method: "POST",
+          headers: forwardHeaders,
+        };
+        if (request.body) {
+          init.body = request.body;
+          init.duplex = "half";
+        }
+        return new Request(url, init);
+      });
     }
 
     async handleExecWs(request) {
@@ -1477,6 +1515,12 @@ export function createSandboxContainer(BaseClass) {
       }
       if (url.pathname === "/__sandbox/changes/published") {
         return await this.handleDirectJsonPost(request, "/changes/published");
+      }
+      if (url.pathname === "/__sandbox/hydrate/repo") {
+        return await this.handleHydrateRepo(request);
+      }
+      if (url.pathname === "/__sandbox/hydrate/probe") {
+        return await this.handleDirectJsonPost(request, "/hydrate/probe");
       }
       if (url.pathname === "/exec/ws") {
         return await this.handleExecWs(request);
