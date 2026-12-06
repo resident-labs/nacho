@@ -253,7 +253,8 @@ fn commit_files_def() -> ToolDef {
                     }
                 },
                 "deleted_paths": {"type": "array", "items": {"type": "string"}},
-                "create_branch": {"type": "boolean"}
+                "create_branch": {"type": "boolean"},
+                "expected_tree_sha": {"type": "string"}
             },
             "required": ["owner", "repo", "branch", "parent_sha", "message"]
         }),
