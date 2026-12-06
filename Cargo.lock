@@ -2356,6 +2356,7 @@ dependencies = [
  "nacho-sdk",
  "serde",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]

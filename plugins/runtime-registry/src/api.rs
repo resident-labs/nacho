@@ -86,6 +86,9 @@ async fn list<H: Host>(host: &H) -> Result<Value, HostError> {
 }
 
 async fn set_default<H: Host>(host: &H, request: SetDefaultRuntimeReq) -> Result<Value, HostError> {
+    if !host.runtime_allowed(&request.runtime_id) {
+        return Err(runtime_not_allowed(&request.runtime_id));
+    }
     store::put(host, NAMESPACE, DEFAULT_KEY, &request.runtime_id).await?;
     emit_updated(host).await?;
     Ok(Value::Null)
@@ -110,6 +113,9 @@ async fn set_thread_runtime<H: Host>(
     host: &H,
     request: SetThreadRuntimeReq,
 ) -> Result<Value, HostError> {
+    if !host.runtime_allowed(&request.runtime_id) {
+        return Err(runtime_not_allowed(&request.runtime_id));
+    }
     let (runtimes, default_id) = snapshot(host).await?;
     let previous: Option<String> = store::get(host, THREADS_NAMESPACE, &request.session_id).await?;
     let from_runtime_id = previous.as_deref().unwrap_or(default_id.as_str());
@@ -166,6 +172,17 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
 }
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
+    if let Some(assigned) =
+        store::get::<_, String>(host, THREADS_NAMESPACE, &request.session_id).await?
+        && let Ok(target) = resolve_exact_active_target(host, &assigned, "runtime_unavailable").await
+    {
+        return match forward(host, &target.service, "cancel_turn", &request).await {
+            Err(error) if error.code == "unknown_method" => {
+                forward(host, services::LOOP, "cancel_turn", &request).await
+            }
+            other => other,
+        };
+    }
     forward_turn_call(host, &request.session_id, "cancel_turn", &request).await
 }
 
@@ -229,6 +246,9 @@ async fn resolve_strict_target<H: Host>(
     session_id: &str,
     expected_runtime_id: &str,
 ) -> Result<RuntimeTarget, HostError> {
+    if !host.runtime_allowed(expected_runtime_id) {
+        return Err(runtime_not_allowed(expected_runtime_id));
+    }
     let assigned: Option<String> = store::get(host, THREADS_NAMESPACE, session_id).await?;
     if assigned.as_deref() != Some(expected_runtime_id) {
         return Err(HostError::new(
@@ -423,6 +443,13 @@ async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
         json!({ "kind": "runtimes", "plugin_id": ID }),
     )
     .await
+}
+
+fn runtime_not_allowed(runtime_id: &str) -> HostError {
+    HostError::new(
+        "runtime_not_allowed",
+        format!("runtime {runtime_id} is not allowed by runtime-registry policy"),
+    )
 }
 
 fn unknown(service: &str, method: &str) -> HostError {
