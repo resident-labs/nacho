@@ -19,6 +19,7 @@ pub enum ComputeCapability {
     WorkspaceFiles,
     Shell,
     CodeExec,
+    CodeExecJs,
     Hydrate,
     Changes,
     Sleep,

@@ -468,6 +468,7 @@ pub fn provider_capabilities(has_container: bool) -> Vec<ComputeCapability> {
         ComputeCapability::WorkspaceFiles,
         ComputeCapability::Shell,
         ComputeCapability::CodeExec,
+        ComputeCapability::CodeExecJs,
         ComputeCapability::Hydrate,
         ComputeCapability::Changes,
     ];
@@ -483,6 +484,7 @@ pub fn provider_container_capabilities(has_container: bool) -> Option<Vec<Comput
         Some(vec![
             ComputeCapability::WorkspaceFiles,
             ComputeCapability::Shell,
+            ComputeCapability::CodeExec,
             ComputeCapability::Hydrate,
             ComputeCapability::Changes,
             ComputeCapability::ExecStream,
@@ -540,7 +542,8 @@ where
             tier: ComputeTier::Container,
             generation: Some(generation.to_owned()),
             workspace_id: Some(workspace_id.to_owned()),
-            capabilities: provider_capabilities(true),
+            capabilities: provider_container_capabilities(true)
+                .unwrap_or_else(|| provider_capabilities(true)),
             detail: None,
         });
     }

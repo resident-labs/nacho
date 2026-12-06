@@ -401,6 +401,7 @@ struct FakeSandboxBackend {
     promote_error_once: Arc<Mutex<Option<String>>>,
     isolate_js_gate: Arc<Mutex<Option<futures_channel::oneshot::Receiver<()>>>>,
     isolate_js_writes: Arc<Mutex<BTreeMap<String, String>>>,
+    no_container_binding: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SandboxBackend for FakeSandboxBackend {
@@ -487,8 +488,13 @@ impl SandboxBackend for FakeSandboxBackend {
         })
     }
 
+    fn has_container_binding(&self) -> bool {
+        !self.no_container_binding.load(Ordering::SeqCst)
+    }
+
     fn is_container_available<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, bool> {
-        Box::pin(async { true })
+        let available = self.has_container_binding();
+        Box::pin(async move { available })
     }
 
     fn exec_container<'a>(
@@ -1451,5 +1457,98 @@ fn code_exec_js_with_container_backend_refused_at_registry_admission_before_prom
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
             WorkspaceOwner::Vfs
         );
+
+        let bash_res: InvokeToolRes = kernel
+            .call_service(
+                services::TOOLS,
+                "invoke",
+                Payload::json(&InvokeToolReq {
+                    session_id: sid.to_owned(),
+                    tool_name: "code_exec".to_owned(),
+                    arguments: json!({
+                        "code": "echo ok",
+                        "language": "bash",
+                        "backend": "container",
+                        "description": "run bash in container"
+                    }),
+                    parent_call_id: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert!(bash_res.ok);
+        assert!(bash_res.output.contains("container-shell-ok"));
+        assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Container
+        );
+    });
+}
+
+#[test]
+fn isolate_only_backend_refuses_container_promotion_without_freezing_vfs() {
+    run(async {
+        let (kernel, _storage, backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        backend.no_container_binding.store(true, Ordering::SeqCst);
+        let sid = "sess-isolate-only-refuse";
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "prep.txt".to_owned(),
+                    content: "still-readable".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let err = kernel
+            .call_service(
+                services::CODEMODE,
+                "run",
+                Payload::json(&CodeModeRunReq {
+                    session_id: sid.to_owned(),
+                    code: "echo ok".to_owned(),
+                    language: "bash".to_owned(),
+                    backend: ExecBackendHint::Container,
+                    timeout_ms: None,
+                    cwd: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, KernelError::Plugin { ref code, .. } if code == "compute_unavailable")
+        );
+        assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs
+        );
+
+        let read_res: ReadFileRes = kernel
+            .call_service(
+                services::WORKSPACE,
+                "read_file",
+                Payload::json(&ReadFileReq {
+                    session_id: sid.to_owned(),
+                    path: "prep.txt".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert_eq!(read_res.content.as_deref(), Some("still-readable"));
     });
 }

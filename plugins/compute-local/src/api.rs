@@ -104,6 +104,7 @@ async fn capabilities<H: Host>(_host: &H) -> Vec<ComputeCapability> {
         ComputeCapability::WorkspaceFiles,
         ComputeCapability::Shell,
         ComputeCapability::CodeExec,
+        ComputeCapability::CodeExecJs,
     ]
 }
 

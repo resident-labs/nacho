@@ -442,6 +442,18 @@ fn invoke_supplies_required_capabilities_and_container_min_tier() {
     assert_eq!(code_sent.min_tier, None);
     assert_eq!(
         code_sent.required_capabilities,
+        vec![ComputeCapability::CodeExec, ComputeCapability::CodeExecJs]
+    );
+
+    let _ = invoke(
+        &host,
+        "code_exec",
+        json!({ "code": "echo ok", "language": "bash", "backend": "container" }),
+    );
+    let bash_sent = host.last_invoke().unwrap();
+    assert_eq!(bash_sent.min_tier, Some(ComputeTier::Container));
+    assert_eq!(
+        bash_sent.required_capabilities,
         vec![ComputeCapability::CodeExec]
     );
 }

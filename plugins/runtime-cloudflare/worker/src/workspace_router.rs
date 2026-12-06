@@ -63,6 +63,8 @@ pub trait SandboxBackend: Send + Sync + 'static {
         hydration: Option<RepoHydration>,
     ) -> BoxFuture<'a, Result<(), KernelError>>;
 
+    fn has_container_binding(&self) -> bool;
+
     fn is_container_available<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, bool>;
 
     fn exec_container<'a>(
@@ -133,6 +135,10 @@ impl<B: SandboxBackend> SandboxBackend for Arc<B> {
         hydration: Option<RepoHydration>,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         (**self).promote_checkout(session_id, files, hydration)
+    }
+
+    fn has_container_binding(&self) -> bool {
+        (**self).has_container_binding()
     }
 
     fn is_container_available<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, bool> {
@@ -213,6 +219,12 @@ impl<B: SandboxBackend> CfSandboxPlugin<B> {
     }
 
     async fn promote(&self, ctx: &Context, session_id: &str) -> Result<(), KernelError> {
+        if !self.backend.has_container_binding() {
+            return Err(KernelError::plugin(
+                "compute_unavailable",
+                "Cloudflare container binding is not configured",
+            ));
+        }
         match compute_ops::workspace_owner(ctx, session_id).await? {
             WorkspaceOwner::Container => return Ok(()),
             WorkspaceOwner::Promoting { since } if !compute_ops::is_promotion_stale(since) => {

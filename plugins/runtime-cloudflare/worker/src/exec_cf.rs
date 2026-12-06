@@ -364,6 +364,10 @@ impl SandboxBackend for CfSandboxBackend {
         })
     }
 
+    fn has_container_binding(&self) -> bool {
+        container_cf::has_container_binding(&self.env)
+    }
+
     fn is_container_available<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, bool> {
         Box::pin(is_available(&self.env, session_id))
     }

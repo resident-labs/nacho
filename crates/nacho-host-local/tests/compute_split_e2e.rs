@@ -126,6 +126,7 @@ fn remote_compute_caps() -> Vec<ComputeCapability> {
         ComputeCapability::WorkspaceFiles,
         ComputeCapability::Shell,
         ComputeCapability::CodeExec,
+        ComputeCapability::CodeExecJs,
     ]
 }
 

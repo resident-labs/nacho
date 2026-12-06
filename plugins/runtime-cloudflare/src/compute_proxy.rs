@@ -173,6 +173,7 @@ fn cloudflare_provider(config: &CloudflareConfig, container_supported: bool) -> 
         ComputeCapability::WorkspaceFiles,
         ComputeCapability::Shell,
         ComputeCapability::CodeExec,
+        ComputeCapability::CodeExecJs,
         ComputeCapability::Hydrate,
         ComputeCapability::Changes,
     ];
@@ -184,6 +185,7 @@ fn cloudflare_provider(config: &CloudflareConfig, container_supported: bool) -> 
             Some(vec![
                 ComputeCapability::WorkspaceFiles,
                 ComputeCapability::Shell,
+                ComputeCapability::CodeExec,
                 ComputeCapability::Hydrate,
                 ComputeCapability::Changes,
                 ComputeCapability::ExecStream,

@@ -198,6 +198,7 @@ fn mount_registers_and_unmount_unregisters() {
             ComputeCapability::WorkspaceFiles,
             ComputeCapability::Shell,
             ComputeCapability::CodeExec,
+            ComputeCapability::CodeExecJs,
         ]
     );
 
@@ -220,6 +221,7 @@ fn registers_priority_100_and_all_builtin_capabilities_regardless_of_mount_order
             ComputeCapability::WorkspaceFiles,
             ComputeCapability::Shell,
             ComputeCapability::CodeExec,
+            ComputeCapability::CodeExecJs,
         ]
     );
 }
