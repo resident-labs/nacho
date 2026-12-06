@@ -54,7 +54,7 @@ pub trait SandboxBackend: Send + Sync + 'static {
     fn file_sizes<'a>(
         &'a self,
         session_id: &'a str,
-    ) -> BoxFuture<'a, Result<BTreeMap<String, usize>, KernelError>>;
+    ) -> BoxFuture<'a, Result<BTreeMap<String, u64>, KernelError>>;
 
     fn snapshot<'a>(
         &'a self,
@@ -129,7 +129,7 @@ impl<B: SandboxBackend> SandboxBackend for Arc<B> {
     fn file_sizes<'a>(
         &'a self,
         session_id: &'a str,
-    ) -> BoxFuture<'a, Result<BTreeMap<String, usize>, KernelError>> {
+    ) -> BoxFuture<'a, Result<BTreeMap<String, u64>, KernelError>> {
         (**self).file_sizes(session_id)
     }
 

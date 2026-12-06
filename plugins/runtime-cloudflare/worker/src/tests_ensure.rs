@@ -461,7 +461,7 @@ impl SandboxBackend for FakeSandboxBackend {
     fn file_sizes<'a>(
         &'a self,
         _session_id: &'a str,
-    ) -> BoxFuture<'a, Result<BTreeMap<String, usize>, KernelError>> {
+    ) -> BoxFuture<'a, Result<BTreeMap<String, u64>, KernelError>> {
         Box::pin(async move {
             self.file_sizes_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self
@@ -469,7 +469,7 @@ impl SandboxBackend for FakeSandboxBackend {
                 .lock()
                 .unwrap()
                 .iter()
-                .map(|(k, v)| (k.clone(), v.len()))
+                .map(|(k, v)| (k.clone(), v.len() as u64))
                 .collect())
         })
     }

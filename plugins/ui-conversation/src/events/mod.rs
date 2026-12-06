@@ -41,7 +41,7 @@ pub(super) struct ToolResult {
     files_modified: Vec<String>,
 }
 
-pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, usize>) -> Vec<UiNode> {
+pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, u64>) -> Vec<UiNode> {
     let results = collect_results(events);
     let mut seen_calls = std::collections::HashSet::<String>::new();
     let mut nodes: Vec<UiNode> = Vec::new();
@@ -509,7 +509,7 @@ fn is_model_config_error(message: &str) -> bool {
         || lower.contains("429")
 }
 
-fn changed_files(files: &BTreeMap<String, usize>) -> UiNode {
+fn changed_files(files: &BTreeMap<String, u64>) -> UiNode {
     let rows = files
         .iter()
         .map(|(path, len)| file_row(path, *len))
@@ -527,7 +527,7 @@ fn changed_files(files: &BTreeMap<String, usize>) -> UiNode {
     }
 }
 
-fn file_row(path: &str, len: usize) -> UiNode {
+fn file_row(path: &str, len: u64) -> UiNode {
     let view = Action::new(&format!("view-{path}"), SERVICE, "open_file")
         .icon("file-code")
         .label("View diff")

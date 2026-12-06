@@ -731,6 +731,58 @@ async fn snapshot_returns_413_when_file_or_total_exceeds_limits() {
     assert_eq!(res_total["code"], json!("snapshot_too_large"));
 }
 
+#[test]
+fn bounded_walker_rejects_tiny_files_hitting_entry_or_path_budgets() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let ws = dir.path();
+    for idx in 0..5 {
+        std::fs::write(ws.join(format!("f{idx}.txt")), "").unwrap_or_else(|_| unreachable!());
+    }
+
+    let entry_limit = crate::files::WalkLimits {
+        max_entries: 4,
+        max_path_bytes: 1024,
+    };
+    assert!(matches!(
+        crate::files::collect_file_sizes_bounded(ws, entry_limit),
+        Err(ref msg) if msg.contains("entry limit")
+    ));
+    assert!(matches!(
+        crate::files::collect_snapshot_bounded(ws, entry_limit, 1024, 4096),
+        Err(ref msg) if msg.contains("entry limit")
+    ));
+
+    let path_limit = crate::files::WalkLimits {
+        max_entries: 100,
+        max_path_bytes: 20,
+    };
+    assert!(matches!(
+        crate::files::collect_file_sizes_bounded(ws, path_limit),
+        Err(ref msg) if msg.contains("path metadata")
+    ));
+    assert!(matches!(
+        crate::files::collect_snapshot_bounded(ws, path_limit, 1024, 4096),
+        Err(ref msg) if msg.contains("path metadata")
+    ));
+}
+
+#[test]
+fn read_file_bounded_rejects_oversized_file_without_reading_past_limit() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let big_file = dir.path().join("f0.txt");
+    std::fs::write(&big_file, "a".repeat(256)).unwrap_or_else(|_| unreachable!());
+    assert!(matches!(
+        crate::files::read_file_bounded(&big_file, 64, "f0.txt"),
+        Err(ref msg) if msg.contains("exceeds 64 byte limit")
+    ));
+    assert_eq!(
+        crate::files::read_file_bounded(&big_file, 256, "f0.txt")
+            .unwrap_or(None)
+            .map(|b| b.len()),
+        Some(256)
+    );
+}
+
 #[path = "tests_export.rs"]
 mod tests_export;
 
