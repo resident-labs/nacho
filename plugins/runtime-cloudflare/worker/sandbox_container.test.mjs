@@ -1239,30 +1239,49 @@ test("changes export and published direct-op routes enforce admission, headers, 
   assert.equal(seen[1].auth, null);
 });
 
-test("container readiness timeout uses 45s bound and reports sandbox_start_timeout", async () => {
-  assert.equal(READY_TIMEOUT_MS, 45_000);
+test("container readiness timeout aborts hanging health probe within remaining budget and reports sandbox_start_timeout", async () => {
+  assert.equal(READY_TIMEOUT_MS, 20_000);
   const h = createHarness();
-  h.container.state.healthStatus = 503;
-
-  const origNow = Date.now;
-  let now = 1_000_000;
-  let calls = 0;
-  Date.now = () => {
-    calls += 1;
-    if (calls >= 3) {
-      now += READY_TIMEOUT_MS + 1;
-    }
-    return now;
+  let abortedSignals = 0;
+  const origGetTcpPort = h.container.getTcpPort.bind(h.container);
+  h.container.getTcpPort = () => {
+    const port = origGetTcpPort();
+    return {
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/health") {
+          return new Promise((_resolve, reject) => {
+            if (req.signal) {
+              req.signal.addEventListener("abort", () => {
+                abortedSignals += 1;
+                reject(new Error("aborted"));
+              });
+            }
+          });
+        }
+        return port.fetch(req);
+      },
+    };
   };
-  try {
-    const resp = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo hi" } }));
-    assert.equal(resp.status, 503);
-    const body = await resp.json();
-    assert.equal(body.code, "sandbox_start_timeout");
-    assert.equal(h.container.running, false);
-    const row = h.sqlStorage.exec("SELECT restore_pending FROM workspace_lifecycle WHERE id = 1").toArray()[0];
-    assert.equal(row.restore_pending, 0);
-  } finally {
-    Date.now = origNow;
-  }
+
+  const startedAt = Date.now();
+  await assert.rejects(
+    () => h.doInstance.waitUntilReady(h.container, 80, 500),
+    (err) => err?.status === 503 && err?.code === "sandbox_start_timeout",
+  );
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed < 400, `expected timeout near 80ms, got ${elapsed}ms`);
+  assert.ok(abortedSignals >= 1, "expected hanging /health probe to be aborted");
+
+  h.container.getTcpPort = origGetTcpPort;
+  h.container.state.healthStatus = 503;
+  const origWaitUntilReady = h.doInstance.waitUntilReady.bind(h.doInstance);
+  h.doInstance.waitUntilReady = (c) => origWaitUntilReady(c, 50, 25);
+  const resp = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo hi" } }));
+  assert.equal(resp.status, 503);
+  const body = await resp.json();
+  assert.equal(body.code, "sandbox_start_timeout");
+  assert.equal(h.container.running, false);
+  const row = h.sqlStorage.exec("SELECT restore_pending FROM workspace_lifecycle WHERE id = 1").toArray()[0];
+  assert.equal(row.restore_pending, 0);
 });

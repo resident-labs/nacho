@@ -25,7 +25,8 @@ export const MAX_SLEEP_RETRIES = 5;
 export const SLEEP_RETRY_BASE_MS = 30 * 1000;
 export const DEFAULT_FREEZE_LEASE_MS = 60 * 1000;
 const RENEW_INTERVAL_MS = 60 * 1000;
-export const READY_TIMEOUT_MS = 45_000;
+export const READY_TIMEOUT_MS = 20_000;
+const READY_PROBE_TIMEOUT_MS = 3_000;
 const READY_POLL_MS = 150;
 const SESSION_ID_KEY = "session_id";
 const PRE_UPGRADE_RETRY_KEY = "pre_upgrade_sleep_retry";
@@ -278,9 +279,12 @@ export function createSandboxContainer(BaseClass) {
       }
     }
 
-    async fetchHealth(container) {
+    async fetchHealth(container, { signal } = {}) {
       const port = container.getTcpPort(SANDBOX_PORT);
-      const resp = await port.fetch(new Request("http://sandbox.internal/health"));
+      const req = signal
+        ? new Request("http://sandbox.internal/health", { signal })
+        : new Request("http://sandbox.internal/health");
+      const resp = await port.fetch(req);
       if (!resp.ok) {
         throw new Error(`sandboxd /health returned ${resp.status}`);
       }
@@ -442,16 +446,45 @@ export function createSandboxContainer(BaseClass) {
       return cleared;
     }
 
-    async waitUntilReady(container) {
-      const deadline = Date.now() + READY_TIMEOUT_MS;
-      while (Date.now() < deadline) {
+    async waitUntilReady(
+      container,
+      timeoutMs = READY_TIMEOUT_MS,
+      probeTimeoutMs = READY_PROBE_TIMEOUT_MS,
+    ) {
+      const deadline = Date.now() + timeoutMs;
+      while (true) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          break;
+        }
+        const controller = new AbortController();
+        let timer = null;
         try {
-          const health = await this.fetchHealth(container);
+          const probeMs = Math.max(1, Math.min(probeTimeoutMs, remaining));
+          const timeoutPromise = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              controller.abort(new Error("health probe timed out"));
+              reject(new Error("health probe timed out"));
+            }, probeMs);
+          });
+          const health = await Promise.race([
+            this.fetchHealth(container, { signal: controller.signal }),
+            timeoutPromise,
+          ]);
           this.generation = health.generation;
           this.workspaceId = extractWorkspaceId(health);
           return health;
-        } catch (_) {}
-        await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
+        } catch (_) {
+        } finally {
+          if (timer !== null) {
+            clearTimeout(timer);
+          }
+        }
+        const sleepMs = Math.min(READY_POLL_MS, deadline - Date.now());
+        if (sleepMs <= 0) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, sleepMs));
       }
       throw new LifecycleError(
         503,
