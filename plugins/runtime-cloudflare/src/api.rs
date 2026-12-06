@@ -2,8 +2,12 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::accounts::{AccountProvider, AccountStatus, RegisterAccountReq};
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
-use nacho_contracts::compute::{PinState, SessionComputeReq, SessionComputeRes};
+use nacho_contracts::compute::{
+    ComputeSessionReq, ComputeStatus, PinState, RemoteGitDiffReq, SessionComputeReq,
+    SessionComputeRes,
+};
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
+use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use nacho_contracts::runtime::{
     RegisterRuntimeReq, RuntimeAuthPrompt, RuntimeDeployPlan, RuntimeDeploymentInventory,
     RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, UnregisterRuntimeReq,
@@ -135,8 +139,62 @@ async fn dispatch_runtime<H: Host>(
         "run_turn" => run_turn(host, decode(input)?).await,
         "resume" => resume(host, decode(input)?).await,
         "cancel_turn" => cancel::cancel_turn(host, decode(input)?).await,
+        "get_session_compute" => get_session_compute(host, decode(input)?).await,
+        "compute_status" => compute_status(host, decode(input)?).await,
+        "sleep_compute" => sleep_compute(host, decode(input)?).await,
+        "pull_changes" => pull_changes(host, decode(input)?).await,
+        "remote_git_status" => remote_git_status(host, decode(input)?).await,
+        "remote_git_diff" => remote_git_diff(host, decode(input)?).await,
         _ => Err(unknown(SERVICE, method)),
     }
+}
+
+async fn post_do_compute<H, Req, Res>(
+    host: &H,
+    session_id: &str,
+    method: &str,
+    req: &Req,
+) -> Result<Value, HostError>
+where
+    H: Host,
+    Req: Serialize,
+    Res: DeserializeOwned + Serialize,
+{
+    let config = load_config(host).await?;
+    let action = format!("service/{}/{method}", services::COMPUTE);
+    let url = worker_endpoint(&config, session_id, &action);
+    let res: Res = post_json(host, &config, &url, req).await?;
+    encode(&res)
+}
+
+async fn get_session_compute<H: Host>(
+    host: &H,
+    req: SessionComputeReq,
+) -> Result<Value, HostError> {
+    post_do_compute::<_, _, SessionComputeRes>(host, &req.session_id, "get_session_compute", &req)
+        .await
+}
+
+async fn compute_status<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
+    post_do_compute::<_, _, ComputeStatus>(host, &req.session_id, "status", &req).await
+}
+
+async fn sleep_compute<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
+    post_do_compute::<_, _, ComputeStatus>(host, &req.session_id, "sleep", &req).await
+}
+
+async fn pull_changes<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    let res = sync::pull_changes_from_session(host, &config, &req.session_id).await?;
+    encode(&res)
+}
+
+async fn remote_git_status<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
+    post_do_compute::<_, _, GitStatusRes>(host, &req.session_id, "git_status", &req).await
+}
+
+async fn remote_git_diff<H: Host>(host: &H, req: RemoteGitDiffReq) -> Result<Value, HostError> {
+    post_do_compute::<_, _, GitDiffRes>(host, &req.session_id, "git_diff", &req).await
 }
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {
@@ -621,6 +679,15 @@ where
 }
 
 fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
+    if let Ok(parsed) = serde_json::from_str::<Value>(body)
+        && let Some(code) = parsed.get("code").and_then(Value::as_str)
+    {
+        let message = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Cloudflare request failed");
+        return HostError::new(code, message);
+    }
     let snippet: String = body.trim().chars().take(240).collect();
     let msg = if snippet.is_empty() {
         format!("POST {url} returned status {status}")

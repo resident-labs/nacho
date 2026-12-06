@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use futures_util::StreamExt;
 use js_sys::{Array, Function, Promise, Reflect};
 use nacho_contracts::compute::{ComputeState, ComputeStatus};
-use nacho_contracts::exec::ExecResult;
+use nacho_contracts::exec::{ExecResult, RepoHydration};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use wasm_bindgen::{JsCast, JsValue};
@@ -58,7 +58,26 @@ struct SandboxStatusPayload {
     #[serde(default)]
     hydrated: bool,
     #[serde(default)]
+    generation: Option<String>,
+    #[serde(default)]
+    can_sleep: bool,
+    #[serde(default)]
     detail: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct HealthPayload {
+    #[serde(default)]
+    generation: Option<String>,
+    #[serde(default)]
+    hydrated: bool,
+}
+
+pub struct SandboxStatusInfo {
+    pub status: ComputeStatus,
+    pub generation: Option<String>,
+    pub hydrated: bool,
+    pub can_sleep: bool,
 }
 
 pub struct ContainerExecParams<'a> {
@@ -148,20 +167,30 @@ async fn stub_fetch(stub: &Stub, req: Request) -> Result<Response, String> {
         .map_err(|e| e.to_string())
 }
 
-pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
+pub async fn status_info(env: &Env, session_id: &str) -> Result<SandboxStatusInfo, String> {
     let Ok(stub) = container_stub(env, session_id) else {
-        return isolate_only_status(session_id);
+        return Ok(SandboxStatusInfo {
+            status: isolate_only_status(session_id),
+            generation: None,
+            hydrated: false,
+            can_sleep: false,
+        });
     };
-    let Ok(req) = build_request(session_id, Method::Get, "/__sandbox/status", None) else {
-        return sleeping_status(session_id, None);
-    };
-    let Ok(mut resp) = stub_fetch(&stub, req).await else {
-        return sleeping_status(session_id, None);
-    };
-    let Ok(text) = resp.text().await else {
-        return sleeping_status(session_id, None);
-    };
-    let parsed: SandboxStatusPayload = serde_json::from_str(&text).unwrap_or_default();
+    let req = build_request(session_id, Method::Get, "/__sandbox/status", None)?;
+    let mut resp = stub_fetch(&stub, req).await?;
+    if resp.status_code() >= 400 {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "container status failed ({}): {text}",
+            resp.status_code()
+        ));
+    }
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let parsed: SandboxStatusPayload = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    Ok(build_status_info(session_id, parsed))
+}
+
+fn build_status_info(session_id: &str, parsed: SandboxStatusPayload) -> SandboxStatusInfo {
     let state = match parsed.state.as_str() {
         "awake" => ComputeState::Awake,
         "waking" => ComputeState::Waking,
@@ -169,7 +198,10 @@ pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
         _ => ComputeState::Sleeping,
     };
     let awake = matches!(state, ComputeState::Awake | ComputeState::Waking);
-    ComputeStatus {
+    let generation = parsed
+        .generation
+        .filter(|value| !value.trim().is_empty());
+    let status = ComputeStatus {
         session_id: session_id.to_owned(),
         runtime_id: CONTAINER_BACKEND.to_owned(),
         state,
@@ -182,9 +214,31 @@ pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
                 "Scales to zero when idle".to_owned()
             })
         }),
-        can_sleep: awake,
+        can_sleep: awake && parsed.can_sleep,
         can_pull_changes: true,
+    };
+    SandboxStatusInfo {
+        status,
+        generation,
+        hydrated: parsed.hydrated,
+        can_sleep: parsed.can_sleep,
     }
+}
+
+pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
+    status_info(env, session_id)
+        .await
+        .map(|info| info.status)
+        .unwrap_or_else(|_| sleeping_status(session_id, None))
+}
+
+pub async fn is_available(env: &Env, session_id: &str) -> bool {
+    if !has_container_binding(env) {
+        return false;
+    }
+    status_info(env, session_id)
+        .await
+        .is_ok_and(|info| info.status.state != ComputeState::IsolateOnly)
 }
 
 fn isolate_only_status(session_id: &str) -> ComputeStatus {
@@ -221,72 +275,114 @@ pub async fn sleep(env: &Env, session_id: &str) -> Result<ComputeStatus, String>
         "/__sandbox/sleep",
         Some("{}".to_owned()),
     )?;
-    let _ = stub_fetch(&stub, req).await?;
+    let mut resp = stub_fetch(&stub, req).await?;
+    if resp.status_code() >= 400 {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "container sleep failed ({}): {text}",
+            resp.status_code()
+        ));
+    }
     Ok(status(env, session_id).await)
 }
 
 pub async fn fetch_changes(env: &Env, session_id: &str) -> Result<Option<Value>, String> {
-    let current = status(env, session_id).await;
-    if current.state != ComputeState::Awake {
+    let current = status_info(env, session_id).await?;
+    if current.status.state != ComputeState::Awake {
         return Ok(None);
     }
     let stub = container_stub(env, session_id)?;
     let req = build_request(session_id, Method::Get, "/changes", None)?;
     let mut resp = stub_fetch(&stub, req).await?;
+    if resp.status_code() >= 400 {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "container changes failed ({}): {text}",
+            resp.status_code()
+        ));
+    }
     let text = resp.text().await.map_err(|e| e.to_string())?;
     let val: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     Ok(Some(val))
 }
 
-pub async fn ensure_ready(env: &Env, session_id: &str) -> Result<ComputeStatus, String> {
+pub async fn ensure_ready(env: &Env, session_id: &str) -> Result<SandboxStatusInfo, String> {
     let stub = container_stub(env, session_id)?;
     let req = build_request(session_id, Method::Get, "/health", None)?;
     let mut resp = stub_fetch(&stub, req).await?;
     if resp.status_code() >= 400 {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("container health failed ({}): {text}", resp.status_code()));
+        return Err(format!(
+            "container health failed ({}): {text}",
+            resp.status_code()
+        ));
     }
-    Ok(status(env, session_id).await)
+    let text = resp.text().await.unwrap_or_default();
+    let health: HealthPayload = serde_json::from_str(&text).unwrap_or_default();
+    let mut info = status_info(env, session_id).await?;
+    if info.generation.is_none() {
+        info.generation = health.generation.filter(|value| !value.trim().is_empty());
+    }
+    if health.hydrated {
+        info.hydrated = true;
+    }
+    Ok(info)
 }
 
 pub async fn reset(env: &Env, session_id: &str) -> Result<(), String> {
-    if !has_container_binding(env) {
-        return Ok(());
+    let stub = container_stub(env, session_id)?;
+    let reset_req = build_request(session_id, Method::Post, "/reset", Some("{}".to_owned()))?;
+    let mut reset_resp = stub_fetch(&stub, reset_req).await?;
+    if reset_resp.status_code() >= 400 {
+        let text = reset_resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "container reset failed ({}): {text}",
+            reset_resp.status_code()
+        ));
     }
-    let current = status(env, session_id).await;
-    if current.state == ComputeState::Awake {
-        let stub = container_stub(env, session_id)?;
-        let req = build_request(session_id, Method::Post, "/reset", Some("{}".to_owned()))?;
-        let _ = stub_fetch(&stub, req).await?;
+    let destroy_req = build_request(
+        session_id,
+        Method::Post,
+        "/__sandbox/destroy",
+        Some("{}".to_owned()),
+    )?;
+    let mut destroy_resp = stub_fetch(&stub, destroy_req).await?;
+    if destroy_resp.status_code() >= 400 {
+        let text = destroy_resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "container destroy failed ({}): {text}",
+            destroy_resp.status_code()
+        ));
     }
-    let _ = sleep(env, session_id).await?;
     Ok(())
 }
 
-pub async fn import_workspace(
+pub async fn hydrate(
     env: &Env,
     session_id: &str,
+    hydration: Option<&RepoHydration>,
     files: &BTreeMap<String, String>,
     deleted_files: &[String],
 ) -> Result<(), String> {
-    let current = status(env, session_id).await;
-    let already_hydrated = current.state == ComputeState::Awake
-        && current
-            .detail
-            .as_deref()
-            .is_some_and(|d| d.contains("hydrated") || d.contains("Hydrated"));
-    if already_hydrated {
+    let info = status_info(env, session_id).await?;
+    if hydration.is_none() && info.status.state == ComputeState::Awake && info.hydrated {
         return sync_files(env, session_id, files, deleted_files).await;
+    }
+    let mut merged_files = hydration
+        .map(|h| h.untracked_files.clone())
+        .unwrap_or_default();
+    for (path, content) in files {
+        merged_files.insert(path.clone(), content.clone());
     }
     let stub = container_stub(env, session_id)?;
     let body = HydrateBody {
         session_id,
-        remote_url: None,
-        branch: None,
-        commit: None,
-        bundle_base64: None,
-        patch: None,
-        files,
+        remote_url: hydration.and_then(|h| h.remote_url.as_deref()),
+        branch: hydration.and_then(|h| h.branch.as_deref()),
+        commit: hydration.and_then(|h| h.commit.as_deref()),
+        bundle_base64: hydration.and_then(|h| h.bundle_base64.as_deref()),
+        patch: hydration.and_then(|h| h.patch.as_deref()),
+        files: &merged_files,
         deleted_files,
     };
     let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
@@ -294,7 +390,10 @@ pub async fn import_workspace(
     let mut resp = stub_fetch(&stub, http_req).await?;
     if resp.status_code() >= 400 {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("container hydrate failed ({}): {text}", resp.status_code()));
+        return Err(format!(
+            "container hydrate failed ({}): {text}",
+            resp.status_code()
+        ));
     }
     Ok(())
 }

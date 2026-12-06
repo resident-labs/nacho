@@ -21,6 +21,7 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 #[derive(Serialize)]
 struct HealthRes {
     ok: bool,
+    generation: String,
     workspace: String,
     persist_dir: String,
     hydrated: bool,
@@ -30,6 +31,7 @@ struct HealthRes {
 async fn health(State(state): State<AppState>) -> Json<HealthRes> {
     Json(HealthRes {
         ok: true,
+        generation: state.generation.clone(),
         workspace: state.workspace_dir.to_string_lossy().into_owned(),
         persist_dir: state.persist_dir.to_string_lossy().into_owned(),
         hydrated: state.is_hydrated().await,
