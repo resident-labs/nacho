@@ -28,7 +28,6 @@ fn scope_dir(state: &AppState, scope: &str) -> Option<PathBuf> {
     match scope {
         "persist" => Some(state.persist_dir.clone()),
         "cargo" => Some(state.cargo_home.join("registry").join("cache")),
-        "workspace" => Some(state.workspace_dir.clone()),
         _ => None,
     }
 }
@@ -153,9 +152,6 @@ pub async fn import_scope(
     let ok = child.wait().await.map(|s| s.success()).unwrap_or(false);
     if !ok {
         return error_response(StatusCode::BAD_REQUEST, "archive extract failed");
-    }
-    if query.scope == "workspace" {
-        state.mark_hydrated().await;
     }
     (
         StatusCode::OK,

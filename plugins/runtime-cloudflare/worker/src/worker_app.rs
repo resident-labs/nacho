@@ -120,7 +120,7 @@ fn error_response(error: &KernelError) -> worker::Result<Response> {
         KernelError::Plugin { code, message } => {
             let status = match code.as_str() {
                 "unknown_method" => 404,
-                "invalid_request" | "invalid_arguments" | "sleep_unsupported" => 400,
+                "invalid_request" | "invalid_arguments" => 400,
                 _ => 500,
             };
             (status, json!({ "code": code, "error": message }))

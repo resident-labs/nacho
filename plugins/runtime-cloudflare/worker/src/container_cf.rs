@@ -60,8 +60,6 @@ struct SandboxStatusPayload {
     #[serde(default)]
     generation: Option<String>,
     #[serde(default)]
-    can_sleep: bool,
-    #[serde(default)]
     detail: Option<String>,
 }
 
@@ -77,7 +75,6 @@ pub struct SandboxStatusInfo {
     pub status: ComputeStatus,
     pub generation: Option<String>,
     pub hydrated: bool,
-    pub can_sleep: bool,
 }
 
 pub struct ContainerExecParams<'a> {
@@ -173,7 +170,6 @@ pub async fn status_info(env: &Env, session_id: &str) -> Result<SandboxStatusInf
             status: isolate_only_status(session_id),
             generation: None,
             hydrated: false,
-            can_sleep: false,
         });
     };
     let req = build_request(session_id, Method::Get, "/__sandbox/status", None)?;
@@ -214,14 +210,13 @@ fn build_status_info(session_id: &str, parsed: SandboxStatusPayload) -> SandboxS
                 "Scales to zero when idle".to_owned()
             })
         }),
-        can_sleep: awake && parsed.can_sleep,
+        can_sleep: awake,
         can_pull_changes: true,
     };
     SandboxStatusInfo {
         status,
         generation,
         hydrated: parsed.hydrated,
-        can_sleep: parsed.can_sleep,
     }
 }
 

@@ -235,15 +235,6 @@ async fn ensure_session(
 }
 
 async fn sleep_session(env: &Env, req: ComputeSessionReq) -> Result<Payload, KernelError> {
-    let info = container_cf::status_info(env, &req.session_id)
-        .await
-        .map_err(container_err)?;
-    if !info.can_sleep {
-        return Err(KernelError::plugin(
-            "sleep_unsupported",
-            "R2 persistence (NACHO_STORAGE) is required for durable container sleep",
-        ));
-    }
     let status = container_cf::sleep(env, &req.session_id)
         .await
         .map_err(container_err)?;

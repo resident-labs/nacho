@@ -199,24 +199,18 @@ fn mount_registers_and_unmount_unregisters() {
 }
 
 #[test]
-fn omits_code_exec_capability_when_codemode_is_unloaded() {
+fn registers_priority_100_and_all_builtin_capabilities_regardless_of_mount_order() {
     let host = FakeHost::default();
     run(api::mount(&host)).unwrap();
     let reg = host.registered.lock().unwrap().clone().unwrap();
     assert_eq!(reg.provider.priority, 100);
     assert_eq!(
         reg.provider.capabilities,
-        vec![ComputeCapability::WorkspaceFiles, ComputeCapability::Shell]
-    );
-
-    let host_with_cm = FakeHost::with_codemode();
-    run(api::mount(&host_with_cm)).unwrap();
-    host_with_cm.active_services.lock().unwrap().clear();
-    run(api::on_event(&host_with_cm, topics::PLUGIN_DEACTIVATED)).unwrap();
-    let updated = host_with_cm.registered.lock().unwrap().clone().unwrap();
-    assert_eq!(
-        updated.provider.capabilities,
-        vec![ComputeCapability::WorkspaceFiles, ComputeCapability::Shell]
+        vec![
+            ComputeCapability::WorkspaceFiles,
+            ComputeCapability::Shell,
+            ComputeCapability::CodeExec,
+        ]
     );
 }
 

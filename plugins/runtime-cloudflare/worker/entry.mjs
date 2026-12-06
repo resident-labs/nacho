@@ -52,22 +52,6 @@ export class SandboxContainer extends DurableObject {
     return clean ? `sessions/${clean}/persist.tar.zst` : null;
   }
 
-  workspaceKey() {
-    const clean = sanitizeKeyPart(this.sessionId);
-    return clean ? `sessions/${clean}/workspace.tar.zst` : null;
-  }
-
-  async deleteR2Snapshots() {
-    const bucket = this.r2Bucket();
-    if (!bucket) {
-      return;
-    }
-    const keys = [this.workspaceKey(), this.persistKey()].filter(Boolean);
-    if (keys.length > 0) {
-      await bucket.delete(keys);
-    }
-  }
-
   async rememberSession(request) {
     const raw = request.headers.get("x-nacho-session-id");
     const clean = sanitizeKeyPart(raw);
@@ -128,9 +112,6 @@ export class SandboxContainer extends DurableObject {
       const resp = await port.fetch(
         new Request(`http://sandbox.internal/storage/export?scope=${scope}`)
       );
-      if (resp.status === 204) {
-        return true;
-      }
       if (resp.status !== 200 || !resp.body) {
         return false;
       }
@@ -144,7 +125,7 @@ export class SandboxContainer extends DurableObject {
           try {
             await resp.body.cancel();
           } catch (_) {}
-          return true;
+          return false;
         }
       }
       const fls = new FixedLengthStream(len);
@@ -167,21 +148,15 @@ export class SandboxContainer extends DurableObject {
     const port = container.getTcpPort(SANDBOX_PORT);
     await this.restoreScope(port, CARGO_CACHE_KEY, "cargo");
     await this.restoreScope(port, this.persistKey(), "persist");
-    const restoredWorkspace = await this.restoreScope(port, this.workspaceKey(), "workspace");
-    if (restoredWorkspace) {
-      this.hydrated = true;
-    }
   }
 
   async snapshotToR2(container) {
     if (!this.r2Bucket() || !container || !container.running) {
-      return { ok: false };
+      return;
     }
     const port = container.getTcpPort(SANDBOX_PORT);
-    const workspaceOk = await this.snapshotScope(port, this.workspaceKey(), "workspace", false);
     await this.snapshotScope(port, this.persistKey(), "persist", false);
     await this.snapshotScope(port, CARGO_CACHE_KEY, "cargo", true);
-    return { ok: workspaceOk };
   }
 
   async ensureRunning() {
@@ -191,7 +166,6 @@ export class SandboxContainer extends DurableObject {
     }
     if (!container.running) {
       this.hydrated = false;
-      this.generation = null;
       await container.start({ enableInternet: true });
       await this.renewTimeout(container);
       await this.waitUntilReady(container);
@@ -203,21 +177,14 @@ export class SandboxContainer extends DurableObject {
   }
 
   async refreshHealthGeneration(container) {
-    if (!container || !container.running) {
-      return;
-    }
     try {
       const port = container.getTcpPort(SANDBOX_PORT);
       const resp = await port.fetch(new Request("http://sandbox.internal/health"));
-      if (!resp.ok) {
-        return;
-      }
-      const data = await resp.json().catch(() => null);
-      if (data && typeof data.generation === "string" && data.generation.length > 0) {
-        this.generation = data.generation;
-      }
-      if (data && typeof data.hydrated === "boolean") {
-        this.hydrated = data.hydrated;
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && typeof data.generation === "string" && data.generation.length > 0) {
+          this.generation = data.generation;
+        }
       }
     } catch (_) {}
   }
@@ -267,7 +234,6 @@ export class SandboxContainer extends DurableObject {
           instance_size: null,
           hydrated: false,
           generation: null,
-          can_sleep: false,
           r2_enabled: Boolean(this.r2Bucket()),
           detail: "Zero-container isolate (deploy with [[containers]] to enable Linux builds)",
         });
@@ -279,15 +245,13 @@ export class SandboxContainer extends DurableObject {
       } else if (!this.generation) {
         await this.refreshHealthGeneration(this.ctx.container);
       }
-      const r2Enabled = Boolean(this.r2Bucket());
-      const r2Tag = r2Enabled ? " · R2 persist" : "";
+      const r2Tag = this.r2Bucket() ? " · R2 persist" : "";
       return Response.json({
         state: running ? "awake" : "sleeping",
         instance_size: this.instanceSize(),
         hydrated: running && this.hydrated,
         generation: running ? this.generation : null,
-        can_sleep: r2Enabled,
-        r2_enabled: r2Enabled,
+        r2_enabled: Boolean(this.r2Bucket()),
         detail: running
           ? this.hydrated
             ? `Container awake (${this.instanceSize()}) · hydrated${r2Tag}`
@@ -296,81 +260,15 @@ export class SandboxContainer extends DurableObject {
       });
     }
     if (url.pathname === "/__sandbox/sleep") {
-      if (!this.r2Bucket()) {
-        return Response.json(
-          {
-            ok: false,
-            code: "sleep_unsupported",
-            error: "R2 persistence (NACHO_STORAGE) is required for durable container sleep",
-          },
-          { status: 400 }
-        );
-      }
       const container = this.ctx.container;
       if (container && container.running) {
-        const snap = await this.snapshotToR2(container);
-        if (!snap.ok) {
-          return Response.json(
-            {
-              ok: false,
-              code: "sleep_snapshot_failed",
-              error: "Failed to snapshot workspace to R2 before sleep",
-            },
-            { status: 500 }
-          );
-        }
+        await this.snapshotToR2(container);
         await container.destroy();
       }
       this.hydrated = false;
       this.generation = null;
       await this.ctx.storage.deleteAlarm();
       return Response.json({ ok: true, state: "sleeping" });
-    }
-    if (url.pathname === "/__sandbox/destroy") {
-      const container = this.ctx.container;
-      if (!container) {
-        return Response.json(
-          {
-            ok: false,
-            code: "compute_unavailable",
-            error: "ctx.container is unavailable on this Durable Object",
-          },
-          { status: 400 }
-        );
-      }
-      if (container.running) {
-        await container.destroy();
-      }
-      await this.deleteR2Snapshots();
-      this.hydrated = false;
-      this.generation = null;
-      await this.ctx.storage.deleteAlarm();
-      return Response.json({ ok: true, state: "sleeping" });
-    }
-    if (url.pathname === "/reset") {
-      const container = this.ctx.container;
-      if (!container) {
-        return Response.json(
-          {
-            ok: false,
-            code: "compute_unavailable",
-            error: "ctx.container is unavailable on this Durable Object",
-          },
-          { status: 400 }
-        );
-      }
-      if (!container.running) {
-        await this.deleteR2Snapshots();
-        this.hydrated = false;
-        this.generation = null;
-        await this.ctx.storage.deleteAlarm();
-        return Response.json({
-          ok: true,
-          hydrated: false,
-          files_written: 0,
-          files_deleted: 0,
-        });
-      }
     }
     const container = await this.ensureRunning();
     const port = container.getTcpPort(SANDBOX_PORT);
@@ -386,7 +284,6 @@ export class SandboxContainer extends DurableObject {
         this.hydrated = true;
       } else if (url.pathname === "/reset" && response.ok) {
         this.hydrated = false;
-        await this.deleteR2Snapshots();
       }
       if (url.pathname === "/exec/stream" && response.body) {
         const { readable, writable } = new TransformStream();

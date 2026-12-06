@@ -74,7 +74,7 @@ pub(crate) async fn dispatch<H: Host>(
     }
     let session_id = extract_session_id(&input)?;
     if matches!(method, "ensure" | "invoke_tool") {
-        sync::sync_bound_session_project(host, &config, &session_id).await;
+        sync::sync_bound_session_project(host, &config, &session_id, kind).await;
     }
     let url = compute_endpoint(&config, &session_id, kind, method);
     post_compute_json(host, &config, &url, &input).await

@@ -6,18 +6,11 @@ use nacho_contracts::compute::{
 use nacho_contracts::services;
 use nacho_contracts::tools::InvokeToolReq;
 use nacho_contracts::topics;
-use serde::Deserialize;
 use serde_json::Value;
 
 use crate::execute;
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::manifest::{ID, PROVIDER_ID, SERVICE};
-
-#[derive(Deserialize)]
-struct KernelStatusRes {
-    #[serde(default)]
-    active_services: Vec<String>,
-}
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let request = RegisterComputeProviderReq {
@@ -105,23 +98,12 @@ fn status(request: ComputeSessionReq) -> Result<Value, HostError> {
     })
 }
 
-async fn capabilities<H: Host>(host: &H) -> Vec<ComputeCapability> {
-    let mut caps = vec![ComputeCapability::WorkspaceFiles, ComputeCapability::Shell];
-    if codemode_active(host).await {
-        caps.push(ComputeCapability::CodeExec);
-    }
-    caps
-}
-
-async fn codemode_active<H: Host>(host: &H) -> bool {
-    let Ok(raw) = host
-        .call(services::KERNEL_CONTROL, "status", Value::Null)
-        .await
-    else {
-        return false;
-    };
-    serde_json::from_value::<KernelStatusRes>(raw)
-        .is_ok_and(|status| status.active_services.iter().any(|s| s == services::CODEMODE))
+async fn capabilities<H: Host>(_host: &H) -> Vec<ComputeCapability> {
+    vec![
+        ComputeCapability::WorkspaceFiles,
+        ComputeCapability::Shell,
+        ComputeCapability::CodeExec,
+    ]
 }
 
 async fn provider<H: Host>(host: &H) -> ComputeProvider {

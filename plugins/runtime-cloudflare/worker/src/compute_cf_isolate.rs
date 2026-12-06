@@ -5,7 +5,7 @@ use nacho_contracts::compute::{
     ComputeCapability, ComputeCapacityRes, ComputeEnsureReq, ComputeEnsureRes, ComputeProvider,
     ComputeSessionReq, ComputeState, ComputeStatus, ComputeTier, ProviderAdmission,
     PullChangesRes, RegisterComputeProviderReq, RemoteGitDiffReq, UnregisterComputeProviderReq,
-    WorkspaceExportRes,
+    WorkspaceExportRes, WorkspaceImportReq,
 };
 use nacho_contracts::exec::{ExecBackendHint, ExecRequest, ExecResult, RepoHydration};
 use nacho_contracts::projects::{GitChangedFile, GitDiffRes, GitStatusRes};
@@ -611,6 +611,46 @@ impl ComputeCfIsolatePlugin {
         }))
     }
 
+    async fn import_workspace(
+        &self,
+        ctx: &Context,
+        req: WorkspaceImportReq,
+    ) -> Result<(), KernelError> {
+        for (path, content) in req.files {
+            let write = WriteFileReq {
+                session_id: req.session_id.clone(),
+                path,
+                content,
+            };
+            let _ = ctx
+                .call_service(services::WORKSPACE, "write_file", Payload::json(&write)?)
+                .await?;
+        }
+        for path in req.deleted_files {
+            let delete = DeleteFileReq {
+                session_id: req.session_id.clone(),
+                path,
+            };
+            let _ = ctx
+                .call_service(services::WORKSPACE, "delete_file", Payload::json(&delete)?)
+                .await?;
+        }
+        if let Some(hydration) = req.hydration {
+            let payload = json!({ "session_id": req.session_id, "hydration": hydration });
+            let _ = ctx
+                .call_service(services::WORKSPACE, "set_hydration", Payload::json(&payload)?)
+                .await?;
+        }
+        let mut meta = load_or_init_meta(ctx, &req.session_id).await?;
+        if let Some(cwd) = req.cwd {
+            meta.cwd = cwd;
+        }
+        if !req.env.is_empty() {
+            meta.env = req.env;
+        }
+        save_meta(ctx, &req.session_id, &meta).await
+    }
+
     async fn dispatch_compute(
         &self,
         ctx: &Context,
@@ -628,6 +668,10 @@ impl ComputeCfIsolatePlugin {
             }
             "export_workspace" => {
                 Payload::json(&self.export_workspace(ctx, input.parse_json()?).await?)
+            }
+            "import_workspace" => {
+                self.import_workspace(ctx, input.parse_json()?).await?;
+                Payload::json(&Value::Null)
             }
             "pull_changes" => {
                 let _: ComputeSessionReq = input.parse_json()?;

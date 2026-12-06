@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::compute::{ComputeStatus, PullChangesRes};
+use nacho_contracts::compute::{ComputeStatus, PullChangesRes, WorkspaceImportReq};
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
-    GetSessionProjectReq, ListProjectsRes, LocalFsListReq, LocalFsListRes, LocalFsReadReq,
-    LocalFsReadRes, LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
+    GetSessionProjectReq, ListProjectsRes, ListSessionProjectsRes, LocalFsListReq, LocalFsListRes,
+    LocalFsReadReq, LocalFsReadRes, LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq,
+    ShellRunRes,
 };
 use nacho_contracts::services;
 use serde::Deserialize;
@@ -49,11 +50,60 @@ pub(crate) async fn sync_bound_session_project<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     session_id: &str,
+    kind: &str,
 ) {
     let Some(project) = bound_session_project(host, session_id).await else {
         return;
     };
-    sync_project(host, config, session_id, &project).await;
+    sync_project_compute(host, config, session_id, kind, &project).await;
+}
+
+async fn sync_project_compute<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    kind: &str,
+    project: &ProjectInfo,
+) {
+    let fp_key = format!("sync_fp:{kind}:{session_id}");
+    let current_fp = compute_repo_fingerprint(host, project).await;
+    if fingerprint_matches(host, &fp_key, current_fp.as_deref()).await {
+        return;
+    }
+    let hydration = collect_git_hydration(host, project).await;
+    let paths = collect_project_paths(host, project).await;
+    let files = read_project_files(host, project, &paths).await;
+    let req = WorkspaceImportReq {
+        session_id: session_id.to_owned(),
+        files,
+        deleted_files: Vec::new(),
+        cwd: None,
+        env: BTreeMap::new(),
+        hydration,
+    };
+    let url = compute_proxy::compute_endpoint(config, session_id, kind, "import_workspace");
+    if post_json::<_, _, Value>(host, config, &url, &req).await.is_ok() {
+        save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
+    }
+}
+
+async fn read_project_files<H: Host>(
+    host: &H,
+    project: &ProjectInfo,
+    paths: &[String],
+) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    let mut total = 0_usize;
+    for path in paths {
+        if let Some(content) = read_local_file(host, &project.root_path, path).await {
+            if total.saturating_add(content.len()) > MAX_TOTAL_BYTES {
+                break;
+            }
+            total = total.saturating_add(content.len());
+            files.insert(path.clone(), content);
+        }
+    }
+    files
 }
 
 async fn sync_project<H: Host>(
@@ -364,13 +414,28 @@ pub(crate) async fn bound_session_project<H: Host>(
     host: &H,
     session_id: &str,
 ) -> Option<ProjectInfo> {
+    let listed: ListSessionProjectsRes =
+        call_json(host, services::PROJECTS, "list_session_projects", &Value::Null)
+            .await
+            .ok()?;
+    let assigned_id = listed.assignments.get(session_id)?;
     let req = GetSessionProjectReq {
         session_id: session_id.to_owned(),
     };
-    call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
-        .await
-        .ok()
-        .and_then(|res| res.project)
+    let project = call_json::<_, _, SessionProjectRes>(
+        host,
+        services::PROJECTS,
+        "get_session_project",
+        &req,
+    )
+    .await
+    .ok()
+    .and_then(|res| res.project)?;
+    if &project.id == assigned_id {
+        Some(project)
+    } else {
+        None
+    }
 }
 
 pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
