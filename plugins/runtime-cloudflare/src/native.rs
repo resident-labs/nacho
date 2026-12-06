@@ -11,6 +11,10 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::login_proc::LoginManager;
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 #[cfg(not(target_arch = "wasm32"))]
+use crate::export_changes::{
+    self, ExportChangesReq, ExportChangesRes, MarkPublishedReq, MarkPublishedRes,
+};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::stream_exec::{
     self, ExportFileReq, ExportFileRes, SandboxExecStream, SandboxIdentity, StreamExecOpenReq,
 };
@@ -74,6 +78,32 @@ impl RuntimeCloudflareNativePlugin {
         let host = ContextHost::new(ctx);
         let config = api::load_config(&host).await.map_err(kernel_error)?;
         stream_exec::export_file_via_host(&host, &config, req)
+            .await
+            .map_err(|err| KernelError::plugin(err.code, err.message))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn export_workspace_changes(
+        &self,
+        req: &ExportChangesReq,
+    ) -> Result<ExportChangesRes, KernelError> {
+        let ctx = self.context()?;
+        let host = ContextHost::new(ctx);
+        let config = api::load_config(&host).await.map_err(kernel_error)?;
+        export_changes::export_changes_direct(&config, req)
+            .await
+            .map_err(|err| KernelError::plugin(err.code, err.message))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn mark_workspace_published(
+        &self,
+        req: &MarkPublishedReq,
+    ) -> Result<MarkPublishedRes, KernelError> {
+        let ctx = self.context()?;
+        let host = ContextHost::new(ctx);
+        let config = api::load_config(&host).await.map_err(kernel_error)?;
+        export_changes::mark_published_direct(&config, req)
             .await
             .map_err(|err| KernelError::plugin(err.code, err.message))
     }

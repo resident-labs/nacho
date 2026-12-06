@@ -669,6 +669,62 @@ impl NachoSessionDo {
         }
     }
 
+    async fn compute_export_changes(
+        &self,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        crate::compute_ops::validate_session_segment(session_id)?;
+        let raw = req.text().await.map_err(worker_failure)?;
+        let forward = match crate::compute_ops::parse_export_changes_forward(&raw) {
+            Ok(fwd) => fwd,
+            Err((status, body)) => return json_response(&body, status),
+        };
+        let id = container_cf::DirectOpIdentity {
+            session_id,
+            expected_generation: &forward.expected_generation,
+            expected_workspace_id: &forward.expected_workspace_id,
+        };
+        match container_cf::export_changes(&self.env, forward.body, id).await {
+            Ok(resp) => Ok(resp),
+            Err(_) => json_response(
+                &json!({
+                    "error": "sandbox_unavailable",
+                    "message": "Sandbox container binding is unavailable"
+                }),
+                409,
+            ),
+        }
+    }
+
+    async fn compute_mark_published(
+        &self,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        crate::compute_ops::validate_session_segment(session_id)?;
+        let raw = req.text().await.map_err(worker_failure)?;
+        let forward = match crate::compute_ops::parse_mark_published_forward(&raw) {
+            Ok(fwd) => fwd,
+            Err((status, body)) => return json_response(&body, status),
+        };
+        let id = container_cf::DirectOpIdentity {
+            session_id,
+            expected_generation: &forward.expected_generation,
+            expected_workspace_id: &forward.expected_workspace_id,
+        };
+        match container_cf::mark_published(&self.env, forward.body, id).await {
+            Ok(resp) => Ok(resp),
+            Err(_) => json_response(
+                &json!({
+                    "error": "sandbox_unavailable",
+                    "message": "Sandbox container binding is unavailable"
+                }),
+                409,
+            ),
+        }
+    }
+
     async fn compute_exec_ws(
         &self,
         session_id: &str,
@@ -725,17 +781,32 @@ impl NachoSessionDo {
 
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
-        if let Some((session_id, tail)) = split_compute_path(&path) {
-            match (req.method().as_ref(), tail) {
-                ("GET", "exec/ws") => return self.compute_exec_ws(session_id, req).await,
-                ("POST", "export") => return self.compute_export_file(session_id, req).await,
-                ("POST", "unpin_session") => return self.compute_unpin_session(session_id).await,
-                _ => {}
-            }
-            if tail.contains('/') {
-                return json_response(&json!({ "error": NOT_FOUND }), 404);
-            }
-            return self.dispatch_compute(session_id, tail, req).await;
+        if let Some(route) =
+            crate::compute_ops::classify_compute_route(req.method().as_ref(), &path)
+        {
+            return match route {
+                crate::compute_ops::ComputeRoute::ExecWs(sid) => {
+                    self.compute_exec_ws(sid, req).await
+                }
+                crate::compute_ops::ComputeRoute::ExportFile(sid) => {
+                    self.compute_export_file(sid, req).await
+                }
+                crate::compute_ops::ComputeRoute::ChangesExport(sid) => {
+                    self.compute_export_changes(sid, req).await
+                }
+                crate::compute_ops::ComputeRoute::ChangesPublished(sid) => {
+                    self.compute_mark_published(sid, req).await
+                }
+                crate::compute_ops::ComputeRoute::UnpinSession(sid) => {
+                    self.compute_unpin_session(sid).await
+                }
+                crate::compute_ops::ComputeRoute::Method(sid, tail) => {
+                    self.dispatch_compute(sid, tail, req).await
+                }
+                crate::compute_ops::ComputeRoute::NotFound => {
+                    json_response(&json!({ "error": NOT_FOUND }), 404)
+                }
+            };
         }
         if is_ui_path(&path) {
             return self.dispatch_ui(&path, req).await;

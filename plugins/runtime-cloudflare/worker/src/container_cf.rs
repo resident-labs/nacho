@@ -357,6 +357,33 @@ const WS_UPGRADE_HEADERS: [&str; 6] = [
     "sec-websocket-extensions",
 ];
 
+pub struct DirectOpIdentity<'a> {
+    pub session_id: &'a str,
+    pub expected_generation: &'a str,
+    pub expected_workspace_id: &'a str,
+}
+
+async fn post_direct_op(
+    env: &Env,
+    path: &str,
+    body: String,
+    id: DirectOpIdentity<'_>,
+) -> Result<Response, String> {
+    let stub = container_stub(env, id.session_id)?;
+    let url = format!("{CONTAINER_BASE_URL}{path}");
+    let headers = Headers::new();
+    let _ = headers.set("content-type", "application/json");
+    let _ = headers.set("x-nacho-session-id", id.session_id);
+    let _ = headers.set("x-nacho-expected-generation", id.expected_generation);
+    let _ = headers.set("x-nacho-expected-workspace-id", id.expected_workspace_id);
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    init.with_headers(headers);
+    init.with_body(Some(JsValue::from_str(&body)));
+    let req = Request::new_with_init(&url, &init).map_err(|e| e.to_string())?;
+    stub_fetch(&stub, req).await
+}
+
 pub async fn export_file(
     env: &Env,
     session_id: &str,
@@ -364,19 +391,33 @@ pub async fn export_file(
     expected_generation: &str,
     expected_workspace_id: &str,
 ) -> Result<Response, String> {
-    let stub = container_stub(env, session_id)?;
-    let url = format!("{CONTAINER_BASE_URL}/__sandbox/files/export");
-    let headers = Headers::new();
-    let _ = headers.set("content-type", "application/json");
-    let _ = headers.set("x-nacho-session-id", session_id);
-    let _ = headers.set("x-nacho-expected-generation", expected_generation);
-    let _ = headers.set("x-nacho-expected-workspace-id", expected_workspace_id);
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post);
-    init.with_headers(headers);
-    init.with_body(Some(JsValue::from_str(&body)));
-    let req = Request::new_with_init(&url, &init).map_err(|e| e.to_string())?;
-    stub_fetch(&stub, req).await
+    post_direct_op(
+        env,
+        "/__sandbox/files/export",
+        body,
+        DirectOpIdentity {
+            session_id,
+            expected_generation,
+            expected_workspace_id,
+        },
+    )
+    .await
+}
+
+pub async fn export_changes(
+    env: &Env,
+    body: String,
+    id: DirectOpIdentity<'_>,
+) -> Result<Response, String> {
+    post_direct_op(env, "/__sandbox/changes/export", body, id).await
+}
+
+pub async fn mark_published(
+    env: &Env,
+    body: String,
+    id: DirectOpIdentity<'_>,
+) -> Result<Response, String> {
+    post_direct_op(env, "/__sandbox/changes/published", body, id).await
 }
 
 pub async fn proxy_exec_ws(

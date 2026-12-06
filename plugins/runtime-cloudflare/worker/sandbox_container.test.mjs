@@ -120,6 +120,8 @@ function createFakeContainer() {
     hydrated: false,
     onExecWs: null,
     onFileExport: null,
+    onChangesExport: null,
+    onChangesPublished: null,
     workspacePayload: new TextEncoder().encode("initial-empty"),
     workspaceMeta: { version: 1, hydrated: true, baseline_hashes: {} },
     metaExportOverride: null,
@@ -202,6 +204,28 @@ function createFakeContainer() {
               size_bytes: 2,
               generation: state.generation,
               workspace_id: state.workspaceId,
+            });
+          }
+          if (url.pathname === "/changes/export") {
+            if (state.onChangesExport) {
+              return state.onChangesExport(req, state);
+            }
+            return Response.json({
+              generation: state.generation,
+              workspace_id: state.workspaceId,
+              base_tree_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              snapshot_tree_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              entries: [],
+            });
+          }
+          if (url.pathname === "/changes/published") {
+            if (state.onChangesPublished) {
+              return state.onChangesPublished(req, state);
+            }
+            return Response.json({
+              generation: state.generation,
+              workspace_id: state.workspaceId,
+              published_tree_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             });
           }
           if (url.pathname === "/exec/ws") {
@@ -1121,4 +1145,95 @@ test("handleFileExport holds inFlight across response body streaming and cancell
 
   const okSleep = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
   assert.equal(okSleep.status, 200);
+});
+
+test("changes export and published direct-op routes enforce admission, headers, and strip authorization", async () => {
+  const h = createHarness();
+  const seen = [];
+  h.container.state.onChangesExport = async (req, st) => {
+    seen.push({
+      path: "/changes/export",
+      auth: req.headers.get("authorization"),
+      body: JSON.parse(await req.text()),
+    });
+    return Response.json({
+      generation: st.generation,
+      workspace_id: st.workspaceId,
+      base_tree_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      snapshot_tree_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      entries: [],
+    });
+  };
+  h.container.state.onChangesPublished = async (req, st) => {
+    seen.push({
+      path: "/changes/published",
+      auth: req.headers.get("authorization"),
+      body: JSON.parse(await req.text()),
+    });
+    return Response.json({
+      generation: st.generation,
+      workspace_id: st.workspaceId,
+      published_tree_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+  };
+
+  const makeDirect = (path, headers, body) => new Request(`https://sandbox.internal${path}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-nacho-session-id": "sess-1",
+      authorization: "Bearer secret-do-not-forward",
+      ...headers,
+    },
+    body: JSON.stringify(body),
+  });
+
+  const missingHeaders = await h.doInstance.fetch(makeDirect("/__sandbox/changes/export", {}, {}));
+  assert.equal(missingHeaders.status, 400);
+  assert.equal((await missingHeaders.json()).error, "invalid_input");
+
+  const missingPub = await h.doInstance.fetch(makeDirect("/__sandbox/changes/published", {
+    "x-nacho-expected-generation": "boot-gen-1",
+  }, {}));
+  assert.equal(missingPub.status, 400);
+  assert.equal((await missingPub.json()).error, "invalid_input");
+
+  const sleepingExport = await h.doInstance.fetch(makeDirect("/__sandbox/changes/export", {
+    "x-nacho-expected-generation": "boot-gen-1",
+    "x-nacho-expected-workspace-id": "ws-1",
+  }, { base_tree_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }));
+  assert.equal(sleepingExport.status, 409);
+  assert.equal((await sleepingExport.json()).error, "sandbox_unavailable");
+
+  const sleepingPub = await h.doInstance.fetch(makeDirect("/__sandbox/changes/published", {
+    "x-nacho-expected-generation": "boot-gen-1",
+    "x-nacho-expected-workspace-id": "ws-1",
+  }, { snapshot_tree_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }));
+  assert.equal(sleepingPub.status, 409);
+  assert.equal((await sleepingPub.json()).error, "sandbox_unavailable");
+  assert.equal(h.container.state.startCount, 0);
+
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+
+  const okExport = await h.doInstance.fetch(makeDirect("/__sandbox/changes/export", {
+    "x-nacho-expected-generation": "boot-gen-1",
+    "x-nacho-expected-workspace-id": "ws-1",
+  }, { base_tree_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }));
+  assert.equal(okExport.status, 200);
+  assert.equal((await okExport.json()).workspace_id, "ws-1");
+  await h.flushPending();
+
+  const okPub = await h.doInstance.fetch(makeDirect("/__sandbox/changes/published", {
+    "x-nacho-expected-generation": "boot-gen-1",
+    "x-nacho-expected-workspace-id": "ws-1",
+  }, { snapshot_tree_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }));
+  assert.equal(okPub.status, 200);
+  assert.equal((await okPub.json()).published_tree_sha, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  await h.flushPending();
+
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].path, "/changes/export");
+  assert.equal(seen[0].auth, null);
+  assert.equal(seen[1].path, "/changes/published");
+  assert.equal(seen[1].auth, null);
 });

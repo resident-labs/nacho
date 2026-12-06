@@ -42,9 +42,9 @@ pub struct ExportErrorRes {
     pub workspace_id: Option<String>,
 }
 
-type ExportResult<T> = Result<T, (StatusCode, Json<ExportErrorRes>)>;
+pub(crate) type ExportResult<T> = Result<T, (StatusCode, Json<ExportErrorRes>)>;
 
-fn export_err(
+pub(crate) fn export_err(
     status: StatusCode,
     code: &str,
     message: impl Into<String>,
@@ -60,7 +60,7 @@ fn export_err(
     )
 }
 
-fn identity_err(
+pub(crate) fn identity_err(
     code: &str,
     message: impl Into<String>,
     generation: Option<String>,
@@ -112,7 +112,7 @@ pub(crate) fn validate_export_path(raw: &str) -> ExportResult<Vec<&str>> {
     Ok(segments)
 }
 
-async fn verify_export_identity(
+pub(crate) async fn verify_export_identity(
     state: &AppState,
     expected_generation: &str,
     expected_workspace_id: &str,

@@ -5,9 +5,163 @@ use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_contracts::workspace::{DeleteFileReq, SnapshotReq, SnapshotRes};
 use nacho_kernel::{Context, Kernel, KernelError, Payload};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 const WORKSPACE_ROOT: &str = "/workspace";
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ComputeRoute<'a> {
+    ExecWs(&'a str),
+    ExportFile(&'a str),
+    ChangesExport(&'a str),
+    ChangesPublished(&'a str),
+    UnpinSession(&'a str),
+    Method(&'a str, &'a str),
+    NotFound,
+}
+
+pub fn classify_compute_route<'a>(method: &str, path: &'a str) -> Option<ComputeRoute<'a>> {
+    let rest = path.strip_prefix("/compute/sessions/")?;
+    let (session_id, tail) = rest.split_once('/')?;
+    if session_id.is_empty() || tail.is_empty() {
+        return Some(ComputeRoute::NotFound);
+    }
+    match (method, tail) {
+        ("GET", "exec/ws") => Some(ComputeRoute::ExecWs(session_id)),
+        ("POST", "export") => Some(ComputeRoute::ExportFile(session_id)),
+        ("POST", "changes/export") => Some(ComputeRoute::ChangesExport(session_id)),
+        ("POST", "changes/published") => Some(ComputeRoute::ChangesPublished(session_id)),
+        ("POST", "unpin_session") => Some(ComputeRoute::UnpinSession(session_id)),
+        _ if tail.contains('/') => Some(ComputeRoute::NotFound),
+        _ => Some(ComputeRoute::Method(session_id, tail)),
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorkerExportChangesReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo_subpath: Option<String>,
+    base_tree_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_commit_sha: Option<String>,
+    expected_generation: String,
+    expected_workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_entries: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_file_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_total_bytes: Option<usize>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WorkerMarkPublishedReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo_subpath: Option<String>,
+    snapshot_tree_sha: String,
+    expected_generation: String,
+    expected_workspace_id: String,
+}
+
+pub struct ValidatedChangesForward {
+    pub expected_generation: String,
+    pub expected_workspace_id: String,
+    pub body: String,
+}
+
+fn is_hex_oid(raw: &str) -> bool {
+    raw.len() == 40 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn invalid_input_err(message: impl Into<String>) -> (u16, Value) {
+    (
+        400,
+        json!({
+            "error": "invalid_input",
+            "message": message.into()
+        }),
+    )
+}
+
+fn validate_identity_pair(gen_raw: &str, ws_raw: &str) -> Result<(String, String), (u16, Value)> {
+    let gen_id = gen_raw.trim();
+    let ws_id = ws_raw.trim();
+    if gen_id.is_empty() || ws_id.is_empty() {
+        return Err(invalid_input_err(
+            "expected_generation and expected_workspace_id are required",
+        ));
+    }
+    Ok((gen_id.to_owned(), ws_id.to_owned()))
+}
+
+fn validate_oid_field(raw: &str, field: &str) -> Result<String, (u16, Value)> {
+    let trimmed = raw.trim();
+    if !is_hex_oid(trimmed) {
+        return Err(invalid_input_err(format!(
+            "{field} must be a 40-character hexadecimal Git OID"
+        )));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+pub fn parse_export_changes_forward(raw: &str) -> Result<ValidatedChangesForward, (u16, Value)> {
+    let req: WorkerExportChangesReq = serde_json::from_str(raw)
+        .map_err(|err| invalid_input_err(format!("invalid export changes request: {err}")))?;
+    let (expected_generation, expected_workspace_id) =
+        validate_identity_pair(&req.expected_generation, &req.expected_workspace_id)?;
+    let base_tree_sha = validate_oid_field(&req.base_tree_sha, "base_tree_sha")?;
+    let base_commit_sha = match req.base_commit_sha.as_deref().map(str::trim) {
+        Some(val) if !val.is_empty() => Some(validate_oid_field(val, "base_commit_sha")?),
+        _ => None,
+    };
+    let forward = WorkerExportChangesReq {
+        repo_subpath: req.repo_subpath.filter(|s| !s.is_empty()),
+        base_tree_sha,
+        base_commit_sha,
+        expected_generation: expected_generation.clone(),
+        expected_workspace_id: expected_workspace_id.clone(),
+        max_entries: req.max_entries,
+        max_file_bytes: req.max_file_bytes,
+        max_total_bytes: req.max_total_bytes,
+    };
+    let body = serde_json::to_string(&forward).map_err(|_| {
+        (
+            500,
+            json!({ "error": "serialize_failed", "message": "failed to encode request" }),
+        )
+    })?;
+    Ok(ValidatedChangesForward {
+        expected_generation,
+        expected_workspace_id,
+        body,
+    })
+}
+
+pub fn parse_mark_published_forward(raw: &str) -> Result<ValidatedChangesForward, (u16, Value)> {
+    let req: WorkerMarkPublishedReq = serde_json::from_str(raw)
+        .map_err(|err| invalid_input_err(format!("invalid mark published request: {err}")))?;
+    let (expected_generation, expected_workspace_id) =
+        validate_identity_pair(&req.expected_generation, &req.expected_workspace_id)?;
+    let snapshot_tree_sha = validate_oid_field(&req.snapshot_tree_sha, "snapshot_tree_sha")?;
+    let forward = WorkerMarkPublishedReq {
+        repo_subpath: req.repo_subpath.filter(|s| !s.is_empty()),
+        snapshot_tree_sha,
+        expected_generation: expected_generation.clone(),
+        expected_workspace_id: expected_workspace_id.clone(),
+    };
+    let body = serde_json::to_string(&forward).map_err(|_| {
+        (
+            500,
+            json!({ "error": "serialize_failed", "message": "failed to encode request" }),
+        )
+    })?;
+    Ok(ValidatedChangesForward {
+        expected_generation,
+        expected_workspace_id,
+        body,
+    })
+}
 
 pub fn should_full_hydrate(state: ComputeState, hydrated: bool, snapshot_kind: &str) -> bool {
     if matches!(snapshot_kind, "present" | "empty") {
@@ -612,5 +766,108 @@ mod tests {
         assert_eq!(sent.language, "shell");
         assert_eq!(sent.cwd.as_deref(), Some("packages/app"));
         assert_eq!(sent.backend, ExecBackendHint::Container);
+    }
+
+    #[test]
+    fn worker_route_dispatch_and_typed_changes_requests_reject_malformed_inputs() {
+        assert_eq!(
+            classify_compute_route("POST", "/compute/sessions/s1/changes/export"),
+            Some(ComputeRoute::ChangesExport("s1"))
+        );
+        assert_eq!(
+            classify_compute_route("POST", "/compute/sessions/s1/changes/published"),
+            Some(ComputeRoute::ChangesPublished("s1"))
+        );
+        assert_eq!(
+            classify_compute_route("GET", "/compute/sessions/s1/changes/export"),
+            Some(ComputeRoute::NotFound)
+        );
+        assert_eq!(
+            classify_compute_route("POST", "/compute/sessions/s1/other/nested"),
+            Some(ComputeRoute::NotFound)
+        );
+
+        let bad_subpath = parse_export_changes_forward(
+            &json!({
+                "repo_subpath": 123,
+                "expected_generation": "boot-1",
+                "expected_workspace_id": "ws-1",
+                "base_tree_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            })
+            .to_string(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(bad_subpath.0, 400);
+        assert_eq!(bad_subpath.1["error"], json!("invalid_input"));
+
+        let bad_pub_subpath = parse_mark_published_forward(
+            &json!({
+                "repo_subpath": ["bad"],
+                "expected_generation": "boot-1",
+                "expected_workspace_id": "ws-1",
+                "snapshot_tree_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            })
+            .to_string(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(bad_pub_subpath.0, 400);
+        assert_eq!(bad_pub_subpath.1["error"], json!("invalid_input"));
+
+        let missing_id = parse_export_changes_forward(
+            &json!({
+                "expected_generation": "",
+                "expected_workspace_id": "ws-1",
+                "base_tree_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            })
+            .to_string(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(missing_id.0, 400);
+
+        let ok = parse_export_changes_forward(
+            &json!({
+                "session_id": "attacker-session",
+                "repo_subpath": "owner/repo",
+                "base_tree_sha": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "base_commit_sha": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+                "expected_generation": "boot-1",
+                "expected_workspace_id": "ws-1",
+                "max_entries": 50,
+                "max_file_bytes": 1024,
+                "max_total_bytes": 4096
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&ok.body).unwrap();
+        assert_eq!(ok.expected_generation, "boot-1");
+        assert_eq!(ok.expected_workspace_id, "ws-1");
+        assert!(parsed.get("session_id").is_none());
+        assert_eq!(parsed["repo_subpath"], json!("owner/repo"));
+        assert_eq!(
+            parsed["base_tree_sha"],
+            json!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(parsed["max_entries"], json!(50));
+
+        let ok_pub = parse_mark_published_forward(
+            &json!({
+                "session_id": "attacker-session",
+                "snapshot_tree_sha": "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+                "expected_generation": "boot-1",
+                "expected_workspace_id": "ws-1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let parsed_pub: Value = serde_json::from_str(&ok_pub.body).unwrap();
+        assert!(parsed_pub.get("session_id").is_none());
+        assert_eq!(
+            parsed_pub["snapshot_tree_sha"],
+            json!("cccccccccccccccccccccccccccccccccccccccc")
+        );
     }
 }
