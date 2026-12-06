@@ -6,7 +6,7 @@ use nacho_contracts::compute::{
     ComputeTier, UnpinSessionReq,
 };
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_contracts::workspace::{DeleteFileReq, SnapshotReq, SnapshotRes, WriteFileReq};
 use nacho_kernel::{Context, Kernel, KernelError, Payload};
@@ -24,9 +24,39 @@ const PROMOTION_WAIT_STEP_MS: u64 = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceOwner {
-    Vfs,
-    Promoting { since: u64 },
-    Container,
+    Vfs { reset_gen: u64 },
+    Promoting { since: u64, reset_gen: u64 },
+    Container { reset_gen: u64 },
+}
+
+impl WorkspaceOwner {
+    pub fn reset_gen(self) -> u64 {
+        match self {
+            Self::Vfs { reset_gen }
+            | Self::Promoting { reset_gen, .. }
+            | Self::Container { reset_gen } => reset_gen,
+        }
+    }
+
+    pub fn is_vfs(self) -> bool {
+        matches!(self, Self::Vfs { .. })
+    }
+
+    pub fn is_container(self) -> bool {
+        matches!(self, Self::Container { .. })
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct StoredWorkspaceOwner {
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    since: u64,
+    #[serde(default)]
+    promoted: bool,
+    #[serde(default)]
+    reset_gen: u64,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -413,23 +443,31 @@ pub fn should_hydrate_on_ensure(
         && (hydrated || (generation.is_some() && generation == hydrated_generation)))
 }
 
-fn parse_workspace_owner(value: Option<Value>) -> WorkspaceOwner {
+pub fn parse_workspace_owner(value: Option<Value>) -> WorkspaceOwner {
     let Some(val) = value else {
-        return WorkspaceOwner::Vfs;
+        return WorkspaceOwner::Vfs { reset_gen: 0 };
     };
-    if let Some(state) = val.get("state").and_then(Value::as_str) {
-        return match state {
-            "container" => WorkspaceOwner::Container,
-            "promoting" => WorkspaceOwner::Promoting {
-                since: val.get("since").and_then(Value::as_u64).unwrap_or(0),
-            },
-            _ => WorkspaceOwner::Vfs,
-        };
+    let Ok(record) = serde_json::from_value::<StoredWorkspaceOwner>(val) else {
+        return WorkspaceOwner::Vfs { reset_gen: 0 };
+    };
+    match record.state.as_deref() {
+        Some("container") => WorkspaceOwner::Container {
+            reset_gen: record.reset_gen,
+        },
+        Some("promoting") => WorkspaceOwner::Promoting {
+            since: record.since,
+            reset_gen: record.reset_gen,
+        },
+        Some(_) => WorkspaceOwner::Vfs {
+            reset_gen: record.reset_gen,
+        },
+        None if record.promoted => WorkspaceOwner::Container {
+            reset_gen: record.reset_gen,
+        },
+        None => WorkspaceOwner::Vfs {
+            reset_gen: record.reset_gen,
+        },
     }
-    if val.get("promoted").and_then(Value::as_bool) == Some(true) {
-        return WorkspaceOwner::Container;
-    }
-    WorkspaceOwner::Vfs
 }
 
 pub async fn workspace_owner(
@@ -467,37 +505,25 @@ pub async fn set_workspace_owner(
     session_id: &str,
     owner: WorkspaceOwner,
 ) -> Result<(), KernelError> {
-    match owner {
-        WorkspaceOwner::Vfs => {
-            let req = KvDeleteReq {
-                namespace: OWNER_NAMESPACE.to_owned(),
-                key: session_id.to_owned(),
-            };
-            let _ = ctx
-                .call_service(services::STORAGE, "kv_delete", Payload::json(&req)?)
-                .await?;
+    let value = match owner {
+        WorkspaceOwner::Vfs { reset_gen } => {
+            json!({ "state": "vfs", "reset_gen": reset_gen })
         }
-        WorkspaceOwner::Promoting { since } => {
-            let req = KvPutReq {
-                namespace: OWNER_NAMESPACE.to_owned(),
-                key: session_id.to_owned(),
-                value: json!({ "state": "promoting", "since": since }),
-            };
-            let _ = ctx
-                .call_service(services::STORAGE, "kv_put", Payload::json(&req)?)
-                .await?;
+        WorkspaceOwner::Promoting { since, reset_gen } => {
+            json!({ "state": "promoting", "since": since, "reset_gen": reset_gen })
         }
-        WorkspaceOwner::Container => {
-            let req = KvPutReq {
-                namespace: OWNER_NAMESPACE.to_owned(),
-                key: session_id.to_owned(),
-                value: json!({ "state": "container" }),
-            };
-            let _ = ctx
-                .call_service(services::STORAGE, "kv_put", Payload::json(&req)?)
-                .await?;
+        WorkspaceOwner::Container { reset_gen } => {
+            json!({ "state": "container", "reset_gen": reset_gen })
         }
-    }
+    };
+    let req = KvPutReq {
+        namespace: OWNER_NAMESPACE.to_owned(),
+        key: session_id.to_owned(),
+        value,
+    };
+    let _ = ctx
+        .call_service(services::STORAGE, "kv_put", Payload::json(&req)?)
+        .await?;
     Ok(())
 }
 
@@ -512,7 +538,7 @@ pub async fn wait_for_promotion_settle(
     for _ in 0..PROMOTION_WAIT_MAX_ATTEMPTS {
         let owner = workspace_owner(ctx, session_id).await?;
         match owner {
-            WorkspaceOwner::Promoting { since } if !is_promotion_stale(since) => {
+            WorkspaceOwner::Promoting { since, .. } if !is_promotion_stale(since) => {
                 promotion_poll_delay().await;
             }
             settled => return Ok(settled),
@@ -522,11 +548,19 @@ pub async fn wait_for_promotion_settle(
 }
 
 pub async fn is_session_promoted(ctx: &Context, session_id: &str) -> Result<bool, KernelError> {
-    Ok(workspace_owner(ctx, session_id).await? == WorkspaceOwner::Container)
+    Ok(workspace_owner(ctx, session_id).await?.is_container())
 }
 
 pub async fn clear_session_promoted(ctx: &Context, session_id: &str) -> Result<(), KernelError> {
-    set_workspace_owner(ctx, session_id, WorkspaceOwner::Vfs).await
+    let prev = workspace_owner(ctx, session_id).await?;
+    set_workspace_owner(
+        ctx,
+        session_id,
+        WorkspaceOwner::Vfs {
+            reset_gen: prev.reset_gen().saturating_add(1),
+        },
+    )
+    .await
 }
 
 pub fn is_javascript_language(language: &str) -> bool {
@@ -547,6 +581,13 @@ pub fn promotion_in_progress_err() -> KernelError {
     KernelError::plugin(
         "promotion_in_progress",
         "Session workspace is promoting to container; retry the request",
+    )
+}
+
+pub fn workspace_reset_err() -> KernelError {
+    KernelError::plugin(
+        "workspace_reset",
+        "Session workspace was reset during execution; retry the request",
     )
 }
 
@@ -627,14 +668,14 @@ where
     if !needs_container && matches!(owner, WorkspaceOwner::Promoting { .. }) {
         owner = wait_for_promotion_settle(ctx, session_id).await?;
         match owner {
-            WorkspaceOwner::Promoting { since } if is_promotion_stale(since) => {
+            WorkspaceOwner::Promoting { since, .. } if is_promotion_stale(since) => {
                 recover().await?;
                 owner = workspace_owner(ctx, session_id).await?;
             }
             WorkspaceOwner::Promoting { .. } => {
                 return Err(promotion_in_progress_err());
             }
-            WorkspaceOwner::Container | WorkspaceOwner::Vfs => {}
+            WorkspaceOwner::Container { .. } | WorkspaceOwner::Vfs { .. } => {}
         }
     }
     Ok(owner)
@@ -761,7 +802,7 @@ pub async fn sync_workspace_payload(
         .get("baseline")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if baseline && workspace_owner_kernel(kernel, session_id).await? != WorkspaceOwner::Vfs {
+    if baseline && !workspace_owner_kernel(kernel, session_id).await?.is_vfs() {
         return Ok((0, true));
     }
     let mut count = 0_usize;
@@ -784,13 +825,28 @@ pub async fn sync_workspace_payload(
 }
 
 pub async fn unpin_session(kernel: &Kernel, session_id: &str) -> Result<Payload, KernelError> {
+    let pin_out = kernel
+        .call_service(
+            services::COMPUTE,
+            "get_session_compute",
+            Payload::json(&ComputeSessionReq {
+                session_id: session_id.to_owned(),
+            })?,
+        )
+        .await?;
+    let pin_val: Value = pin_out.parse_json()?;
+    let had_cf_pin = pin_val
+        .get("pin")
+        .and_then(|pin| pin.get("service"))
+        .and_then(Value::as_str)
+        == Some(CF_COMPUTE_SERVICE);
     let req = UnpinSessionReq {
         session_id: session_id.to_owned(),
     };
     let out = kernel
         .call_service(services::COMPUTE, "unpin_session", Payload::json(&req)?)
         .await?;
-    if workspace_owner_kernel(kernel, session_id).await? != WorkspaceOwner::Vfs {
+    if !had_cf_pin || !workspace_owner_kernel(kernel, session_id).await?.is_vfs() {
         let clear_req = ComputeSessionReq {
             session_id: session_id.to_owned(),
         };
@@ -931,6 +987,15 @@ pub async fn clear_session_vfs(ctx: &Context, session_id: &str) -> Result<(), Ke
             )
             .await?;
     }
+    let _ = ctx
+        .call_service(
+            services::WORKSPACE,
+            "clear_hydration",
+            Payload::json(&SnapshotReq {
+                session_id: session_id.to_owned(),
+            })?,
+        )
+        .await?;
     Ok(())
 }
 

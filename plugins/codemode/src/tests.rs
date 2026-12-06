@@ -308,3 +308,42 @@ fn get_hydration_propagates_storage_and_corrupt_record_errors() {
     );
     assert!(matches!(storage_err, Err(err) if err.code == "storage_error"));
 }
+
+#[test]
+fn clear_hydration_removes_stored_hydration_seed() {
+    let host = FakeHost::default();
+    let seed = json!({
+        "session_id": "s1",
+        "hydration": {
+            "remote_url": "https://example.invalid/repo.git",
+            "branch": "main"
+        }
+    });
+    assert!(call(&host, services::WORKSPACE, "set_hydration", seed).is_ok());
+    let stored = call(
+        &host,
+        services::WORKSPACE,
+        "get_hydration",
+        json!({ "session_id": "s1" }),
+    )
+    .ok();
+    assert!(matches!(stored, Some(Value::Object(_))));
+
+    assert!(
+        call(
+            &host,
+            services::WORKSPACE,
+            "clear_hydration",
+            json!({ "session_id": "s1" }),
+        )
+        .is_ok()
+    );
+    let after = call(
+        &host,
+        services::WORKSPACE,
+        "get_hydration",
+        json!({ "session_id": "s1" }),
+    )
+    .ok();
+    assert_eq!(after, Some(Value::Null));
+}
