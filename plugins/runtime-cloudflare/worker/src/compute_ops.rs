@@ -38,52 +38,26 @@ pub fn classify_compute_route<'a>(method: &str, path: &'a str) -> Option<Compute
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct WorkerExportChangesReq {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     repo_subpath: Option<String>,
     base_tree_sha: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     base_commit_sha: Option<String>,
     expected_generation: String,
     expected_workspace_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     max_entries: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     max_file_bytes: Option<usize>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     max_total_bytes: Option<usize>,
 }
 
-#[derive(Debug, Serialize)]
-struct ForwardExportChangesReq {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    repo_subpath: Option<String>,
-    base_tree_sha: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    base_commit_sha: Option<String>,
-    expected_generation: String,
-    expected_workspace_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_entries: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_file_bytes: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max_total_bytes: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct WorkerMarkPublishedReq {
-    #[serde(default)]
-    repo_subpath: Option<String>,
-    snapshot_tree_sha: String,
-    expected_generation: String,
-    expected_workspace_id: String,
-}
-
-#[derive(Debug, Serialize)]
-struct ForwardMarkPublishedReq {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     repo_subpath: Option<String>,
     snapshot_tree_sha: String,
     expected_generation: String,
@@ -141,7 +115,7 @@ pub fn parse_export_changes_forward(raw: &str) -> Result<ValidatedChangesForward
         Some(val) if !val.is_empty() => Some(validate_oid_field(val, "base_commit_sha")?),
         _ => None,
     };
-    let forward = ForwardExportChangesReq {
+    let forward = WorkerExportChangesReq {
         repo_subpath: req.repo_subpath.filter(|s| !s.is_empty()),
         base_tree_sha,
         base_commit_sha,
@@ -170,7 +144,7 @@ pub fn parse_mark_published_forward(raw: &str) -> Result<ValidatedChangesForward
     let (expected_generation, expected_workspace_id) =
         validate_identity_pair(&req.expected_generation, &req.expected_workspace_id)?;
     let snapshot_tree_sha = validate_oid_field(&req.snapshot_tree_sha, "snapshot_tree_sha")?;
-    let forward = ForwardMarkPublishedReq {
+    let forward = WorkerMarkPublishedReq {
         repo_subpath: req.repo_subpath.filter(|s| !s.is_empty()),
         snapshot_tree_sha,
         expected_generation: expected_generation.clone(),

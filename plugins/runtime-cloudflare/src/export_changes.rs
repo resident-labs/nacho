@@ -9,9 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::api::CloudflareConfig;
 use crate::compute_proxy;
-use crate::stream_exec::{
-    StreamExecError, parse_export_http_error, validate_rel_path, validate_session_id,
-};
+use crate::stream_exec::{StreamExecError, parse_export_http_error, validate_rel_path};
 
 pub const MAX_ENTRIES: usize = 200;
 pub const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
@@ -92,6 +90,89 @@ struct EffectiveCaps {
     max_total_bytes: usize,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireExportChangeEntry {
+    kind: String,
+    path: String,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    bytes_base64: Option<String>,
+    #[serde(default)]
+    size_bytes: Option<usize>,
+}
+
+impl WireExportChangeEntry {
+    fn into_entry(self) -> Result<ExportChangeEntry, &'static str> {
+        match self.kind.as_str() {
+            "file" => match (self.mode, self.bytes_base64, self.size_bytes) {
+                (Some(mode), Some(bytes_base64), Some(size_bytes)) => Ok(ExportChangeEntry::File {
+                    path: self.path,
+                    mode,
+                    bytes_base64,
+                    size_bytes,
+                }),
+                _ => Err("file entry requires mode, bytes_base64, and size_bytes"),
+            },
+            "delete" => {
+                if self.mode.is_none()
+                    && self.bytes_base64.is_none()
+                    && self.size_bytes.is_none()
+                {
+                    Ok(ExportChangeEntry::Delete { path: self.path })
+                } else {
+                    Err("delete entry must not carry file fields")
+                }
+            }
+            _ => Err("unknown export change entry kind"),
+        }
+    }
+}
+
+struct BoundedEntriesSeed {
+    max_len: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedEntriesSeed {
+    type Value = Vec<ExportChangeEntry>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(BoundedEntriesVisitor {
+            max_len: self.max_len,
+        })
+    }
+}
+
+struct BoundedEntriesVisitor {
+    max_len: usize,
+}
+
+impl<'de> Visitor<'de> for BoundedEntriesVisitor {
+    type Value = Vec<ExportChangeEntry>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "an entries array of at most {} items", self.max_len)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        loop {
+            if out.len() == self.max_len {
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom(ENTRIES_LIMIT_SENTINEL));
+                }
+                break;
+            }
+            let Some(wire) = seq.next_element::<WireExportChangeEntry>()? else {
+                break;
+            };
+            out.push(wire.into_entry().map_err(de::Error::custom)?);
+        }
+        Ok(out)
+    }
+}
+
 struct BoundedVecSeed<T> {
     max_len: usize,
     sentinel: &'static str,
@@ -125,14 +206,28 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedVecVisitor<T> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut out = Vec::new();
-        while let Some(item) = seq.next_element::<T>()? {
-            if out.len() >= self.max_len {
-                return Err(de::Error::custom(self.sentinel));
+        loop {
+            if out.len() == self.max_len {
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom(self.sentinel));
+                }
+                break;
             }
+            let Some(item) = seq.next_element::<T>()? else {
+                break;
+            };
             out.push(item);
         }
         Ok(out)
     }
+}
+
+fn set_once<T, E: de::Error>(slot: &mut Option<T>, val: T, name: &'static str) -> Result<(), E> {
+    if slot.is_some() {
+        return Err(de::Error::duplicate_field(name));
+    }
+    *slot = Some(val);
+    Ok(())
 }
 
 struct BoundedExportChangesSeed {
@@ -165,29 +260,37 @@ impl<'de> Visitor<'de> for BoundedExportChangesVisitor {
         let mut workspace_id = None;
         let mut base_tree_sha = None;
         let mut snapshot_tree_sha = None;
-        let mut head_sha = None;
-        let mut commit_subjects = Vec::new();
+        let mut head_sha: Option<Option<String>> = None;
+        let mut commit_subjects: Option<Vec<String>> = None;
         let mut entries = None;
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
-                "generation" => generation = Some(map.next_value()?),
-                "workspace_id" => workspace_id = Some(map.next_value()?),
-                "base_tree_sha" => base_tree_sha = Some(map.next_value()?),
-                "snapshot_tree_sha" => snapshot_tree_sha = Some(map.next_value()?),
-                "head_sha" => head_sha = map.next_value()?,
+                "generation" => set_once(&mut generation, map.next_value()?, "generation")?,
+                "workspace_id" => set_once(&mut workspace_id, map.next_value()?, "workspace_id")?,
+                "base_tree_sha" => {
+                    set_once(&mut base_tree_sha, map.next_value()?, "base_tree_sha")?;
+                }
+                "snapshot_tree_sha" => {
+                    set_once(
+                        &mut snapshot_tree_sha,
+                        map.next_value()?,
+                        "snapshot_tree_sha",
+                    )?;
+                }
+                "head_sha" => set_once(&mut head_sha, map.next_value()?, "head_sha")?,
                 "commit_subjects" => {
-                    commit_subjects = map.next_value_seed(BoundedVecSeed::<String> {
+                    let val = map.next_value_seed(BoundedVecSeed::<String> {
                         max_len: MAX_SUBJECTS,
                         sentinel: SUBJECTS_LIMIT_SENTINEL,
                         _marker: PhantomData,
                     })?;
+                    set_once(&mut commit_subjects, val, "commit_subjects")?;
                 }
                 "entries" => {
-                    entries = Some(map.next_value_seed(BoundedVecSeed::<ExportChangeEntry> {
+                    let val = map.next_value_seed(BoundedEntriesSeed {
                         max_len: self.max_entries,
-                        sentinel: ENTRIES_LIMIT_SENTINEL,
-                        _marker: PhantomData,
-                    })?);
+                    })?;
+                    set_once(&mut entries, val, "entries")?;
                 }
                 _ => {
                     let _ = map.next_value::<de::IgnoredAny>()?;
@@ -201,11 +304,26 @@ impl<'de> Visitor<'de> for BoundedExportChangesVisitor {
                 .ok_or_else(|| de::Error::missing_field("base_tree_sha"))?,
             snapshot_tree_sha: snapshot_tree_sha
                 .ok_or_else(|| de::Error::missing_field("snapshot_tree_sha"))?,
-            head_sha,
-            commit_subjects,
+            head_sha: head_sha.flatten(),
+            commit_subjects: commit_subjects.unwrap_or_default(),
             entries: entries.ok_or_else(|| de::Error::missing_field("entries"))?,
         })
     }
+}
+
+fn validate_session_segment(session_id: &str) -> Result<(), StreamExecError> {
+    if session_id.is_empty()
+        || matches!(session_id, "." | "..")
+        || !session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+    {
+        return Err(StreamExecError::new(
+            "invalid_session_id",
+            "session_id must be a single ASCII unreserved path segment",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_oid(raw: &str, field: &str) -> Result<String, StreamExecError> {
@@ -266,7 +384,7 @@ pub(crate) async fn export_changes_direct(
     config: &CloudflareConfig,
     req: &ExportChangesReq,
 ) -> Result<ExportChangesRes, StreamExecError> {
-    validate_session_id(&req.session_id)?;
+    validate_session_segment(&req.session_id)?;
     let (expected_gen, expected_ws) =
         validate_identity(&req.expected_generation, &req.expected_workspace_id)?;
     let base_tree_sha = validate_oid(&req.base_tree_sha, "base_tree_sha")?;
@@ -373,7 +491,7 @@ pub(crate) async fn mark_published_direct(
     config: &CloudflareConfig,
     req: &MarkPublishedReq,
 ) -> Result<MarkPublishedRes, StreamExecError> {
-    validate_session_id(&req.session_id)?;
+    validate_session_segment(&req.session_id)?;
     let (expected_gen, expected_ws) =
         validate_identity(&req.expected_generation, &req.expected_workspace_id)?;
     let snapshot_tree_sha = validate_oid(&req.snapshot_tree_sha, "snapshot_tree_sha")?;

@@ -270,3 +270,128 @@ fn rejects_malformed_head_sha_unsorted_duplicate_and_identity_mismatch() {
         let _ = server.await;
     });
 }
+
+#[test]
+fn rejects_unknown_entry_field_and_mismatched_delete_fields() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let mut unknown_field = valid_export_body();
+        unknown_field["entries"] = json!([{
+            "kind": "delete",
+            "path": "a.txt",
+            "extra": "unexpected"
+        }]);
+        let mut delete_with_mode = valid_export_body();
+        delete_with_mode["entries"] = json!([{
+            "kind": "delete",
+            "path": "a.txt",
+            "mode": "100644"
+        }]);
+        let mut unknown_kind = valid_export_body();
+        unknown_kind["entries"] = json!([{
+            "kind": "rename",
+            "path": "a.txt"
+        }]);
+        let (addr, _, server) = spawn_json_server(vec![
+            (200, unknown_field.to_string()),
+            (200, delete_with_mode.to_string()),
+            (200, unknown_kind.to_string()),
+        ])
+        .await;
+        let cfg = test_config(addr);
+        let req = sample_req();
+        for _ in 0..3 {
+            assert_eq!(
+                export_changes_direct(&cfg, &req).await.unwrap_err().code,
+                "cloudflare_decode"
+            );
+        }
+        let _ = server.await;
+    });
+}
+
+#[test]
+fn rejects_duplicate_or_missing_envelope_fields_and_invalid_session_id() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let dup_env = format!(
+            "{{\"generation\":\"boot-1\",\"generation\":\"boot-1\",\"workspace_id\":\"ws-1\",\"base_tree_sha\":\"{BASE_TREE}\",\"snapshot_tree_sha\":\"{BASE_TREE}\",\"entries\":[]}}"
+        );
+        let missing_env = format!(
+            "{{\"generation\":\"boot-1\",\"base_tree_sha\":\"{BASE_TREE}\",\"snapshot_tree_sha\":\"{BASE_TREE}\",\"entries\":[]}}"
+        );
+        let (addr, _, server) = spawn_json_server(vec![(200, dup_env), (200, missing_env)]).await;
+        let cfg = test_config(addr);
+        let req = sample_req();
+        let bad_sid = ExportChangesReq {
+            session_id: "bad%2fsid".to_owned(),
+            ..req.clone()
+        };
+        assert_eq!(
+            export_changes_direct(&cfg, &bad_sid).await.unwrap_err().code,
+            "invalid_session_id"
+        );
+        assert_eq!(
+            export_changes_direct(&cfg, &req).await.unwrap_err().code,
+            "cloudflare_decode"
+        );
+        assert_eq!(
+            export_changes_direct(&cfg, &req).await.unwrap_err().code,
+            "cloudflare_decode"
+        );
+        let _ = server.await;
+    });
+}
+
+#[test]
+fn rejects_invalid_entry_mode_path_base64_caps_and_oversized_error() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let mut bad_mode = valid_export_body();
+        bad_mode["entries"] = json!([{
+            "kind": "file", "path": "sub", "mode": "160000", "bytes_base64": "aGVsbG8=", "size_bytes": 5
+        }]);
+        let mut bad_path = valid_export_body();
+        bad_path["entries"] = json!([{ "kind": "delete", "path": ".git/config" }]);
+        let mut bad_b64 = valid_export_body();
+        bad_b64["entries"] = json!([{
+            "kind": "file", "path": "a.txt", "mode": "100644", "bytes_base64": "!!!bad!!!", "size_bytes": 5
+        }]);
+        let mut two_files = valid_export_body();
+        two_files["entries"] = json!([
+            { "kind": "file", "path": "a.txt", "mode": "100644", "bytes_base64": "aGVsbG8=", "size_bytes": 5 },
+            { "kind": "file", "path": "b.txt", "mode": "100644", "bytes_base64": "aGVsbG8=", "size_bytes": 5 }
+        ]);
+        let (addr, _, server) = spawn_json_server(vec![
+            (200, bad_mode.to_string()),
+            (200, bad_path.to_string()),
+            (200, bad_b64.to_string()),
+            (200, two_files.to_string()),
+            (200, two_files.to_string()),
+            (500, "E".repeat(128 * 1024)),
+        ])
+        .await;
+        let cfg = test_config(addr);
+        let req = sample_req();
+        assert_eq!(export_changes_direct(&cfg, &req).await.unwrap_err().code, "unsupported_entry_type");
+        assert_eq!(export_changes_direct(&cfg, &req).await.unwrap_err().code, "cloudflare_decode");
+        assert_eq!(export_changes_direct(&cfg, &req).await.unwrap_err().code, "cloudflare_decode");
+        let per_file = ExportChangesReq { max_file_bytes: 3, ..req.clone() };
+        assert_eq!(export_changes_direct(&cfg, &per_file).await.unwrap_err().code, "payload_too_large");
+        let sum_cap = ExportChangesReq { max_total_bytes: 8, ..req.clone() };
+        assert_eq!(export_changes_direct(&cfg, &sum_cap).await.unwrap_err().code, "payload_too_large");
+        let err_500 = export_changes_direct(&cfg, &req).await.unwrap_err();
+        assert_eq!(err_500.code, "cloudflare_http");
+        assert!(err_500.message.len() < 1024);
+        let _ = server.await;
+    });
+}

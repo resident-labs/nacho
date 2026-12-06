@@ -244,11 +244,19 @@ fn resolve_repo_root(workspace_dir: &Path, subpath: Option<&str>) -> ExportResul
         }
         _ => workspace_dir.to_path_buf(),
     };
-    if !root.join(".git").exists() {
+    let git_path = root.join(".git");
+    if !git_path.exists() {
         return Err(export_err(
             StatusCode::BAD_REQUEST,
             "not_a_git_repo",
             "checkout must contain a .git repository",
+        ));
+    }
+    if !git_path.is_dir() {
+        return Err(export_err(
+            StatusCode::BAD_REQUEST,
+            "unsupported_checkout_layout",
+            "linked worktrees and .git indirection files are not supported",
         ));
     }
     Ok(root)
@@ -673,40 +681,59 @@ async fn seed_temp_index(git: &GitRunner<'_>) -> ExportResult<TempIndexFile> {
         return Ok(tmp_index);
     }
     let _ = std::fs::remove_file(tmp_index.path());
-    let out = git
+    seed_index_without_existing_file(git, tmp_index.path()).await?;
+    Ok(tmp_index)
+}
+
+async fn seed_index_without_existing_file(git: &GitRunner<'_>, tmp_index: &Path) -> ExportResult<()> {
+    let caps = StreamCaps {
+        max_stdout_bytes: 1024,
+        max_nul_records: None,
+        overflow_code: "git_error",
+    };
+    if resolve_head_commit(git).await?.is_some() {
+        let out = git
+            .run(&["read-tree", "HEAD"], Some(tmp_index), None, caps)
+            .await?;
+        if !out.success {
+            return Err(export_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "index_seed_failed",
+                stderr_summary(&out.stderr, "failed to seed temporary index from HEAD"),
+            ));
+        }
+        return Ok(());
+    }
+    let sym = git
         .run(
-            &["read-tree", "HEAD"],
-            Some(tmp_index.path()),
+            &["symbolic-ref", "-q", "HEAD"],
+            None,
             None,
             StreamCaps {
-                max_stdout_bytes: 1024,
+                max_stdout_bytes: 256,
                 max_nul_records: None,
                 overflow_code: "git_error",
             },
         )
         .await?;
-    if !out.success {
-        let empty = git
-            .run(
-                &["read-tree", "--empty"],
-                Some(tmp_index.path()),
-                None,
-                StreamCaps {
-                    max_stdout_bytes: 1024,
-                    max_nul_records: None,
-                    overflow_code: "git_error",
-                },
-            )
-            .await?;
-        if !empty.success {
-            return Err(export_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "index_seed_failed",
-                stderr_summary(&empty.stderr, "failed to initialize temporary index"),
-            ));
-        }
+    if !sym.success {
+        return Err(export_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "index_seed_failed",
+            "cannot seed temporary index without .git/index or valid HEAD",
+        ));
     }
-    Ok(tmp_index)
+    let empty = git
+        .run(&["read-tree", "--empty"], Some(tmp_index), None, caps)
+        .await?;
+    if !empty.success {
+        return Err(export_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "index_seed_failed",
+            stderr_summary(&empty.stderr, "failed to initialize empty temporary index"),
+        ));
+    }
+    Ok(())
 }
 
 async fn check_unmerged_index(git: &GitRunner<'_>, tmp_index: &Path) -> ExportResult<()> {
@@ -760,7 +787,7 @@ async fn discover_candidates(
             },
         )
         .await?;
-    if !diff_out.success {
+    if !diff_out.success || !diff_out.stderr.is_empty() {
         return Err(export_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "git_error",
@@ -780,7 +807,7 @@ async fn discover_candidates(
             },
         )
         .await?;
-    if !others_out.success {
+    if !others_out.success || !others_out.stderr.is_empty() {
         return Err(export_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "git_error",
@@ -813,6 +840,17 @@ fn parse_nul_paths(bytes: &[u8], out: &mut BTreeSet<String>) -> ExportResult<()>
     Ok(())
 }
 
+fn is_missing_or_not_dir(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ENOTDIR) {
+        return true;
+    }
+    false
+}
+
 async fn partition_candidates(
     git: &GitRunner<'_>,
     tmp_index: &Path,
@@ -824,7 +862,14 @@ async fn partition_candidates(
     for path in candidates {
         let full = git.repo_root.join(path);
         match std::fs::symlink_metadata(&full) {
-            Err(_) => removals.push(path.clone()),
+            Err(err) if is_missing_or_not_dir(&err) => removals.push(path.clone()),
+            Err(err) => {
+                return Err(export_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "stat_failed",
+                    format!("failed to inspect {path}: {err}"),
+                ));
+            }
             Ok(meta) if meta.is_dir() => {
                 classify_directory_candidate(git, tmp_index, path, &mut removals).await?;
             }

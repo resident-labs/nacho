@@ -569,3 +569,38 @@ async fn rejects_submodule_missing_base_tree_identity_mismatch_and_delta_caps() 
     assert_eq!(st3, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(res3["error"], json!("payload_too_large"));
 }
+
+#[tokio::test]
+async fn rejects_linked_worktree_git_file_with_unsupported_checkout_layout() {
+    let repo = setup_repo(&[("a.txt", b"ok\n")]).await;
+    let moved_git = repo._dir.path().join("real-git-dir");
+    std::fs::rename(repo.ws.join(".git"), &moved_git).unwrap_or_else(|_| unreachable!());
+    std::fs::write(
+        repo.ws.join(".git"),
+        format!("gitdir: {}\n", moved_git.display()),
+    )
+    .unwrap_or_else(|_| unreachable!());
+    let (st, res) = post_export(&repo, &repo.base_tree).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(res["error"], json!("unsupported_checkout_layout"));
+}
+
+#[tokio::test]
+async fn fails_closed_when_configured_excludes_file_is_unreadable() {
+    let repo = setup_repo(&[("a.txt", b"ok\n")]).await;
+    let bad_excludes_dir = repo._dir.path().join("unreadable-excludes-dir");
+    std::fs::create_dir_all(&bad_excludes_dir).unwrap_or_else(|_| unreachable!());
+    git_ok(
+        &repo.ws,
+        &[
+            "config",
+            "core.excludesFile",
+            &bad_excludes_dir.to_string_lossy(),
+        ],
+    );
+    std::fs::write(repo.ws.join("untracked.txt"), b"secret\n")
+        .unwrap_or_else(|_| unreachable!());
+    let (st, res) = post_export(&repo, &repo.base_tree).await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(res["error"], json!("git_error"));
+}
