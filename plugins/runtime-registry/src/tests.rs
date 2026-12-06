@@ -19,6 +19,7 @@ use crate::manifest::ID;
 use crate::native::RuntimeRegistryNativePlugin;
 
 mod lifecycle;
+mod strict_dispatch;
 mod switch_guard;
 
 #[derive(Default)]

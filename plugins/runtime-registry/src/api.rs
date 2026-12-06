@@ -135,14 +135,23 @@ async fn list_thread_runtimes<H: Host>(host: &H) -> Result<Value, HostError> {
 }
 
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {
-    let target = resolve_turn_target(host, &request.session_id).await?;
-    store::put(host, THREADS_NAMESPACE, &request.session_id, &target.id).await?;
-    emit_updated(host).await?;
+    let target = match request.expected_runtime_id.as_deref() {
+        Some(expected) => resolve_strict_target(host, &request.session_id, expected).await?,
+        None => {
+            let target = resolve_turn_target(host, &request.session_id).await?;
+            store::put(host, THREADS_NAMESPACE, &request.session_id, &target.id).await?;
+            emit_updated(host).await?;
+            target
+        }
+    };
     forward(host, &target.service, "run_turn", &request).await
 }
 
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
-    let target = resolve_turn_target(host, &request.session_id).await?;
+    let target = match request.expected_runtime_id.as_deref() {
+        Some(expected) => resolve_strict_target(host, &request.session_id, expected).await?,
+        None => resolve_turn_target(host, &request.session_id).await?,
+    };
     forward(host, &target.service, "resume", &request).await
 }
 
@@ -191,6 +200,33 @@ where
     Req: Serialize,
 {
     host.call(service, method, encode(request)?).await
+}
+
+async fn resolve_strict_target<H: Host>(
+    host: &H,
+    session_id: &str,
+    expected_runtime_id: &str,
+) -> Result<RuntimeTarget, HostError> {
+    let (runtimes, _) = snapshot(host).await?;
+    let assigned: Option<String> = store::get(host, THREADS_NAMESPACE, session_id).await?;
+    if assigned.as_deref() != Some(expected_runtime_id) {
+        return Err(HostError::new(
+            "runtime_assignment_mismatch",
+            format!(
+                "thread {session_id} is bound to {:?}, expected {expected_runtime_id}",
+                assigned.as_deref()
+            ),
+        ));
+    }
+    runtimes
+        .into_iter()
+        .find(|target| target.id == expected_runtime_id)
+        .ok_or_else(|| {
+            HostError::new(
+                "runtime_assignment_mismatch",
+                format!("expected runtime {expected_runtime_id} is not active"),
+            )
+        })
 }
 
 async fn resolve_turn_target<H: Host>(

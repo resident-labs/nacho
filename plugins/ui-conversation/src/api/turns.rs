@@ -109,6 +109,7 @@ async fn run_prompt<H: Host>(
         step_budget: None,
         supports_vision: Some(resolved.supports_vision),
         context_window: resolved.context_window,
+        expected_runtime_id: None,
     };
     finish_turn_dispatch(host, &mut studio, &request).await
 }
@@ -244,6 +245,7 @@ pub(super) async fn resume<H: Host>(host: &H) -> Result<UiActionRes, HostError> 
     let request = ResumeReq {
         session_id,
         step_budget: None,
+        expected_runtime_id: None,
     };
     let response = dispatch_resume(host, &request).await?;
     state::emit_updated(host).await?;

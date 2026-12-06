@@ -225,6 +225,7 @@ async fn durable_loop_survives_full_kernel_restart_and_hot_swap() -> Result<(), 
             step_budget: Some(1),
             supports_vision: None,
             context_window: None,
+            expected_runtime_id: None,
         },
     )
     .await?;
@@ -240,6 +241,7 @@ async fn durable_loop_survives_full_kernel_restart_and_hot_swap() -> Result<(), 
         &ResumeReq {
             session_id: "s1".into(),
             step_budget: None,
+            expected_runtime_id: None,
         },
     )
     .await?;

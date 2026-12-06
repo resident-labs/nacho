@@ -30,6 +30,7 @@ fn resume_request() -> ResumeReq {
     ResumeReq {
         session_id: "session".to_owned(),
         step_budget: None,
+        expected_runtime_id: None,
     }
 }
 

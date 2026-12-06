@@ -72,6 +72,7 @@ fn request(max_steps: u32, step_budget: Option<u32>) -> RunTurnReq {
         step_budget,
         supports_vision: None,
         context_window: None,
+        expected_runtime_id: None,
     }
 }
 
@@ -845,6 +846,7 @@ fn resume_continues_from_saved_phase() {
         ResumeReq {
             session_id: "session".to_owned(),
             step_budget: Some(1),
+            expected_runtime_id: None,
         },
     ))
     .ok();
@@ -858,6 +860,7 @@ fn resume_continues_from_saved_phase() {
         ResumeReq {
             session_id: "session".to_owned(),
             step_budget: None,
+            expected_runtime_id: None,
         },
     ))
     .ok();
@@ -881,6 +884,7 @@ fn resume_without_checkpoint_errors() {
         ResumeReq {
             session_id: "session".to_owned(),
             step_budget: None,
+            expected_runtime_id: None,
         },
     ));
     assert!(result.is_err());
@@ -903,6 +907,7 @@ fn resume_terminal_returns_zero_steps() {
         ResumeReq {
             session_id: "session".to_owned(),
             step_budget: None,
+            expected_runtime_id: None,
         },
     ))
     .ok();
@@ -1084,6 +1089,7 @@ fn cancel_before_resume_stops_cleanly() {
         ResumeReq {
             session_id: "session".to_owned(),
             step_budget: None,
+            expected_runtime_id: None,
         },
     ))
     .ok();

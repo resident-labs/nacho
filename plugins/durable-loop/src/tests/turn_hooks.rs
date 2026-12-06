@@ -31,6 +31,7 @@ fn pre_turn_model_override_is_used_after_resume() {
         ResumeReq {
             session_id: parked.session_id,
             step_budget: None,
+            expected_runtime_id: None,
         },
     ))
     .unwrap();
@@ -152,6 +153,7 @@ fn resume_cannot_run_an_aborted_turn_after_user_event_append_fails() {
         ResumeReq {
             session_id: "session".to_owned(),
             step_budget: None,
+            expected_runtime_id: None,
         },
     ))
     .unwrap();

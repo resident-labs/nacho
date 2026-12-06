@@ -273,6 +273,7 @@ pub(crate) async fn run_session_turn<H: Host>(
         step_budget: None,
         supports_vision: None,
         context_window: None,
+        expected_runtime_id: None,
     };
     match call_json::<_, _, TurnRes>(host, services::RUNTIMES, "run_turn", &request).await {
         Ok(turn) => Ok(turn),

@@ -337,6 +337,7 @@ fn resume_after_interrupted_external_turn_fails_without_dispatch_and_clear_recov
             ResumeReq {
                 session_id: "session".to_owned(),
                 step_budget: None,
+                expected_runtime_id: None,
             },
         ))
         .unwrap_err();
@@ -352,6 +353,7 @@ fn resume_after_interrupted_external_turn_fails_without_dispatch_and_clear_recov
         ResumeReq {
             session_id: "session".to_owned(),
             step_budget: None,
+            expected_runtime_id: None,
         },
     ))
     .expect("resume");
@@ -452,6 +454,7 @@ fn denied_turn_neither_persists_nor_dispatches_external_service() {
         ResumeReq {
             session_id: "session".to_owned(),
             step_budget: None,
+            expected_runtime_id: None,
         },
     ))
     .unwrap();
@@ -520,6 +523,7 @@ fn admitted_native_turn_append_failure_recovers_via_resume() {
         ResumeReq {
             session_id: "session".to_owned(),
             step_budget: None,
+            expected_runtime_id: None,
         },
     ))
     .expect("resume");
