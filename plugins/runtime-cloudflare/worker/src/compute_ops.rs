@@ -8,7 +8,7 @@ use nacho_contracts::compute::{
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
-use nacho_contracts::workspace::{DeleteFileReq, SnapshotReq, SnapshotRes, WriteFileReq};
+use nacho_contracts::workspace::{DeleteFileReq, WriteFileReq};
 use nacho_kernel::{Context, Kernel, KernelError, Payload};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 pub const CF_PROVIDER_ID: &str = "cloudflare";
 pub const CF_COMPUTE_SERVICE: &str = "service.compute.cloudflare";
 pub const PROMOTION_STALE_MS: u64 = 120_000;
+pub const RESETTING_STALE_MS: u64 = 120_000;
 const OWNER_NAMESPACE: &str = "compute_cf_owner";
 const WORKSPACE_ROOT: &str = "/workspace";
 const PROMOTION_WAIT_MAX_ATTEMPTS: usize = 100;
@@ -27,6 +28,7 @@ pub enum WorkspaceOwner {
     Vfs { reset_gen: u64 },
     Promoting { since: u64, reset_gen: u64 },
     Container { reset_gen: u64 },
+    Resetting { since: u64, reset_gen: u64 },
 }
 
 impl WorkspaceOwner {
@@ -34,7 +36,8 @@ impl WorkspaceOwner {
         match self {
             Self::Vfs { reset_gen }
             | Self::Promoting { reset_gen, .. }
-            | Self::Container { reset_gen } => reset_gen,
+            | Self::Container { reset_gen }
+            | Self::Resetting { reset_gen, .. } => reset_gen,
         }
     }
 
@@ -45,6 +48,18 @@ impl WorkspaceOwner {
     pub fn is_container(self) -> bool {
         matches!(self, Self::Container { .. })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearAdmission {
+    Admitted {
+        reset_gen: u64,
+        since: u64,
+        prior_owner: Option<WorkspaceOwner>,
+    },
+    Coalesced {
+        reset_gen: u64,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -458,6 +473,10 @@ pub fn parse_workspace_owner(value: Option<Value>) -> WorkspaceOwner {
             since: record.since,
             reset_gen: record.reset_gen,
         },
+        Some("resetting") => WorkspaceOwner::Resetting {
+            since: record.since,
+            reset_gen: record.reset_gen,
+        },
         Some(_) => WorkspaceOwner::Vfs {
             reset_gen: record.reset_gen,
         },
@@ -515,6 +534,9 @@ pub async fn set_workspace_owner(
         WorkspaceOwner::Container { reset_gen } => {
             json!({ "state": "container", "reset_gen": reset_gen })
         }
+        WorkspaceOwner::Resetting { since, reset_gen } => {
+            json!({ "state": "resetting", "since": since, "reset_gen": reset_gen })
+        }
     };
     let req = KvPutReq {
         namespace: OWNER_NAMESPACE.to_owned(),
@@ -529,6 +551,10 @@ pub async fn set_workspace_owner(
 
 pub fn is_promotion_stale(since: u64) -> bool {
     now_ms().saturating_sub(since) >= PROMOTION_STALE_MS
+}
+
+pub fn is_resetting_stale(since: u64) -> bool {
+    since == 0 || now_ms().saturating_sub(since) >= RESETTING_STALE_MS
 }
 
 pub async fn wait_for_promotion_settle(
@@ -547,20 +573,223 @@ pub async fn wait_for_promotion_settle(
     workspace_owner(ctx, session_id).await
 }
 
+pub async fn wait_for_reset_settle(
+    ctx: &Context,
+    session_id: &str,
+) -> Result<WorkspaceOwner, KernelError> {
+    for _ in 0..PROMOTION_WAIT_MAX_ATTEMPTS {
+        let owner = workspace_owner(ctx, session_id).await?;
+        match owner {
+            WorkspaceOwner::Resetting { since, .. } if !is_resetting_stale(since) => {
+                promotion_poll_delay().await;
+            }
+            settled => return Ok(settled),
+        }
+    }
+    workspace_owner(ctx, session_id).await
+}
+
+pub fn reset_completed(owner: WorkspaceOwner, target_gen: u64) -> bool {
+    !matches!(owner, WorkspaceOwner::Resetting { .. }) && owner.reset_gen() >= target_gen
+}
+
+fn check_settled_workspace_owner(owner: WorkspaceOwner) -> Result<WorkspaceOwner, KernelError> {
+    match owner {
+        WorkspaceOwner::Resetting { .. } => Err(workspace_resetting_err()),
+        WorkspaceOwner::Promoting { .. } => Err(promotion_in_progress_err()),
+        settled => Ok(settled),
+    }
+}
+
+pub async fn admit_workspace_route(
+    ctx: &Context,
+    session_id: &str,
+) -> Result<WorkspaceOwner, KernelError> {
+    let owner = match workspace_owner(ctx, session_id).await? {
+        WorkspaceOwner::Resetting { .. } => wait_for_reset_settle(ctx, session_id).await?,
+        WorkspaceOwner::Promoting { .. } => wait_for_promotion_settle(ctx, session_id).await?,
+        other => other,
+    };
+    check_settled_workspace_owner(owner)
+}
+
+pub async fn admit_workspace_route_kernel(
+    kernel: &Kernel,
+    session_id: &str,
+) -> Result<WorkspaceOwner, KernelError> {
+    for _ in 0..PROMOTION_WAIT_MAX_ATTEMPTS {
+        match workspace_owner_kernel(kernel, session_id).await? {
+            WorkspaceOwner::Resetting { since, .. } if !is_resetting_stale(since) => {
+                promotion_poll_delay().await;
+            }
+            WorkspaceOwner::Promoting { since, .. } if !is_promotion_stale(since) => {
+                promotion_poll_delay().await;
+            }
+            settled => return check_settled_workspace_owner(settled),
+        }
+    }
+    check_settled_workspace_owner(workspace_owner_kernel(kernel, session_id).await?)
+}
+
+pub async fn dispatch_session_sleep<T, F, Fut>(
+    kernel: &Kernel,
+    session_id: &str,
+    sleep_fn: F,
+) -> Result<T, KernelError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = T>,
+{
+    validate_session_segment(session_id)?;
+    let _ = admit_workspace_route_kernel(kernel, session_id).await?;
+    Ok(sleep_fn(session_id.to_owned()).await)
+}
+
+pub async fn dispatch_compute_sleep<T, F, Fut>(
+    ctx: &Context,
+    input: Payload,
+    sleep_fn: F,
+) -> Result<Payload, KernelError>
+where
+    T: Serialize,
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<T, KernelError>>,
+{
+    let req: ComputeSessionReq = input.parse_json()?;
+    let _ = admit_workspace_route(ctx, &req.session_id).await?;
+    let status = sleep_fn(req.session_id).await?;
+    Payload::json(&status)
+}
+
+pub async fn wait_for_clear_completion(
+    ctx: &Context,
+    session_id: &str,
+    target_gen: u64,
+) -> Result<(), KernelError> {
+    let settled = wait_for_reset_settle(ctx, session_id).await?;
+    if reset_completed(settled, target_gen) {
+        return Ok(());
+    }
+    if matches!(settled, WorkspaceOwner::Resetting { .. }) {
+        return Err(workspace_resetting_err());
+    }
+    Err(KernelError::plugin(
+        "container_busy",
+        "Session workspace reset failed because container was busy",
+    ))
+}
+
+#[cfg(test)]
 pub async fn is_session_promoted(ctx: &Context, session_id: &str) -> Result<bool, KernelError> {
     Ok(workspace_owner(ctx, session_id).await?.is_container())
 }
 
-pub async fn clear_session_promoted(ctx: &Context, session_id: &str) -> Result<(), KernelError> {
-    let prev = workspace_owner(ctx, session_id).await?;
+pub async fn begin_workspace_clear(
+    ctx: &Context,
+    session_id: &str,
+) -> Result<ClearAdmission, KernelError> {
+    match workspace_owner(ctx, session_id).await? {
+        WorkspaceOwner::Resetting { since, reset_gen } if !is_resetting_stale(since) => {
+            Ok(ClearAdmission::Coalesced { reset_gen })
+        }
+        WorkspaceOwner::Resetting {
+            since: prev_since,
+            reset_gen,
+        } => {
+            let since = now_ms().max(prev_since.saturating_add(1));
+            set_workspace_owner(
+                ctx,
+                session_id,
+                WorkspaceOwner::Resetting { since, reset_gen },
+            )
+            .await?;
+            Ok(ClearAdmission::Admitted {
+                reset_gen,
+                since,
+                prior_owner: None,
+            })
+        }
+        prior => {
+            let next_gen = prior.reset_gen().saturating_add(1);
+            let since = now_ms().max(1);
+            set_workspace_owner(
+                ctx,
+                session_id,
+                WorkspaceOwner::Resetting {
+                    since,
+                    reset_gen: next_gen,
+                },
+            )
+            .await?;
+            Ok(ClearAdmission::Admitted {
+                reset_gen: next_gen,
+                since,
+                prior_owner: Some(prior),
+            })
+        }
+    }
+}
+
+pub async fn rollback_workspace_clear_on_busy(
+    ctx: &Context,
+    session_id: &str,
+    reserved_gen: u64,
+    reserved_since: u64,
+    prior_owner: Option<WorkspaceOwner>,
+) -> Result<(), KernelError> {
+    let Some(prior) = prior_owner else {
+        return Ok(());
+    };
+    if matches!(
+        workspace_owner(ctx, session_id).await?,
+        WorkspaceOwner::Resetting { since, reset_gen }
+            if since == reserved_since && reset_gen == reserved_gen
+    ) {
+        set_workspace_owner(ctx, session_id, prior).await?;
+    }
+    Ok(())
+}
+
+pub async fn finish_workspace_clear(
+    ctx: &Context,
+    session_id: &str,
+    reserved_gen: u64,
+    reserved_since: u64,
+) -> Result<bool, KernelError> {
+    let is_owner = matches!(
+        workspace_owner(ctx, session_id).await?,
+        WorkspaceOwner::Resetting { since, reset_gen }
+            if since == reserved_since && reset_gen == reserved_gen
+    );
+    if !is_owner {
+        return Ok(false);
+    }
+    let _ = ctx
+        .call_service(
+            services::WORKSPACE,
+            "clear_vfs",
+            Payload::json(&ComputeSessionReq {
+                session_id: session_id.to_owned(),
+            })?,
+        )
+        .await?;
+    let still_owner = matches!(
+        workspace_owner(ctx, session_id).await?,
+        WorkspaceOwner::Resetting { since, reset_gen }
+            if since == reserved_since && reset_gen == reserved_gen
+    );
+    if !still_owner {
+        return Ok(false);
+    }
     set_workspace_owner(
         ctx,
         session_id,
         WorkspaceOwner::Vfs {
-            reset_gen: prev.reset_gen().saturating_add(1),
+            reset_gen: reserved_gen,
         },
     )
-    .await
+    .await?;
+    Ok(true)
 }
 
 pub fn is_javascript_language(language: &str) -> bool {
@@ -591,6 +820,13 @@ pub fn workspace_reset_err() -> KernelError {
     )
 }
 
+pub fn workspace_resetting_err() -> KernelError {
+    KernelError::plugin(
+        "workspace_resetting",
+        "Session workspace reset is in progress; retry the request",
+    )
+}
+
 pub fn plugin_error_status(code: &str) -> u16 {
     match code {
         "unknown_method" => 404,
@@ -599,7 +835,9 @@ pub fn plugin_error_status(code: &str) -> u16 {
         | "clear_pending"
         | "checkout_uninitialized"
         | "js_unavailable_after_promotion"
-        | "promotion_in_progress" => 409,
+        | "promotion_in_progress"
+        | "workspace_reset"
+        | "workspace_resetting" => 409,
         "workspace_too_large" | "snapshot_too_large" | "sizes_too_large" | "response_too_large" => {
             413
         }
@@ -694,6 +932,12 @@ where
     Fut: Future<Output = Result<(), KernelError>>,
 {
     let mut owner = workspace_owner(ctx, session_id).await?;
+    if matches!(owner, WorkspaceOwner::Resetting { .. }) {
+        owner = wait_for_reset_settle(ctx, session_id).await?;
+        if matches!(owner, WorkspaceOwner::Resetting { .. }) {
+            return Err(workspace_resetting_err());
+        }
+    }
     if !needs_container && matches!(owner, WorkspaceOwner::Promoting { .. }) {
         owner = wait_for_promotion_settle(ctx, session_id).await?;
         match owner {
@@ -703,6 +947,9 @@ where
             }
             WorkspaceOwner::Promoting { .. } => {
                 return Err(promotion_in_progress_err());
+            }
+            WorkspaceOwner::Resetting { .. } => {
+                return Err(workspace_resetting_err());
             }
             WorkspaceOwner::Container { .. } | WorkspaceOwner::Vfs { .. } => {}
         }
@@ -827,11 +1074,12 @@ pub async fn sync_workspace_payload(
     session_id: &str,
     body: &Value,
 ) -> Result<(usize, bool), KernelError> {
+    let owner = admit_workspace_route_kernel(kernel, session_id).await?;
     let baseline = body
         .get("baseline")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if baseline && !workspace_owner_kernel(kernel, session_id).await?.is_vfs() {
+    if baseline && !owner.is_vfs() {
         return Ok((0, true));
     }
     let mut count = 0_usize;
@@ -993,41 +1241,6 @@ pub async fn invoke_tool(
     nacho_compute_local::invoke_builtin_tool(ctx, request).await
 }
 
-pub async fn clear_session_vfs(ctx: &Context, session_id: &str) -> Result<(), KernelError> {
-    let snap_out = ctx
-        .call_service(
-            services::WORKSPACE,
-            "snapshot",
-            Payload::json(&SnapshotReq {
-                session_id: session_id.to_owned(),
-            })?,
-        )
-        .await?;
-    let snap: SnapshotRes = snap_out.parse_json()?;
-    for path in snap.files.keys() {
-        let _ = ctx
-            .call_service(
-                services::WORKSPACE,
-                "delete_file",
-                Payload::json(&DeleteFileReq {
-                    session_id: session_id.to_owned(),
-                    path: path.clone(),
-                })?,
-            )
-            .await?;
-    }
-    let _ = ctx
-        .call_service(
-            services::WORKSPACE,
-            "clear_hydration",
-            Payload::json(&SnapshotReq {
-                session_id: session_id.to_owned(),
-            })?,
-        )
-        .await?;
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -1047,7 +1260,6 @@ mod tests {
     #[derive(Default)]
     struct FakeWorkspace {
         files: Mutex<BTreeMap<String, String>>,
-        fail_delete: Mutex<bool>,
     }
 
     impl PluginInstance for FakeWorkspace {
@@ -1089,14 +1301,7 @@ mod tests {
                         self.files.lock().unwrap().insert(req.path, req.content);
                         Payload::json(&Value::Null)
                     }
-                    "snapshot" => {
-                        let files = self.files.lock().unwrap().clone();
-                        Payload::json(&SnapshotRes { files })
-                    }
                     "delete_file" => {
-                        if *self.fail_delete.lock().unwrap() {
-                            return Err(KernelError::plugin("delete_failed", "disk error"));
-                        }
                         let req: DeleteFileReq = input.parse_json()?;
                         self.files.lock().unwrap().remove(&req.path);
                         Payload::json(&Value::Null)
@@ -1174,18 +1379,6 @@ mod tests {
             ws.files.lock().unwrap().get("app.rs").map(String::as_str),
             Some("fn main() {}")
         );
-    }
-
-    #[test]
-    fn clear_session_vfs_fails_closed_on_delete_error() {
-        let (ws, ctx) = boot_test_ctx();
-        ws.files
-            .lock()
-            .unwrap()
-            .insert("keep.txt".to_owned(), "data".to_owned());
-        *ws.fail_delete.lock().unwrap() = true;
-        let err = run(clear_session_vfs(&ctx, "s1")).unwrap_err();
-        assert!(matches!(err, KernelError::Plugin { ref code, .. } if code == "delete_failed"));
     }
 
     #[test]

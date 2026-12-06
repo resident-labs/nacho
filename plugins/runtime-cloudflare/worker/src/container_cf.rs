@@ -281,6 +281,7 @@ pub async fn hydrate_for_ensure(
     session_id: &str,
     files: BTreeMap<String, String>,
     hydration: Option<RepoHydration>,
+    reset_gen: u64,
 ) -> Result<(), DoHttpError> {
     let stub = container_stub(env, session_id).map_err(|message| DoHttpError {
         status: 503,
@@ -297,7 +298,7 @@ pub async fn hydrate_for_ensure(
         cwd: None,
         hydration,
     };
-    post_full_hydrate_http(&stub, &req, &[]).await?;
+    post_full_hydrate_http(&stub, &req, &[], reset_gen).await?;
     Ok(())
 }
 
@@ -388,7 +389,7 @@ pub async fn sleep(env: &Env, session_id: &str) -> Result<ComputeStatus, DoHttpE
     Ok(status(env, session_id).await)
 }
 
-pub async fn clear(env: &Env, session_id: &str) -> Result<(), DoHttpError> {
+pub async fn clear(env: &Env, session_id: &str, reset_gen: u64) -> Result<(), DoHttpError> {
     let stub = container_stub(env, session_id).map_err(|e| do_internal_error("clear_failed", e))?;
     let req = build_request(
         session_id,
@@ -397,6 +398,9 @@ pub async fn clear(env: &Env, session_id: &str) -> Result<(), DoHttpError> {
         Some("{}".to_owned()),
     )
     .map_err(|e| do_internal_error("clear_failed", e))?;
+    let _ = req
+        .headers()
+        .set("x-nacho-reset-gen", &reset_gen.to_string());
     let mut resp = stub_fetch(&stub, req)
         .await
         .map_err(|e| do_internal_error("clear_failed", e))?;
@@ -646,6 +650,7 @@ async fn post_full_hydrate_http(
     stub: &Stub,
     req: &ExecRequest,
     deleted_files: &[String],
+    reset_gen: u64,
 ) -> Result<(), DoHttpError> {
     let mut merged = req.workspace_files.clone();
     if let Some(h) = req.hydration.as_ref() {
@@ -667,6 +672,9 @@ async fn post_full_hydrate_http(
         serde_json::to_string(&body).map_err(|e| do_internal_error("hydrate_failed", e.to_string()))?;
     let http_req = build_request(&req.session_id, Method::Post, "/hydrate", Some(payload))
         .map_err(|e| do_internal_error("hydrate_failed", e))?;
+    let _ = http_req
+        .headers()
+        .set("x-nacho-reset-gen", &reset_gen.to_string());
     let mut resp = stub_fetch(stub, http_req)
         .await
         .map_err(|e| do_internal_error("hydrate_failed", e))?;
