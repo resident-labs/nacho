@@ -1,7 +1,8 @@
 use nacho_contracts::compute::{
-    ComputeCapability, ComputeCapacityRes, ComputePin, ComputeTier, PinState, ProviderAdmission,
-    RegisterComputeProviderReq,
+    ComputeCapability, ComputeCapacityRes, ComputePin, ComputeState, ComputeStatus, ComputeTier,
+    PinState, ProviderAdmission, RegisterComputeProviderReq, SessionComputeRes,
 };
+use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use serde_json::{Value, json};
 
 use super::{
@@ -31,7 +32,6 @@ fn active_pin(session_id: &str, provider_id: &str) -> Value {
             tier: ComputeTier::Container,
             generation: Some("gen-1".to_owned()),
         },
-        pinned_at_ms: 1_000,
     })
     .expect("pin json")
 }
@@ -52,6 +52,7 @@ fn mount_registers_and_sign_out_unregisters_cf_compute_providers() {
     assert_eq!(regs[0].provider.id, ISOLATE_PROVIDER_ID);
     assert_eq!(regs[0].provider.service, ISOLATE_SERVICE);
     assert_eq!(regs[0].provider.tier, ComputeTier::Isolate);
+    assert_eq!(regs[0].provider.priority, 60);
     assert_eq!(
         regs[0].provider.compatible_targets,
         vec![CONTAINER_PROVIDER_ID.to_owned()]
@@ -59,8 +60,9 @@ fn mount_registers_and_sign_out_unregisters_cf_compute_providers() {
     assert_eq!(regs[1].provider.id, CONTAINER_PROVIDER_ID);
     assert_eq!(regs[1].provider.service, CONTAINER_SERVICE);
     assert_eq!(regs[1].provider.tier, ComputeTier::Container);
+    assert_eq!(regs[1].provider.priority, 50);
     assert!(
-        regs[1]
+        !regs[1]
             .provider
             .capabilities
             .contains(&ComputeCapability::ExecStream)
@@ -162,24 +164,168 @@ fn isolate_proxy_preserves_needs_container_error_code() {
 }
 
 #[test]
-fn capacity_fails_closed_when_unconfigured_and_runtime_drops_compute_methods() {
+fn capacity_fails_closed_when_unconfigured_and_do_authority_methods_require_config() {
     let host = FakeHost::default();
     let val = dispatch_compute(&host, CONTAINER_SERVICE, "capacity", Value::Null)
         .expect("capacity");
     let cap: ComputeCapacityRes = decode(val).expect("capacity res");
     assert_eq!(cap.admission, ProviderAdmission::Unavailable);
 
-    for removed in [
+    for method in [
+        "get_session_compute",
         "compute_status",
         "sleep_compute",
         "pull_changes",
         "remote_git_status",
         "remote_git_diff",
     ] {
-        let err = dispatch(&host, removed, json!({ "session_id": "s1" }))
-            .expect_err("removed method");
-        assert_eq!(err.code, "unknown_method");
+        let err = dispatch(&host, method, json!({ "session_id": "s1" }))
+            .expect_err("unconfigured DO authority method must fail closed");
+        assert_eq!(err.code, "unconfigured");
     }
+}
+
+fn ok_json_response(body: Value) -> Value {
+    json!({
+        "status": 200,
+        "headers": {},
+        "body": body.to_string()
+    })
+}
+
+fn sample_status(session_id: &str, state: ComputeState, can_sleep: bool) -> Value {
+    serde_json::to_value(ComputeStatus {
+        session_id: session_id.to_owned(),
+        runtime_id: "cf-container".to_owned(),
+        state,
+        tier: Some("container".to_owned()),
+        instance_size: Some("standard".to_owned()),
+        detail: Some("Container".to_owned()),
+        can_sleep,
+        can_pull_changes: true,
+    })
+    .expect("status")
+}
+
+#[test]
+fn runtime_forwards_get_session_compute_and_status_to_do_authority() {
+    let host = with_config();
+    {
+        let mut responses = host
+            .http_responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        responses.push_back(ok_json_response(json!({
+            "session_id": "s-do",
+            "override_provider_id": null,
+            "pin": active_pin("s-do", "cf-container")
+        })));
+        responses.push_back(ok_json_response(sample_status(
+            "s-do",
+            ComputeState::Awake,
+            true,
+        )));
+        responses.push_back(ok_json_response(sample_status(
+            "s-do",
+            ComputeState::Sleeping,
+            false,
+        )));
+    }
+    let pin_res: SessionComputeRes =
+        decode(dispatch(&host, "get_session_compute", json!({ "session_id": "s-do" })).expect("pin"))
+            .expect("decode pin");
+    assert!(pin_res.pin.is_some());
+    let status_res: ComputeStatus =
+        decode(dispatch(&host, "compute_status", json!({ "session_id": "s-do" })).expect("status"))
+            .expect("decode status");
+    assert_eq!(status_res.state, ComputeState::Awake);
+    let sleep_res: ComputeStatus =
+        decode(dispatch(&host, "sleep_compute", json!({ "session_id": "s-do" })).expect("sleep"))
+            .expect("decode sleep");
+    assert_eq!(sleep_res.state, ComputeState::Sleeping);
+    let urls: Vec<String> = host
+        .http_requests()
+        .into_iter()
+        .filter_map(|req| req["url"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            format!("{}/sessions/s-do/service/service.compute/get_session_compute", worker_url()),
+            format!("{}/sessions/s-do/service/service.compute/status", worker_url()),
+            format!("{}/sessions/s-do/service/service.compute/sleep", worker_url()),
+        ]
+    );
+}
+
+#[test]
+fn runtime_forwards_remote_git_workbench_methods_to_do_authority() {
+    let host = with_config();
+    {
+        let mut responses = host
+            .http_responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        responses.push_back(ok_json_response(
+            serde_json::to_value(GitStatusRes {
+                is_repo: true,
+                branch: Some("feat/cf".to_owned()),
+                files: Vec::new(),
+                total_additions: 3,
+                total_deletions: 1,
+            })
+            .expect("git status"),
+        ));
+        responses.push_back(ok_json_response(
+            serde_json::to_value(GitDiffRes {
+                path: "src/lib.rs".to_owned(),
+                additions: 2,
+                deletions: 1,
+                lines: Vec::new(),
+            })
+            .expect("git diff"),
+        ));
+    }
+    let git_status: GitStatusRes = decode(
+        dispatch(&host, "remote_git_status", json!({ "session_id": "s-do" })).expect("git_status"),
+    )
+    .expect("decode git_status");
+    assert_eq!(git_status.branch.as_deref(), Some("feat/cf"));
+    let git_diff: GitDiffRes = decode(
+        dispatch(
+            &host,
+            "remote_git_diff",
+            json!({ "session_id": "s-do", "path": "src/lib.rs" }),
+        )
+        .expect("git_diff"),
+    )
+    .expect("decode git_diff");
+    assert_eq!(git_diff.path, "src/lib.rs");
+    let urls: Vec<String> = host
+        .http_requests()
+        .into_iter()
+        .filter_map(|req| req["url"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            format!("{}/sessions/s-do/service/service.compute/git_status", worker_url()),
+            format!("{}/sessions/s-do/service/service.compute/git_diff", worker_url()),
+        ]
+    );
+}
+
+#[test]
+fn do_authority_methods_propagate_http_errors_instead_of_synthetic_empty() {
+    let host = with_config();
+    *host.http.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
+        "status": 503,
+        "headers": {},
+        "body": json!({ "code": "do_unreachable", "error": "DO down" }).to_string()
+    }));
+    let err = dispatch(&host, "get_session_compute", json!({ "session_id": "s-down" }))
+        .expect_err("must propagate DO error");
+    assert_eq!(err.code, "do_unreachable");
 }
 
 #[test]

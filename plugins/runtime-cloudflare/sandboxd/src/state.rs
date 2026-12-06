@@ -1,21 +1,24 @@
 use std::collections::BTreeMap;
-use std::collections::hash_map::DefaultHasher;
+use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::fs;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::RwLock;
 
 pub const MAX_SYNC_FILE_BYTES: u64 = 512 * 1024;
 pub const SKIP_DIRS: [&str; 6] = ["target", ".git", "node_modules", ".wrangler", "dist", "build"];
+static BOOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct AppState {
     pub workspace_dir: PathBuf,
     pub cargo_home: PathBuf,
     pub persist_dir: PathBuf,
+    pub generation: String,
     pub started_at: Instant,
     pub inner: Arc<RwLock<SandboxMeta>>,
 }
@@ -26,12 +29,24 @@ pub struct SandboxMeta {
     pub baseline_hashes: BTreeMap<String, u64>,
 }
 
+fn new_boot_generation() -> String {
+    let seq = BOOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let hi = RandomState::new().hash_one((nanos, pid, seq));
+    let lo = RandomState::new().hash_one((seq, pid, nanos));
+    format!("boot-{hi:016x}{lo:016x}")
+}
+
 impl AppState {
     pub fn new(workspace_dir: PathBuf, cargo_home: PathBuf, persist_dir: PathBuf) -> Self {
         Self {
             workspace_dir,
             cargo_home,
             persist_dir,
+            generation: new_boot_generation(),
             started_at: Instant::now(),
             inner: Arc::new(RwLock::new(SandboxMeta::default())),
         }

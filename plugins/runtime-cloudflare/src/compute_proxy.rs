@@ -73,6 +73,9 @@ pub(crate) async fn dispatch<H: Host>(
         return encode(&res);
     }
     let session_id = extract_session_id(&input)?;
+    if matches!(method, "ensure" | "invoke_tool") {
+        sync::sync_bound_session_project(host, &config, &session_id).await;
+    }
     let url = compute_endpoint(&config, &session_id, kind, method);
     post_compute_json(host, &config, &url, &input).await
 }
@@ -184,7 +187,7 @@ fn isolate_provider(config: &CloudflareConfig) -> ComputeProvider {
         description: "Fast V8 isolate with workspace VFS, POSIX shell, and JavaScript execution"
             .to_owned(),
         tier: ComputeTier::Isolate,
-        priority: 100,
+        priority: 60,
         admission: ProviderAdmission::Open,
         capabilities: vec![
             ComputeCapability::WorkspaceFiles,
@@ -205,7 +208,7 @@ fn container_provider(config: &CloudflareConfig) -> ComputeProvider {
         label: "Cloudflare Container".to_owned(),
         description: "Full Linux container on Cloudflare SandboxContainer".to_owned(),
         tier: ComputeTier::Container,
-        priority: 80,
+        priority: 50,
         admission: ProviderAdmission::Open,
         capabilities: vec![
             ComputeCapability::WorkspaceFiles,
@@ -214,7 +217,6 @@ fn container_provider(config: &CloudflareConfig) -> ComputeProvider {
             ComputeCapability::Hydrate,
             ComputeCapability::Changes,
             ComputeCapability::Sleep,
-            ComputeCapability::ExecStream,
         ],
         compatible_targets: Vec::new(),
         status_detail: Some(format!("Cloudflare SandboxContainer ({})", config.account)),

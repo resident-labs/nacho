@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::compute::{ComputeStatus, PullChangesRes};
 use nacho_contracts::exec::RepoHydration;
+use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
     GetSessionProjectReq, ListProjectsRes, LocalFsListReq, LocalFsListRes, LocalFsReadReq,
     LocalFsReadRes, LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
@@ -10,7 +11,7 @@ use nacho_contracts::services;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{CloudflareConfig, post_json, worker_endpoint};
+use crate::api::{CloudflareConfig, auth_headers, post_json, worker_endpoint};
 use crate::compute_proxy;
 use crate::host::{Host, HostError, call_json, call_void};
 use crate::manifest::NAMESPACE;
@@ -41,21 +42,41 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     let Some(project) = active_project(host, session_id).await else {
         return;
     };
+    sync_project(host, config, session_id, &project).await;
+}
+
+pub(crate) async fn sync_bound_session_project<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) {
+    let Some(project) = bound_session_project(host, session_id).await else {
+        return;
+    };
+    sync_project(host, config, session_id, &project).await;
+}
+
+async fn sync_project<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    project: &ProjectInfo,
+) {
     let fp_key = format!("sync_fp:{session_id}");
-    let current_fp = compute_repo_fingerprint(host, &project).await;
+    let current_fp = compute_repo_fingerprint(host, project).await;
     if fingerprint_matches(host, &fp_key, current_fp.as_deref()).await {
         return;
     }
-    let commit = push_hydration(host, config, session_id, &project).await;
+    let commit = push_hydration(host, config, session_id, project).await;
     let marker_key = format!("synced:{session_id}");
     let marker_val = format!("{}:{commit}", project.id);
     if marker_matches(host, &marker_key, &marker_val).await {
-        sync_dirty_files(host, config, session_id, &project).await;
+        sync_dirty_files(host, config, session_id, project).await;
         save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
         return;
     }
-    let paths = collect_project_paths(host, &project).await;
-    if push_file_batches(host, config, session_id, &project, &paths).await {
+    let paths = collect_project_paths(host, project).await;
+    if push_file_batches(host, config, session_id, project, &paths).await {
         let _ = store::put(host, NAMESPACE, &marker_key, &marker_val).await;
         save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
     }
@@ -154,24 +175,14 @@ async fn collect_git_hydration<H: Host>(
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let remote_url = run_git(host, root, "git remote get-url origin")
-        .await
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
-    let needs_bundle = remote_url.is_none() || has_unpushed_commits(host, root).await;
-    let bundle_base64 = if needs_bundle {
-        create_git_bundle(host, root).await
-    } else {
-        None
-    };
+    let bundle_base64 = create_git_bundle(host, root, branch.as_deref()).await;
     let patch = run_git(host, root, "git diff HEAD")
         .await
         .ok()
         .filter(|p| !p.is_empty() && p.len() <= MAX_PATCH_BYTES);
     let untracked_files = collect_untracked_files(host, project).await;
     Some(RepoHydration {
-        remote_url,
+        remote_url: None,
         branch,
         commit: Some(commit),
         bundle_base64,
@@ -180,16 +191,22 @@ async fn collect_git_hydration<H: Host>(
     })
 }
 
-async fn has_unpushed_commits<H: Host>(host: &H, root: &str) -> bool {
-    match run_git(host, root, "git rev-list --count @{u}..HEAD").await {
-        Ok(text) => text.trim().parse::<u64>().unwrap_or(1) > 0,
-        Err(_) => true,
-    }
-}
-
-async fn create_git_bundle<H: Host>(host: &H, root: &str) -> Option<String> {
-    let cmd = "tmp=$(mktemp) && git bundle create \"$tmp\" HEAD >/dev/null 2>&1 && base64 -w0 \"$tmp\"; code=$?; rm -f \"$tmp\"; exit $code";
-    let encoded = run_git(host, root, cmd).await.ok()?;
+async fn create_git_bundle<H: Host>(
+    host: &H,
+    root: &str,
+    branch: Option<&str>,
+) -> Option<String> {
+    let ref_arg = match branch.filter(|b| !b.is_empty() && *b != "HEAD") {
+        Some(name) => {
+            let escaped = name.replace('\'', "'\\''");
+            format!("HEAD 'refs/heads/{escaped}'")
+        }
+        None => "HEAD".to_owned(),
+    };
+    let cmd = format!(
+        "tmp=$(mktemp) && git bundle create \"$tmp\" {ref_arg} >/dev/null 2>&1 && base64 -w0 \"$tmp\"; code=$?; rm -f \"$tmp\"; exit $code"
+    );
+    let encoded = run_git(host, root, &cmd).await.ok()?;
     let trimmed = encoded.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_BUNDLE_B64_BYTES {
         None
@@ -343,15 +360,21 @@ async fn run_git<H: Host>(host: &H, root: &str, command: &str) -> Result<String,
     }
 }
 
-pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
+pub(crate) async fn bound_session_project<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Option<ProjectInfo> {
     let req = GetSessionProjectReq {
         session_id: session_id.to_owned(),
     };
-    if let Ok(res) =
-        call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
-            .await
-        && let Some(project) = res.project
-    {
+    call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
+        .await
+        .ok()
+        .and_then(|res| res.project)
+}
+
+pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
+    if let Some(project) = bound_session_project(host, session_id).await {
         return Some(project);
     }
     let list: ListProjectsRes =
@@ -386,6 +409,36 @@ pub(crate) async fn sleep_compute<H: Host>(
     post_json(host, config, &url, &json!({ "session_id": session_id })).await
 }
 
+pub(crate) async fn pull_changes_from_session<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) -> Result<PullChangesRes, HostError> {
+    let Some(project) = active_project(host, session_id).await else {
+        return Err(HostError::new(
+            "no_project",
+            "No active local project to pull cloud changes into",
+        ));
+    };
+    let url = worker_endpoint(config, session_id, "changes");
+    let http_req = HttpRequest {
+        method: "GET".to_owned(),
+        url: url.clone(),
+        headers: auth_headers(config),
+        body: None,
+    };
+    let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
+    if resp.status >= 400 {
+        return Err(HostError::new(
+            "cloudflare_http",
+            format!("GET {url} returned status {}", resp.status),
+        ));
+    }
+    let payload: RemoteChangesPayload = serde_json::from_str(&resp.body)
+        .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))?;
+    apply_remote_changes(host, &project, payload).await
+}
+
 pub(crate) async fn pull_changes_from_url<H: Host>(
     host: &H,
     config: &CloudflareConfig,
@@ -405,6 +458,14 @@ pub(crate) async fn pull_changes_from_url<H: Host>(
         &json!({ "session_id": session_id }),
     )
     .await?;
+    apply_remote_changes(host, &project, payload).await
+}
+
+async fn apply_remote_changes<H: Host>(
+    host: &H,
+    project: &ProjectInfo,
+    payload: RemoteChangesPayload,
+) -> Result<PullChangesRes, HostError> {
     let mut applied = Vec::new();
     for (path, content) in payload.files {
         if !is_safe_rel(&path) {

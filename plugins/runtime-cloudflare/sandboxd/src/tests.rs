@@ -187,3 +187,64 @@ async fn storage_export_and_import_roundtrips_persist_scope() {
         .unwrap_or_default();
     assert_eq!(restored, "survives-sleep-via-r2");
 }
+
+#[tokio::test]
+async fn health_returns_unique_per_boot_generation() {
+    let (_dir1, app1) = new_test_app();
+    let (_dir2, app2) = new_test_app();
+    let (status1, health1) = call_json(&app1, Method::GET, "/health", None).await;
+    let (status2, health2) = call_json(&app2, Method::GET, "/health", None).await;
+    assert_eq!(status1, StatusCode::OK);
+    assert_eq!(status2, StatusCode::OK);
+    let gen1 = health1["generation"].as_str().unwrap_or_default();
+    let gen2 = health2["generation"].as_str().unwrap_or_default();
+    assert!(!gen1.is_empty());
+    assert!(!gen2.is_empty());
+    assert_ne!(gen1, gen2);
+}
+
+#[tokio::test]
+async fn storage_export_and_import_roundtrips_workspace_scope() {
+    let (dir, app) = new_test_app();
+    let ws_file = dir.path().join("workspace").join("src").join("main.rs");
+    std::fs::create_dir_all(dir.path().join("workspace").join("src"))
+        .unwrap_or_else(|_| unreachable!());
+    std::fs::write(&ws_file, "fn main() {}\n").unwrap_or_else(|_| unreachable!());
+
+    let export_req = Request::builder()
+        .method(Method::GET)
+        .uri("/storage/export?scope=workspace")
+        .body(Body::empty())
+        .unwrap_or_else(|_| unreachable!());
+    let export_resp = app
+        .clone()
+        .oneshot(export_req)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    let archive = to_bytes(export_resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    assert!(!archive.is_empty());
+
+    let (dir2, app2) = new_test_app();
+    let import_req = Request::builder()
+        .method(Method::POST)
+        .uri("/storage/import?scope=workspace")
+        .header("content-type", "application/zstd")
+        .body(Body::from(archive))
+        .unwrap_or_else(|_| unreachable!());
+    let import_resp = app2
+        .clone()
+        .oneshot(import_req)
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let restored = std::fs::read_to_string(dir2.path().join("workspace").join("src").join("main.rs"))
+        .unwrap_or_default();
+    assert_eq!(restored, "fn main() {}\n");
+
+    let (status, health) = call_json(&app2, Method::GET, "/health", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["hydrated"], json!(true));
+}

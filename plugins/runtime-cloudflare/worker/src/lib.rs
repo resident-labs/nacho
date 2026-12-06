@@ -4,6 +4,7 @@ mod cf_tools;
 mod compute_cf_container;
 #[cfg(target_arch = "wasm32")]
 mod compute_cf_isolate;
+pub mod compute_helpers;
 #[cfg(target_arch = "wasm32")]
 mod container_cf;
 #[cfg(target_arch = "wasm32")]

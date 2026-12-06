@@ -7,16 +7,18 @@ use nacho_contracts::compute::{
     PullChangesRes, RegisterComputeProviderReq, RemoteGitDiffReq, UnregisterComputeProviderReq,
     WorkspaceExportRes,
 };
-use nacho_contracts::exec::{ExecBackendHint, ExecRequest, ExecResult};
-use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
+use nacho_contracts::exec::{ExecBackendHint, ExecRequest, ExecResult, RepoHydration};
+use nacho_contracts::projects::{GitChangedFile, GitDiffRes, GitStatusRes};
 use nacho_contracts::services;
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_contracts::workspace::{
     DeleteFileReq, ListFilesReq, ListFilesRes, ReadFileReq, ReadFileRes, SnapshotReq, SnapshotRes,
     WriteFileReq,
 };
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use worker::Env;
 
 use crate::cf_tools::{
@@ -30,19 +32,130 @@ pub const PLUGIN_ID: &str = "nacho.cf.compute-isolate";
 pub const PROVIDER_ID: &str = "cf-isolate";
 pub const SERVICE: &str = "service.compute.cf_isolate";
 const VERSION: &str = "0.1.0";
+const META_NAMESPACE: &str = "sandbox_meta";
 const ISOLATE_TIMEOUT_MS: u64 = 15_000;
 
-#[derive(Default)]
-struct IsolateSessionState {
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct IsolateSessionMeta {
+    #[serde(default)]
     cwd: String,
+    #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
     pending_deletes: BTreeSet<String>,
+    #[serde(default)]
+    modified_files: BTreeSet<String>,
+    #[serde(default)]
+    incarnation_id: String,
 }
 
 pub struct ComputeCfIsolatePlugin {
     env: Env,
     ctx: Mutex<Option<Context>>,
-    sessions: Mutex<BTreeMap<String, IsolateSessionState>>,
+}
+
+fn meta_key(session_id: &str) -> String {
+    format!("cf_isolate_meta/{session_id}")
+}
+
+fn new_incarnation_id() -> String {
+    let ts = js_sys::Date::now() as u64;
+    let rand_a = (js_sys::Math::random() * 4_294_967_296.0) as u32;
+    let rand_b = (js_sys::Math::random() * 4_294_967_296.0) as u32;
+    format!("iso-{ts:x}-{rand_a:08x}{rand_b:08x}")
+}
+
+async fn load_meta(ctx: &Context, session_id: &str) -> Result<IsolateSessionMeta, KernelError> {
+    let req = KvGetReq {
+        namespace: META_NAMESPACE.to_owned(),
+        key: meta_key(session_id),
+    };
+    let out = ctx
+        .call_service(services::STORAGE, "kv_get", Payload::json(&req)?)
+        .await?;
+    let res: KvGetRes = out.parse_json()?;
+    match res.value {
+        Some(value) => serde_json::from_value(value)
+            .map_err(|err| KernelError::Serialization(err.to_string())),
+        None => Ok(IsolateSessionMeta::default()),
+    }
+}
+
+async fn save_meta(
+    ctx: &Context,
+    session_id: &str,
+    meta: &IsolateSessionMeta,
+) -> Result<(), KernelError> {
+    let value =
+        serde_json::to_value(meta).map_err(|err| KernelError::Serialization(err.to_string()))?;
+    let req = KvPutReq {
+        namespace: META_NAMESPACE.to_owned(),
+        key: meta_key(session_id),
+        value,
+    };
+    let _ = ctx
+        .call_service(services::STORAGE, "kv_put", Payload::json(&req)?)
+        .await?;
+    Ok(())
+}
+
+async fn delete_meta(ctx: &Context, session_id: &str) -> Result<(), KernelError> {
+    let req = KvDeleteReq {
+        namespace: META_NAMESPACE.to_owned(),
+        key: meta_key(session_id),
+    };
+    let _ = ctx
+        .call_service(services::STORAGE, "kv_delete", Payload::json(&req)?)
+        .await?;
+    Ok(())
+}
+
+async fn load_or_init_meta(
+    ctx: &Context,
+    session_id: &str,
+) -> Result<IsolateSessionMeta, KernelError> {
+    let mut meta = load_meta(ctx, session_id).await?;
+    if meta.incarnation_id.is_empty() {
+        meta.incarnation_id = new_incarnation_id();
+        save_meta(ctx, session_id, &meta).await?;
+    }
+    Ok(meta)
+}
+
+async fn load_workspace_hydration(ctx: &Context, session_id: &str) -> Option<RepoHydration> {
+    let payload = Payload::json(&json!({ "session_id": session_id })).ok()?;
+    let out = ctx
+        .call_service(services::WORKSPACE, "get_hydration", payload)
+        .await
+        .ok()?;
+    out.parse_json::<Option<RepoHydration>>().ok().flatten()
+}
+
+fn isolate_git_status(meta: &IsolateSessionMeta) -> GitStatusRes {
+    let mut files = Vec::new();
+    for path in &meta.modified_files {
+        files.push(GitChangedFile {
+            path: path.clone(),
+            status: "M".to_owned(),
+            additions: 0,
+            deletions: 0,
+        });
+    }
+    for path in &meta.pending_deletes {
+        files.push(GitChangedFile {
+            path: path.clone(),
+            status: "D".to_owned(),
+            additions: 0,
+            deletions: 0,
+        });
+    }
+    GitStatusRes {
+        is_repo: false,
+        branch: None,
+        files,
+        total_additions: 0,
+        total_deletions: 0,
+    }
 }
 
 impl ComputeCfIsolatePlugin {
@@ -50,7 +163,6 @@ impl ComputeCfIsolatePlugin {
         Self {
             env,
             ctx: Mutex::new(None),
-            sessions: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -62,41 +174,39 @@ impl ComputeCfIsolatePlugin {
             .ok_or_else(|| KernelError::plugin("not_mounted", "compute-cf-isolate is not mounted"))
     }
 
-    fn session_shell_state(&self, session_id: &str) -> (String, BTreeMap<String, String>) {
-        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .get(session_id)
-            .map(|s| (s.cwd.clone(), s.env.clone()))
-            .unwrap_or_default()
-    }
-
-    fn record_write(&self, session_id: &str, path: &str) {
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(session_id.to_owned()).or_default();
-        entry.pending_deletes.remove(path);
-    }
-
-    fn record_exec_changes(
+    async fn record_write(
         &self,
+        ctx: &Context,
         session_id: &str,
-        cwd: Option<String>,
-        env: Option<BTreeMap<String, String>>,
+        path: &str,
+    ) -> Result<(), KernelError> {
+        let mut meta = load_or_init_meta(ctx, session_id).await?;
+        meta.pending_deletes.remove(path);
+        meta.modified_files.insert(path.to_owned());
+        save_meta(ctx, session_id, &meta).await
+    }
+
+    async fn record_exec_changes(
+        &self,
+        ctx: &Context,
+        session_id: &str,
+        shell: Option<(String, BTreeMap<String, String>)>,
         res: &ExecResult,
-    ) {
-        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(session_id.to_owned()).or_default();
-        if let Some(next_cwd) = cwd {
-            entry.cwd = next_cwd;
-        }
-        if let Some(next_env) = env {
-            entry.env = next_env;
+    ) -> Result<(), KernelError> {
+        let mut meta = load_or_init_meta(ctx, session_id).await?;
+        if let Some((next_cwd, next_env)) = shell {
+            meta.cwd = next_cwd;
+            meta.env = next_env;
         }
         for path in res.file_changes.keys() {
-            entry.pending_deletes.remove(path);
+            meta.pending_deletes.remove(path);
+            meta.modified_files.insert(path.clone());
         }
         for path in &res.deleted_files {
-            entry.pending_deletes.insert(path.clone());
+            meta.modified_files.remove(path);
+            meta.pending_deletes.insert(path.clone());
         }
+        save_meta(ctx, session_id, &meta).await
     }
 
     async fn snapshot_files(
@@ -213,7 +323,7 @@ impl ComputeCfIsolatePlugin {
         let _ = ctx
             .call_service(services::WORKSPACE, "write_file", Payload::json(&ws_req)?)
             .await?;
-        self.record_write(&req.session_id, &args.path);
+        self.record_write(ctx, &req.session_id, &args.path).await?;
         Ok(cf_tools::write_result(
             &args.path,
             args.content.len(),
@@ -258,7 +368,7 @@ impl ComputeCfIsolatePlugin {
         let _ = ctx
             .call_service(services::WORKSPACE, "write_file", Payload::json(&ws_req)?)
             .await?;
-        self.record_write(&req.session_id, &args.path);
+        self.record_write(ctx, &req.session_id, &args.path).await?;
         Ok(cf_tools::edit_result(&args.path, additions, deletions))
     }
 
@@ -311,6 +421,7 @@ impl ComputeCfIsolatePlugin {
         let backend = cf_tools::parse_backend(args.backend.as_deref());
         isolate_shell::preflight_shell(&args.command, backend)?;
         let files = self.snapshot_files(ctx, &req.session_id).await?;
+        let meta = load_or_init_meta(ctx, &req.session_id).await?;
         let exec_req = ExecRequest {
             session_id: req.session_id.clone(),
             code: args.command,
@@ -320,16 +431,16 @@ impl ComputeCfIsolatePlugin {
             timeout_ms: args.timeout_ms.unwrap_or(ISOLATE_TIMEOUT_MS),
             hydration: None,
         };
-        let (cwd, env_vars) = self.session_shell_state(&req.session_id);
-        let outcome = isolate_shell::run_isolate_shell(&exec_req, cwd, env_vars).await?;
+        let outcome = isolate_shell::run_isolate_shell(&exec_req, meta.cwd, meta.env).await?;
         self.commit_exec_files(ctx, &req.session_id, &outcome.result)
             .await?;
         self.record_exec_changes(
+            ctx,
             &req.session_id,
-            Some(outcome.cwd),
-            Some(outcome.env),
+            Some((outcome.cwd, outcome.env)),
             &outcome.result,
-        );
+        )
+        .await?;
         Ok(cf_tools::exec_tool_result(
             &outcome.result,
             args.description.as_deref(),
@@ -355,7 +466,7 @@ impl ComputeCfIsolatePlugin {
             let run_req = InvokeToolReq {
                 session_id: req.session_id.clone(),
                 tool_name: RUN_COMMAND.to_owned(),
-                arguments: serde_json::json!({
+                arguments: json!({
                     "command": args.code,
                     "description": args.description,
                     "timeout_ms": args.timeout_ms,
@@ -386,7 +497,8 @@ impl ComputeCfIsolatePlugin {
         };
         let result = isolate_loader::run_javascript(&self.env, &exec_req).await?;
         self.commit_exec_files(ctx, &req.session_id, &result).await?;
-        self.record_exec_changes(&req.session_id, None, None, &result);
+        self.record_exec_changes(ctx, &req.session_id, None, &result)
+            .await?;
         Ok(cf_tools::exec_tool_result(
             &result,
             args.description.as_deref(),
@@ -394,21 +506,23 @@ impl ComputeCfIsolatePlugin {
         ))
     }
 
-    async fn exec_legacy(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
+    async fn exec_legacy(&self, ctx: &Context, req: ExecRequest) -> Result<ExecResult, KernelError> {
         if cf_tools::is_shell_lang(&req.language) {
-            let (cwd, env_vars) = self.session_shell_state(&req.session_id);
-            let outcome = isolate_shell::run_isolate_shell(&req, cwd, env_vars).await?;
+            let meta = load_or_init_meta(ctx, &req.session_id).await?;
+            let outcome = isolate_shell::run_isolate_shell(&req, meta.cwd, meta.env).await?;
             self.record_exec_changes(
+                ctx,
                 &req.session_id,
-                Some(outcome.cwd),
-                Some(outcome.env),
+                Some((outcome.cwd, outcome.env)),
                 &outcome.result,
-            );
+            )
+            .await?;
             return Ok(outcome.result);
         }
         if cf_tools::is_js_lang(&req.language) {
             let result = isolate_loader::run_javascript(&self.env, &req).await?;
-            self.record_exec_changes(&req.session_id, None, None, &result);
+            self.record_exec_changes(ctx, &req.session_id, None, &result)
+                .await?;
             return Ok(result);
         }
         Ok(isolate_loader::error_exec_result(format!(
@@ -417,15 +531,28 @@ impl ComputeCfIsolatePlugin {
         )))
     }
 
+    async fn ensure_session(
+        &self,
+        ctx: &Context,
+        req: ComputeEnsureReq,
+    ) -> Result<ComputeEnsureRes, KernelError> {
+        let meta = load_or_init_meta(ctx, &req.session_id).await?;
+        Ok(ComputeEnsureRes {
+            session_id: req.session_id,
+            provider_id: PROVIDER_ID.to_owned(),
+            service: SERVICE.to_owned(),
+            tier: ComputeTier::Isolate,
+            generation: Some(meta.incarnation_id),
+            capabilities: isolate_capabilities(),
+            detail: None,
+        })
+    }
+
     async fn clear_session(
         &self,
         ctx: &Context,
         req: ComputeSessionReq,
     ) -> Result<(), KernelError> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&req.session_id);
         let files = self.snapshot_files(ctx, &req.session_id).await?;
         for path in files.keys() {
             let del = DeleteFileReq {
@@ -434,9 +561,9 @@ impl ComputeCfIsolatePlugin {
             };
             let _ = ctx
                 .call_service(services::WORKSPACE, "delete_file", Payload::json(&del)?)
-                .await;
+                .await?;
         }
-        Ok(())
+        delete_meta(ctx, &req.session_id).await
     }
 
     async fn export_workspace(
@@ -445,23 +572,43 @@ impl ComputeCfIsolatePlugin {
         req: ComputeSessionReq,
     ) -> Result<WorkspaceExportRes, KernelError> {
         let files = self.snapshot_files(ctx, &req.session_id).await?;
-        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let (cwd, env, deleted_files) = guard.get(&req.session_id).map_or_else(
-            || (None, BTreeMap::new(), Vec::new()),
-            |s| {
-                (
-                    (!s.cwd.is_empty()).then(|| s.cwd.clone()),
-                    s.env.clone(),
-                    s.pending_deletes.iter().cloned().collect(),
-                )
-            },
-        );
+        let meta = load_or_init_meta(ctx, &req.session_id).await?;
+        let hydration = load_workspace_hydration(ctx, &req.session_id).await;
         Ok(WorkspaceExportRes {
             files,
-            deleted_files,
-            cwd,
-            env,
+            deleted_files: meta.pending_deletes.into_iter().collect(),
+            cwd: (!meta.cwd.is_empty()).then_some(meta.cwd),
+            env: meta.env,
+            generation: Some(meta.incarnation_id),
+            hydration,
         })
+    }
+
+    async fn git_status(
+        &self,
+        ctx: &Context,
+        req: ComputeSessionReq,
+    ) -> Result<GitStatusRes, KernelError> {
+        let meta = load_meta(ctx, &req.session_id).await?;
+        Ok(isolate_git_status(&meta))
+    }
+
+    async fn raw_changes(
+        &self,
+        ctx: &Context,
+        req: ComputeSessionReq,
+    ) -> Result<Value, KernelError> {
+        let files = self.snapshot_files(ctx, &req.session_id).await?;
+        let meta = load_meta(ctx, &req.session_id).await?;
+        let status = isolate_git_status(&meta);
+        let deleted_files: Vec<String> = meta.pending_deletes.into_iter().collect();
+        Ok(json!({
+            "source": "isolate_vfs",
+            "files": files,
+            "deleted_files": deleted_files,
+            "status": status,
+            "diffs": {}
+        }))
     }
 
     async fn dispatch_compute(
@@ -471,9 +618,9 @@ impl ComputeCfIsolatePlugin {
         input: Payload,
     ) -> Result<Payload, KernelError> {
         match method {
-            "ensure" => Payload::json(&ensure_res(input.parse_json()?)),
+            "ensure" => Payload::json(&self.ensure_session(ctx, input.parse_json()?).await?),
             "invoke_tool" => Payload::json(&self.invoke_tool(ctx, input.parse_json()?).await?),
-            "capacity" => Payload::json(&self.capacity_res()),
+            "capacity" => Payload::json(&capacity_res()),
             "status" => Payload::json(&status_res(input.parse_json()?)),
             "clear" => {
                 self.clear_session(ctx, input.parse_json()?).await?;
@@ -486,37 +633,22 @@ impl ComputeCfIsolatePlugin {
                 let _: ComputeSessionReq = input.parse_json()?;
                 Payload::json(&PullChangesRes::default())
             }
-            "git_status" => {
-                let _: ComputeSessionReq = input.parse_json()?;
-                Payload::json(&GitStatusRes::default())
-            }
+            "git_status" => Payload::json(&self.git_status(ctx, input.parse_json()?).await?),
             "git_diff" => {
                 let _: RemoteGitDiffReq = input.parse_json()?;
                 Payload::json(&GitDiffRes::default())
             }
+            "changes" => Payload::json(&self.raw_changes(ctx, input.parse_json()?).await?),
             other => Err(KernelError::plugin("unknown_method", other)),
-        }
-    }
-
-    fn capacity_res(&self) -> ComputeCapacityRes {
-        let active = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
-        ComputeCapacityRes {
-            admission: ProviderAdmission::Open,
-            available_slots: None,
-            active_sessions: active,
         }
     }
 }
 
-fn ensure_res(req: ComputeEnsureReq) -> ComputeEnsureRes {
-    ComputeEnsureRes {
-        session_id: req.session_id,
-        provider_id: PROVIDER_ID.to_owned(),
-        service: SERVICE.to_owned(),
-        tier: ComputeTier::Isolate,
-        generation: Some(PROVIDER_ID.to_owned()),
-        capabilities: isolate_capabilities(),
-        detail: None,
+pub fn capacity_res() -> ComputeCapacityRes {
+    ComputeCapacityRes {
+        admission: ProviderAdmission::Open,
+        available_slots: None,
+        active_sessions: 0,
     }
 }
 
@@ -612,8 +744,9 @@ impl PluginInstance for ComputeCfIsolatePlugin {
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
+            let ctx = self.context()?;
             if service == services::EXEC && method == "exec" {
-                let res = self.exec_legacy(input.parse_json()?).await?;
+                let res = self.exec_legacy(&ctx, input.parse_json()?).await?;
                 return Payload::json(&res);
             }
             if service != SERVICE {
@@ -622,7 +755,6 @@ impl PluginInstance for ComputeCfIsolatePlugin {
                     format!("unsupported call {service}.{method}"),
                 ));
             }
-            let ctx = self.context()?;
             self.dispatch_compute(&ctx, method, input).await
         })
     }

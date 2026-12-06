@@ -267,12 +267,21 @@ async fn checkout_target(
     branch: Option<&str>,
     commit: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(sha) = commit.filter(|s| !s.trim().is_empty())
+    let target_branch = branch.filter(|s| !s.trim().is_empty() && *s != "HEAD");
+    let target_commit = commit.filter(|s| !s.trim().is_empty());
+    if let (Some(b), Some(sha)) = (target_branch, target_commit)
+        && run_git(root, &["checkout", "--force", "-B", b, sha])
+            .await
+            .is_ok()
+    {
+        return Ok(());
+    }
+    if let Some(sha) = target_commit
         && run_git(root, &["checkout", "--force", sha]).await.is_ok()
     {
         return Ok(());
     }
-    if let Some(b) = branch.filter(|s| !s.trim().is_empty() && *s != "HEAD") {
+    if let Some(b) = target_branch {
         let _ = run_git(root, &["checkout", "--force", b]).await;
     }
     Ok(())

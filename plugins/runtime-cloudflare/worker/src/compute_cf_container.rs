@@ -2,14 +2,17 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use nacho_contracts::compute::{
-    ComputeCapability, ComputeCapacityRes, ComputeEnsureReq, ComputeEnsureRes, ComputeProvider,
-    ComputeSessionReq, ComputeTier, ProviderAdmission, PullChangesRes, RegisterComputeProviderReq,
-    RemoteGitDiffReq, UnregisterComputeProviderReq, WorkspaceImportReq,
+    ComputeCapacityRes, ComputeEnsureReq, ComputeEnsureRes, ComputeProvider, ComputeSessionReq,
+    ComputeTier, ProviderAdmission, PullChangesRes, RegisterComputeProviderReq, RemoteGitDiffReq,
+    UnregisterComputeProviderReq, WorkspaceImportReq,
 };
+use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::projects::{GitDiffRes, GitStatusRes, SearchHit};
 use nacho_contracts::services;
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use worker::Env;
 
@@ -17,6 +20,7 @@ use crate::cf_tools::{
     self, CODE_EXEC, CodeArgs, EDIT_FILE, EditArgs, LIST_FILES, ListArgs, READ_FILE, RUN_COMMAND,
     ReadArgs, RunArgs, SEARCH_FILES, SearchArgs, WRITE_FILE, WriteArgs,
 };
+use crate::compute_helpers::{build_code_command, container_capabilities, shell_quote};
 use crate::container_cf::{self, ContainerExecParams};
 use crate::stream_cf::StreamHub;
 
@@ -24,20 +28,22 @@ pub const PLUGIN_ID: &str = "nacho.cf.compute-container";
 pub const PROVIDER_ID: &str = "cf-container";
 pub const SERVICE: &str = "service.compute.cf_container";
 const VERSION: &str = "0.1.0";
+const META_NAMESPACE: &str = "sandbox_meta";
 const CONTAINER_TIMEOUT_MS: u64 = 300_000;
 const TOOL_TIMEOUT_MS: u64 = 30_000;
 
-#[derive(Default)]
-pub struct ContainerSessionState {
-    pub cwd: String,
-    pub env: BTreeMap<String, String>,
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ContainerSessionMeta {
+    #[serde(default)]
+    cwd: String,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 pub struct ComputeCfContainerPlugin {
     env: Env,
     hub: StreamHub,
     ctx: Mutex<Option<Context>>,
-    sessions: Mutex<BTreeMap<String, ContainerSessionState>>,
 }
 
 impl ComputeCfContainerPlugin {
@@ -46,21 +52,76 @@ impl ComputeCfContainerPlugin {
             env,
             hub,
             ctx: Mutex::new(None),
-            sessions: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn context(&self) -> Result<Context, KernelError> {
+        self.ctx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                KernelError::plugin("not_mounted", "compute-cf-container is not mounted")
+            })
     }
 }
 
-pub fn container_capabilities() -> Vec<ComputeCapability> {
-    vec![
-        ComputeCapability::WorkspaceFiles,
-        ComputeCapability::Shell,
-        ComputeCapability::CodeExec,
-        ComputeCapability::Hydrate,
-        ComputeCapability::Changes,
-        ComputeCapability::Sleep,
-        ComputeCapability::ExecStream,
-    ]
+fn meta_key(session_id: &str) -> String {
+    format!("cf_container_meta/{session_id}")
+}
+
+async fn load_meta(ctx: &Context, session_id: &str) -> Result<ContainerSessionMeta, KernelError> {
+    let req = KvGetReq {
+        namespace: META_NAMESPACE.to_owned(),
+        key: meta_key(session_id),
+    };
+    let out = ctx
+        .call_service(services::STORAGE, "kv_get", Payload::json(&req)?)
+        .await?;
+    let res: KvGetRes = out.parse_json()?;
+    match res.value {
+        Some(value) => serde_json::from_value(value)
+            .map_err(|err| KernelError::Serialization(err.to_string())),
+        None => Ok(ContainerSessionMeta::default()),
+    }
+}
+
+async fn save_meta(
+    ctx: &Context,
+    session_id: &str,
+    meta: &ContainerSessionMeta,
+) -> Result<(), KernelError> {
+    let value =
+        serde_json::to_value(meta).map_err(|err| KernelError::Serialization(err.to_string()))?;
+    let req = KvPutReq {
+        namespace: META_NAMESPACE.to_owned(),
+        key: meta_key(session_id),
+        value,
+    };
+    let _ = ctx
+        .call_service(services::STORAGE, "kv_put", Payload::json(&req)?)
+        .await?;
+    Ok(())
+}
+
+async fn delete_meta(ctx: &Context, session_id: &str) -> Result<(), KernelError> {
+    let req = KvDeleteReq {
+        namespace: META_NAMESPACE.to_owned(),
+        key: meta_key(session_id),
+    };
+    let _ = ctx
+        .call_service(services::STORAGE, "kv_delete", Payload::json(&req)?)
+        .await?;
+    Ok(())
+}
+
+async fn load_workspace_hydration(ctx: &Context, session_id: &str) -> Option<RepoHydration> {
+    let payload = Payload::json(&json!({ "session_id": session_id })).ok()?;
+    let out = ctx
+        .call_service(services::WORKSPACE, "get_hydration", payload)
+        .await
+        .ok()?;
+    out.parse_json::<Option<RepoHydration>>().ok().flatten()
 }
 
 fn provider_descriptor(env: &Env) -> ComputeProvider {
@@ -89,32 +150,37 @@ fn provider_descriptor(env: &Env) -> ComputeProvider {
     }
 }
 
-pub async fn dispatch_method(
+pub async fn capacity_for_env(env: &Env, session_id: &str) -> ComputeCapacityRes {
+    let admission = if container_cf::is_available(env, session_id).await {
+        ProviderAdmission::Open
+    } else {
+        ProviderAdmission::Unavailable
+    };
+    ComputeCapacityRes {
+        admission,
+        available_slots: None,
+        active_sessions: 0,
+    }
+}
+
+async fn dispatch_method(
+    ctx: &Context,
     env: &Env,
     hub: &StreamHub,
-    sessions: Option<&Mutex<BTreeMap<String, ContainerSessionState>>>,
     method: &str,
     input: Payload,
 ) -> Result<Payload, KernelError> {
     match method {
-        "ensure" => Payload::json(&ensure_session(env, input.parse_json()?).await?),
-        "invoke_tool" => {
-            Payload::json(&invoke_tool(env, hub, sessions, input.parse_json()?).await?)
-        }
-        "capacity" => Payload::json(&capacity_res(env, sessions)),
+        "ensure" => Payload::json(&ensure_session(ctx, env, input.parse_json()?).await?),
+        "invoke_tool" => Payload::json(&invoke_tool(ctx, env, hub, input.parse_json()?).await?),
+        "capacity" => capacity_call(env, input).await,
         "status" => {
             let req: ComputeSessionReq = input.parse_json()?;
             Payload::json(&container_cf::status(env, &req.session_id).await)
         }
-        "sleep" => {
-            let req: ComputeSessionReq = input.parse_json()?;
-            let status = container_cf::sleep(env, &req.session_id)
-                .await
-                .map_err(container_err)?;
-            Payload::json(&status)
-        }
-        "clear" => clear_session(env, sessions, input.parse_json()?).await,
-        "import_workspace" => import_workspace(env, sessions, input.parse_json()?).await,
+        "sleep" => sleep_session(env, input.parse_json()?).await,
+        "clear" => clear_session(ctx, env, input.parse_json()?).await,
+        "import_workspace" => import_workspace(ctx, env, input.parse_json()?).await,
         "pull_changes" => {
             let _: ComputeSessionReq = input.parse_json()?;
             Payload::json(&PullChangesRes::default())
@@ -126,76 +192,100 @@ pub async fn dispatch_method(
     }
 }
 
-fn capacity_res(
-    env: &Env,
-    sessions: Option<&Mutex<BTreeMap<String, ContainerSessionState>>>,
-) -> ComputeCapacityRes {
-    let admission = if container_cf::has_container_binding(env) {
-        ProviderAdmission::Open
-    } else {
-        ProviderAdmission::Unavailable
-    };
-    let active = sessions.map_or(0, |s| s.lock().unwrap_or_else(|e| e.into_inner()).len() as u32);
-    ComputeCapacityRes {
-        admission,
-        available_slots: None,
-        active_sessions: active,
-    }
+async fn capacity_call(env: &Env, input: Payload) -> Result<Payload, KernelError> {
+    let session_id = input
+        .parse_json::<Value>()
+        .ok()
+        .and_then(|val| val.get("session_id").and_then(Value::as_str).map(str::to_owned))
+        .filter(|sid| !sid.trim().is_empty())
+        .unwrap_or_else(|| "_pool".to_owned());
+    Payload::json(&capacity_for_env(env, &session_id).await)
 }
 
-async fn ensure_session(env: &Env, req: ComputeEnsureReq) -> Result<ComputeEnsureRes, KernelError> {
-    if !container_cf::has_container_binding(env) {
+async fn ensure_session(
+    ctx: &Context,
+    env: &Env,
+    req: ComputeEnsureReq,
+) -> Result<ComputeEnsureRes, KernelError> {
+    if !container_cf::is_available(env, &req.session_id).await {
         return Err(KernelError::plugin(
             "compute_unavailable",
-            "SANDBOX_CONTAINER binding is not configured",
+            "SANDBOX_CONTAINER is not available on this deployment",
         ));
     }
-    let status = container_cf::ensure_ready(env, &req.session_id)
+    let ready = container_cf::ensure_ready(env, &req.session_id)
         .await
         .map_err(container_err)?;
+    if !ready.hydrated
+        && let Some(hydration) = load_workspace_hydration(ctx, &req.session_id).await
+    {
+        container_cf::hydrate(env, &req.session_id, Some(&hydration), &BTreeMap::new(), &[])
+            .await
+            .map_err(container_err)?;
+    }
     Ok(ComputeEnsureRes {
-        session_id: req.session_id.clone(),
+        session_id: req.session_id,
         provider_id: PROVIDER_ID.to_owned(),
         service: SERVICE.to_owned(),
         tier: ComputeTier::Container,
-        generation: Some(format!("{PROVIDER_ID}:{}", req.session_id)),
+        generation: ready.generation,
         capabilities: container_capabilities(),
-        detail: status.detail,
+        detail: ready.status.detail,
     })
 }
 
+async fn sleep_session(env: &Env, req: ComputeSessionReq) -> Result<Payload, KernelError> {
+    let info = container_cf::status_info(env, &req.session_id)
+        .await
+        .map_err(container_err)?;
+    if !info.can_sleep {
+        return Err(KernelError::plugin(
+            "sleep_unsupported",
+            "R2 persistence (NACHO_STORAGE) is required for durable container sleep",
+        ));
+    }
+    let status = container_cf::sleep(env, &req.session_id)
+        .await
+        .map_err(container_err)?;
+    Payload::json(&status)
+}
+
 async fn clear_session(
+    ctx: &Context,
     env: &Env,
-    sessions: Option<&Mutex<BTreeMap<String, ContainerSessionState>>>,
     req: ComputeSessionReq,
 ) -> Result<Payload, KernelError> {
-    if let Some(map) = sessions {
-        map.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&req.session_id);
-    }
     container_cf::reset(env, &req.session_id)
         .await
         .map_err(container_err)?;
+    delete_meta(ctx, &req.session_id).await?;
     Payload::json(&Value::Null)
 }
 
 async fn import_workspace(
+    ctx: &Context,
     env: &Env,
-    sessions: Option<&Mutex<BTreeMap<String, ContainerSessionState>>>,
     req: WorkspaceImportReq,
 ) -> Result<Payload, KernelError> {
-    container_cf::import_workspace(env, &req.session_id, &req.files, &req.deleted_files)
-        .await
-        .map_err(container_err)?;
-    if let Some(map) = sessions {
-        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(req.session_id).or_default();
-        if let Some(cwd) = req.cwd {
-            entry.cwd = cwd;
-        }
-        entry.env = req.env;
+    let hydration = match req.hydration {
+        Some(h) => Some(h),
+        None => load_workspace_hydration(ctx, &req.session_id).await,
+    };
+    container_cf::hydrate(
+        env,
+        &req.session_id,
+        hydration.as_ref(),
+        &req.files,
+        &req.deleted_files,
+    )
+    .await
+    .map_err(container_err)?;
+    let mut meta = load_meta(ctx, &req.session_id).await?;
+    if let Some(cwd) = req.cwd {
+        meta.cwd = cwd;
     }
+    meta.env = req.env;
+    save_meta(ctx, &req.session_id, &meta).await?;
     Payload::json(&Value::Null)
 }
 
@@ -241,9 +331,9 @@ async fn raw_changes(env: &Env, req: ComputeSessionReq) -> Result<Payload, Kerne
 }
 
 async fn invoke_tool(
+    ctx: &Context,
     env: &Env,
     hub: &StreamHub,
-    sessions: Option<&Mutex<BTreeMap<String, ContainerSessionState>>>,
     req: InvokeToolReq,
 ) -> Result<InvokeToolRes, KernelError> {
     match req.tool_name.as_str() {
@@ -252,27 +342,13 @@ async fn invoke_tool(
         EDIT_FILE => edit_file_tool(env, &req).await,
         LIST_FILES => list_files_tool(env, &req).await,
         SEARCH_FILES => search_files_tool(env, &req).await,
-        RUN_COMMAND => run_command_tool(env, hub, sessions, &req).await,
-        CODE_EXEC => code_exec_tool(env, hub, sessions, &req).await,
+        RUN_COMMAND => run_command_tool(ctx, env, hub, &req).await,
+        CODE_EXEC => code_exec_tool(ctx, env, hub, &req).await,
         other => Err(KernelError::plugin(
             "unknown_tool",
             format!("tool {other} is not supported by {PROVIDER_ID}"),
         )),
     }
-}
-
-fn session_ctx(
-    sessions: Option<&Mutex<BTreeMap<String, ContainerSessionState>>>,
-    session_id: &str,
-) -> (String, BTreeMap<String, String>) {
-    let Some(map) = sessions else {
-        return (String::new(), BTreeMap::new());
-    };
-    let guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .get(session_id)
-        .map(|s| (s.cwd.clone(), s.env.clone()))
-        .unwrap_or_default()
 }
 
 async fn read_container_file(env: &Env, session_id: &str, path: &str) -> Result<String, KernelError> {
@@ -427,19 +503,19 @@ fn parse_grep_hits(stdout: &str) -> Vec<SearchHit> {
 }
 
 async fn run_command_tool(
+    ctx: &Context,
     env: &Env,
     hub: &StreamHub,
-    sessions: Option<&Mutex<BTreeMap<String, ContainerSessionState>>>,
     req: &InvokeToolReq,
 ) -> Result<InvokeToolRes, KernelError> {
     let args: RunArgs = cf_tools::decode_args(&req.arguments)?;
-    let (cwd, env_vars) = session_ctx(sessions, &req.session_id);
+    let meta = load_meta(ctx, &req.session_id).await?;
     let params = ContainerExecParams {
         session_id: &req.session_id,
         command: &args.command,
-        cwd: &cwd,
+        cwd: &meta.cwd,
         timeout_ms: args.timeout_ms.unwrap_or(CONTAINER_TIMEOUT_MS),
-        env_vars: &env_vars,
+        env_vars: &meta.env,
     };
     let res = container_cf::exec_command_streaming(env, hub, &params)
         .await
@@ -452,21 +528,21 @@ async fn run_command_tool(
 }
 
 async fn code_exec_tool(
+    ctx: &Context,
     env: &Env,
     hub: &StreamHub,
-    sessions: Option<&Mutex<BTreeMap<String, ContainerSessionState>>>,
     req: &InvokeToolReq,
 ) -> Result<InvokeToolRes, KernelError> {
     let args: CodeArgs = cf_tools::decode_args(&req.arguments)?;
     let lang = args.language.as_deref().unwrap_or("js");
     let command = build_code_command(lang, &args.code);
-    let (cwd, env_vars) = session_ctx(sessions, &req.session_id);
+    let meta = load_meta(ctx, &req.session_id).await?;
     let params = ContainerExecParams {
         session_id: &req.session_id,
         command: &command,
-        cwd: &cwd,
+        cwd: &meta.cwd,
         timeout_ms: args.timeout_ms.unwrap_or(CONTAINER_TIMEOUT_MS),
-        env_vars: &env_vars,
+        env_vars: &meta.env,
     };
     let res = container_cf::exec_command_streaming(env, hub, &params)
         .await
@@ -476,23 +552,6 @@ async fn code_exec_tool(
         args.description.as_deref(),
         "Code",
     ))
-}
-
-fn build_code_command(lang: &str, code: &str) -> String {
-    if cf_tools::is_shell_lang(lang) {
-        return code.to_owned();
-    }
-    if cf_tools::is_js_lang(lang) {
-        return format!("node -e {}", shell_quote(code));
-    }
-    if matches!(lang.trim().to_ascii_lowercase().as_str(), "py" | "python" | "python3") {
-        return format!("python3 -c {}", shell_quote(code));
-    }
-    code.to_owned()
-}
-
-fn shell_quote(raw: &str) -> String {
-    format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
 fn container_err(message: String) -> KernelError {
@@ -505,7 +564,7 @@ impl PluginInstance for ComputeCfContainerPlugin {
             id: PLUGIN_ID.to_owned(),
             version: VERSION.to_owned(),
             provides: vec![SERVICE.to_owned()],
-            requires: vec![services::COMPUTE.to_owned()],
+            requires: vec![services::COMPUTE.to_owned(), services::STORAGE.to_owned()],
         }
     }
 
@@ -557,7 +616,8 @@ impl PluginInstance for ComputeCfContainerPlugin {
                     format!("unsupported call {service}.{method}"),
                 ));
             }
-            dispatch_method(&self.env, &self.hub, Some(&self.sessions), method, input).await
+            let ctx = self.context()?;
+            dispatch_method(&ctx, &self.env, &self.hub, method, input).await
         })
     }
 }
