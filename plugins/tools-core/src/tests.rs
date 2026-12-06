@@ -98,6 +98,7 @@ impl FakeHost {
             (services::COMPUTE, "capabilities") => self.compute_capabilities(input),
             (services::COMPUTE, "invoke_tool") => self.compute_invoke(input),
             ("service.custom", "invoke_tool") => Ok(external_result()),
+            ("service.custom_alt", "invoke_tool") => Ok(alt_external_result()),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -287,6 +288,16 @@ fn external_result() -> Value {
     })
 }
 
+fn alt_external_result() -> Value {
+    json!({
+        "ok": true,
+        "summary": "alt done",
+        "output": "alt output",
+        "additions": 0,
+        "deletions": 0
+    })
+}
+
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
@@ -298,6 +309,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 mod disabled;
+mod disabled_plugin_tools;
 mod pre_invoke;
 mod tool_mode;
 

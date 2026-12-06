@@ -31,6 +31,8 @@ pub(crate) async fn dispatch<H: Host>(
         "register_tool" => register_tool(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
         "set_disabled_builtins" => set_disabled_builtins(host, decode(input)?).await,
+        "hide_plugin_tools" => set_plugin_tools_hidden(host, decode(input)?, true).await,
+        "show_plugin_tools" => set_plugin_tools_hidden(host, decode(input)?, false).await,
         "set_session_tool_mode" => set_session_tool_mode(host, decode(input)?).await,
         "get_session_tool_mode" => get_session_tool_mode(host, decode(input)?).await,
         "invoke" => invoke(host, decode(input)?).await,
@@ -66,7 +68,7 @@ async fn list_defs<H: Host>(host: &H, request: ListToolsReq) -> Result<Value, Ho
         builtin::required_capability(&tool.name)
             .is_none_or(|capability| capabilities.contains(&capability))
     });
-    let registered = store::list_tools(host).await;
+    let registered = store::load_enabled_registered_tools(host).await?;
     let disabled = store::disabled_builtins(host).await;
     tools.retain(|tool| {
         !(disabled.contains(&tool.name) && registered.iter().any(|r| r.def.name == tool.name))
@@ -132,6 +134,31 @@ async fn set_disabled_builtins<H: Host>(
         ));
     }
     store::set_disabled_builtins(host, &request.names).await?;
+    Ok(Value::Null)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginToolsVisibilityReq {
+    plugin_id: String,
+}
+
+async fn set_plugin_tools_hidden<H: Host>(
+    host: &H,
+    request: PluginToolsVisibilityReq,
+    hidden: bool,
+) -> Result<Value, HostError> {
+    let plugin_id = request.plugin_id.trim();
+    if plugin_id.is_empty() {
+        return Err(HostError::new("invalid_input", "plugin_id is required"));
+    }
+    store::set_plugin_tools_hidden(host, plugin_id, hidden).await?;
+    let reason = if hidden {
+        "hide_plugin_tools"
+    } else {
+        "show_plugin_tools"
+    };
+    emit_ui(host, reason, Some(plugin_id)).await;
     Ok(Value::Null)
 }
 
