@@ -5,6 +5,7 @@ import {
   MAX_INACTIVITY_TIMEOUT_MS,
   MAX_SLEEP_RETRIES,
   PLATFORM_GRACE_MS,
+  READY_TIMEOUT_MS,
   SLEEP_AFTER_MS,
   createSandboxContainer,
   sha256Hex,
@@ -1236,4 +1237,32 @@ test("changes export and published direct-op routes enforce admission, headers, 
   assert.equal(seen[0].auth, null);
   assert.equal(seen[1].path, "/changes/published");
   assert.equal(seen[1].auth, null);
+});
+
+test("container readiness timeout uses 45s bound and reports sandbox_start_timeout", async () => {
+  assert.equal(READY_TIMEOUT_MS, 45_000);
+  const h = createHarness();
+  h.container.state.healthStatus = 503;
+
+  const origNow = Date.now;
+  let now = 1_000_000;
+  let calls = 0;
+  Date.now = () => {
+    calls += 1;
+    if (calls >= 3) {
+      now += READY_TIMEOUT_MS + 1;
+    }
+    return now;
+  };
+  try {
+    const resp = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo hi" } }));
+    assert.equal(resp.status, 503);
+    const body = await resp.json();
+    assert.equal(body.code, "sandbox_start_timeout");
+    assert.equal(h.container.running, false);
+    const row = h.sqlStorage.exec("SELECT restore_pending FROM workspace_lifecycle WHERE id = 1").toArray()[0];
+    assert.equal(row.restore_pending, 0);
+  } finally {
+    Date.now = origNow;
+  }
 });

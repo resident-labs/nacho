@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +17,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
-use crate::state::{AppState, WriterGuard};
+use crate::state::{AppState, WriterGuard, resolve_workspace_cwd};
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -452,8 +452,19 @@ async fn run_ws_command(
     ws_rx: futures_util::stream::SplitStream<WebSocket>,
     mut io: RunIo,
 ) {
-    let cwd = resolve_cwd(&state.workspace_dir, &start.cwd);
-    let _ = std::fs::create_dir_all(&cwd);
+    let cwd = match resolve_workspace_cwd(&state.workspace_dir, &start.cwd) {
+        Ok(path) => path,
+        Err(err) => {
+            set_terminal_once(
+                &io.terminal_tx,
+                RunTerminal::Failed {
+                    code: "invalid_cwd".to_owned(),
+                    message: err,
+                },
+            );
+            return;
+        }
+    };
     let spawned = match spawn_command(state, &start, &cwd, &io) {
         Ok(run) => run,
         Err(err) => {
@@ -951,25 +962,4 @@ async fn terminate_process_group(child: &mut Child, pgid: Option<i32>) {
     let _ = pgid;
     let _ = child.kill().await;
     let _ = child.wait().await;
-}
-
-fn resolve_cwd(workspace_dir: &Path, raw: &str) -> PathBuf {
-    let trimmed = raw.trim().trim_start_matches("./");
-    if trimmed.is_empty() || trimmed == "." {
-        return workspace_dir.to_path_buf();
-    }
-    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
-        return workspace_dir.to_path_buf();
-    }
-    let mut out = workspace_dir.to_path_buf();
-    for seg in trimmed.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            return workspace_dir.to_path_buf();
-        }
-        out.push(seg);
-    }
-    out
 }

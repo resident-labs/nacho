@@ -124,6 +124,7 @@ fn error_response(error: &KernelError) -> worker::Result<Response> {
                 "workspace_too_large" => 413,
                 "sleep_unsupported"
                 | "sleep_snapshot_failed"
+                | "sandbox_start_timeout"
                 | "workspace_restore_failed"
                 | "workspace_lost_unexpectedly" => 503,
                 _ => 500,

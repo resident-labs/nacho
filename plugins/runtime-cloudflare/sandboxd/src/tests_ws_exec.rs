@@ -726,3 +726,73 @@ async fn ws_exec_stalled_guest_ipc_reader_terminates_cleanly() {
     assert!(closed.is_ok(), "stalled guest IPC reader must terminate stream cleanly");
     server.abort();
 }
+
+#[cfg(unix)]
+async fn run_ws_cwd_case(addr: SocketAddr, gen_id: &str, cwd: &str) -> (String, Option<Value>) {
+    let (mut ws, _) = connect_async(ws_request(addr, Some(gen_id)))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    ws.send(Message::Text(
+        json!({ "command": "pwd", "cwd": cwd }).to_string().into(),
+    ))
+    .await
+    .unwrap_or_else(|_| unreachable!());
+    let mut stdout = String::new();
+    let mut terminal = None;
+    while let Some(Ok(Message::Text(text))) = ws.next().await {
+        let msg: Value = serde_json::from_str(&text).unwrap_or_else(|_| unreachable!());
+        match msg.get("type").and_then(Value::as_str) {
+            Some("stdout") => stdout.push_str(msg["chunk"].as_str().unwrap_or_default()),
+            Some("exit" | "failed" | "cancelled") => {
+                terminal = Some(msg);
+                break;
+            }
+            _ => {}
+        }
+    }
+    (stdout, terminal)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_exec_honors_workspace_subdirectory_cwd_and_rejects_missing_or_escaping() {
+    let (dir, addr, gen_id, server) = spawn_test_server().await;
+    let ws = dir.path().join("workspace");
+    let sub = ws.join("packages/app");
+    std::fs::create_dir_all(&sub).unwrap_or_else(|_| unreachable!());
+    let expected = std::fs::canonicalize(&sub)
+        .unwrap_or_else(|_| unreachable!())
+        .to_string_lossy()
+        .into_owned();
+
+    let (out_rel, term_rel) = run_ws_cwd_case(addr, &gen_id, "packages/app").await;
+    assert_eq!(out_rel.trim(), expected);
+    assert_eq!(term_rel.as_ref().and_then(|v| v["code"].as_i64()), Some(0));
+
+    let abs_sub = format!("{}/packages/app", ws.display());
+    let (out_abs, term_abs) = run_ws_cwd_case(addr, &gen_id, &abs_sub).await;
+    assert_eq!(out_abs.trim(), expected);
+    assert_eq!(term_abs.as_ref().and_then(|v| v["code"].as_i64()), Some(0));
+
+    let (_, term_missing) = run_ws_cwd_case(addr, &gen_id, "missing/sub").await;
+    assert_eq!(
+        term_missing.as_ref().and_then(|v| v["type"].as_str()),
+        Some("failed")
+    );
+    assert_eq!(
+        term_missing.as_ref().and_then(|v| v["code"].as_str()),
+        Some("invalid_cwd")
+    );
+    assert!(!ws.join("missing").exists());
+
+    let (_, term_escape) = run_ws_cwd_case(addr, &gen_id, "../outside").await;
+    assert_eq!(
+        term_escape.as_ref().and_then(|v| v["type"].as_str()),
+        Some("failed")
+    );
+    assert_eq!(
+        term_escape.as_ref().and_then(|v| v["code"].as_str()),
+        Some("invalid_cwd")
+    );
+    server.abort();
+}

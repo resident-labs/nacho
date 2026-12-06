@@ -25,7 +25,7 @@ export const MAX_SLEEP_RETRIES = 5;
 export const SLEEP_RETRY_BASE_MS = 30 * 1000;
 export const DEFAULT_FREEZE_LEASE_MS = 60 * 1000;
 const RENEW_INTERVAL_MS = 60 * 1000;
-const READY_TIMEOUT_MS = 20_000;
+export const READY_TIMEOUT_MS = 45_000;
 const READY_POLL_MS = 150;
 const SESSION_ID_KEY = "session_id";
 const PRE_UPGRADE_RETRY_KEY = "pre_upgrade_sleep_retry";
@@ -455,7 +455,7 @@ export function createSandboxContainer(BaseClass) {
       }
       throw new LifecycleError(
         503,
-        "workspace_restore_failed",
+        "sandbox_start_timeout",
         "nacho-sandboxd did not become healthy before timeout",
       );
     }
