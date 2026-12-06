@@ -655,5 +655,8 @@ mod tests_export;
 #[path = "tests_export_changes.rs"]
 mod tests_export_changes;
 
+#[path = "tests_hydrate_repo.rs"]
+mod tests_hydrate_repo;
+
 #[path = "tests_ws_exec.rs"]
 mod tests_ws_exec;

@@ -1660,3 +1660,119 @@ test("promoted session file tools wake sleeping container and read restored file
   assert.equal(listResp.status, 200);
   assert.deepEqual((await listResp.json()).files, ["restored.txt"]);
 });
+
+test("direct hydrate/repo streams binary archive without bearer and hydrate/probe checks awake state", async () => {
+  const seen = [];
+  const h = createHarness();
+  const origGetTcpPort = h.container.getTcpPort.bind(h.container);
+  h.container.getTcpPort = () => {
+    const port = origGetTcpPort();
+    return {
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/hydrate/repo") {
+          const buf = new Uint8Array(await req.arrayBuffer());
+          seen.push({
+            path: url.pathname,
+            auth: req.headers.get("authorization"),
+            contentType: req.headers.get("content-type"),
+            repoSubpath: req.headers.get("x-nacho-repo-subpath"),
+            branch: req.headers.get("x-nacho-branch"),
+            bytes: Array.from(buf),
+          });
+          return Response.json({
+            status: "hydrated",
+            generation: "boot-gen-1",
+            workspace_id: "ws-1",
+            repo_subpath: "owner/repo",
+            branch: "main",
+            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            tree_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          });
+        }
+        if (url.pathname === "/hydrate/probe") {
+          seen.push({
+            path: url.pathname,
+            auth: req.headers.get("authorization"),
+            body: await req.json(),
+          });
+          return Response.json({
+            generation: "boot-gen-1",
+            workspace_id: "ws-1",
+            state: { kind: "absent" },
+          });
+        }
+        return port.fetch(req);
+      },
+    };
+  };
+
+  const sleepingResp = await h.doInstance.fetch(
+    new Request("https://sandbox.internal/__sandbox/hydrate/repo", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer top-secret",
+        "content-type": "application/gzip",
+        "x-nacho-expected-generation": "boot-gen-1",
+        "x-nacho-expected-workspace-id": "ws-1",
+      },
+      body: new Uint8Array([31, 139, 8, 0]),
+    }),
+  );
+  assert.equal(sleepingResp.status, 409);
+  assert.equal((await sleepingResp.json()).error, "sandbox_unavailable");
+  assert.equal(h.container.state.startCount, 0);
+
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+
+  const payload = new Uint8Array([31, 139, 8, 0, 1, 2, 3, 4]);
+  const okHydrate = await h.doInstance.fetch(
+    new Request("https://sandbox.internal/__sandbox/hydrate/repo", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer top-secret",
+        "content-type": "application/gzip",
+        "x-nacho-expected-generation": "boot-gen-1",
+        "x-nacho-expected-workspace-id": "ws-1",
+        "x-nacho-repo-subpath": "owner/repo",
+        "x-nacho-branch": "main",
+        "x-nacho-base-commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "x-nacho-expected-tree-sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      },
+      body: payload,
+    }),
+  );
+  assert.equal(okHydrate.status, 200);
+  assert.equal((await okHydrate.json()).status, "hydrated");
+  await h.flushPending();
+
+  const okProbe = await h.doInstance.fetch(
+    new Request("https://sandbox.internal/__sandbox/hydrate/probe", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer top-secret",
+        "content-type": "application/json",
+        "x-nacho-expected-generation": "boot-gen-1",
+        "x-nacho-expected-workspace-id": "ws-1",
+      },
+      body: JSON.stringify({
+        repo_subpath: "owner/repo",
+        expected_base_tree_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        expected_generation: "boot-gen-1",
+        expected_workspace_id: "ws-1",
+      }),
+    }),
+  );
+  assert.equal(okProbe.status, 200);
+  assert.equal((await okProbe.json()).state.kind, "absent");
+  await h.flushPending();
+
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].path, "/hydrate/repo");
+  assert.equal(seen[0].auth, null);
+  assert.equal(seen[0].contentType, "application/gzip");
+  assert.equal(seen[0].repoSubpath, "owner/repo");
+  assert.deepEqual(seen[0].bytes, Array.from(payload));
+  assert.equal(seen[1].path, "/hydrate/probe");
+  assert.equal(seen[1].auth, null);
+});

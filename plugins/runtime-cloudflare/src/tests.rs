@@ -867,3 +867,6 @@ mod tests_stream_exec;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests_export_changes.rs"]
 mod tests_export_changes;
+
+#[path = "tests_hydrate_repo.rs"]
+mod tests_hydrate_repo;

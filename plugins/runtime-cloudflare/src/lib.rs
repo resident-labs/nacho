@@ -27,6 +27,8 @@ mod store;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod export_changes;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub mod hydrate_repo;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod stream_exec;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod sync;
@@ -38,6 +40,11 @@ pub use native::RuntimeCloudflareNativePlugin;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use export_changes::{
     ExportChangeEntry, ExportChangesReq, ExportChangesRes, MarkPublishedReq, MarkPublishedRes,
+};
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub use hydrate_repo::{
+    CheckoutProbeState, HydrateRepoReq, HydrateRepoRes, HydrateRepoStatus, ProbeRepoReq,
+    ProbeRepoRes,
 };
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use stream_exec::{

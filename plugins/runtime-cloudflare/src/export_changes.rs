@@ -311,7 +311,7 @@ impl<'de> Visitor<'de> for BoundedExportChangesVisitor {
     }
 }
 
-fn validate_session_segment(session_id: &str) -> Result<(), StreamExecError> {
+pub(crate) fn validate_session_segment(session_id: &str) -> Result<(), StreamExecError> {
     if session_id.is_empty()
         || matches!(session_id, "." | "..")
         || !session_id
@@ -326,7 +326,7 @@ fn validate_session_segment(session_id: &str) -> Result<(), StreamExecError> {
     Ok(())
 }
 
-fn validate_oid(raw: &str, field: &str) -> Result<String, StreamExecError> {
+pub(crate) fn validate_oid(raw: &str, field: &str) -> Result<String, StreamExecError> {
     let trimmed = raw.trim();
     if trimmed.len() != 40 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(StreamExecError::new(
@@ -337,14 +337,14 @@ fn validate_oid(raw: &str, field: &str) -> Result<String, StreamExecError> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-fn is_lower_hex_oid(raw: &str) -> bool {
+pub(crate) fn is_lower_hex_oid(raw: &str) -> bool {
     raw.len() == 40
         && raw
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn validate_identity<'a>(
+pub(crate) fn validate_identity<'a>(
     expected_gen: &'a str,
     expected_ws: &'a str,
 ) -> Result<(&'a str, &'a str), StreamExecError> {
@@ -552,7 +552,7 @@ async fn post_json_streaming(
     read_response_bounded(resp, max_ok_bytes).await
 }
 
-async fn read_response_bounded(
+pub(crate) async fn read_response_bounded(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, StreamExecError> {
@@ -581,7 +581,7 @@ async fn read_response_bounded(
     Ok(out)
 }
 
-async fn read_error_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Vec<u8> {
+pub(crate) async fn read_error_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Vec<u8> {
     let mut out = Vec::new();
     while let Ok(Some(chunk)) = resp.chunk().await {
         let remaining = max_bytes.saturating_sub(out.len());

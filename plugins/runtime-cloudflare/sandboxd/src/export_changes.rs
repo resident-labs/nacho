@@ -124,16 +124,16 @@ struct DeltaBudget {
     max_total_bytes: usize,
 }
 
-struct StreamCaps {
-    max_stdout_bytes: usize,
-    max_nul_records: Option<usize>,
-    overflow_code: &'static str,
+pub(crate) struct StreamCaps {
+    pub(crate) max_stdout_bytes: usize,
+    pub(crate) max_nul_records: Option<usize>,
+    pub(crate) overflow_code: &'static str,
 }
 
-struct GitRunOutput {
-    success: bool,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+pub(crate) struct GitRunOutput {
+    pub(crate) success: bool,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
 }
 
 struct TempIndexFile {
@@ -315,6 +315,7 @@ pub async fn export_changes(
     let git = GitRunner {
         repo_root: &repo_root,
         deadline: Instant::now() + OVERALL_TIMEOUT,
+        explicit_git_dir: false,
     };
     let res = run_export_changes(
         &git,
@@ -347,6 +348,7 @@ pub async fn mark_published(
     let git = GitRunner {
         repo_root: &repo_root,
         deadline: Instant::now() + OVERALL_TIMEOUT,
+        explicit_git_dir: false,
     };
     verify_tree_object(&git, &snapshot_tree_sha, "tree_not_found").await?;
     let out = git
@@ -436,13 +438,14 @@ async fn run_export_changes(
     })
 }
 
-struct GitRunner<'a> {
-    repo_root: &'a Path,
-    deadline: Instant,
+pub(crate) struct GitRunner<'a> {
+    pub(crate) repo_root: &'a Path,
+    pub(crate) deadline: Instant,
+    pub(crate) explicit_git_dir: bool,
 }
 
 impl<'a> GitRunner<'a> {
-    async fn run(
+    pub(crate) async fn run(
         &self,
         args: &[&str],
         index_path: Option<&Path>,
@@ -512,6 +515,13 @@ impl<'a> GitRunner<'a> {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(parent) = self.repo_root.parent() {
+            cmd.env("GIT_CEILING_DIRECTORIES", parent);
+        }
+        if self.explicit_git_dir {
+            cmd.env("GIT_DIR", self.repo_root.join(".git"));
+            cmd.env("GIT_WORK_TREE", self.repo_root);
+        }
         if let Some(idx) = index_path {
             cmd.env("GIT_INDEX_FILE", idx);
         }
@@ -622,7 +632,7 @@ fn overflow_error(code: &'static str) -> (StatusCode, Json<crate::export::Export
     export_err(status, code, format!("git output exceeded {code} limit"))
 }
 
-fn stderr_summary(stderr: &[u8], fallback: &str) -> String {
+pub(crate) fn stderr_summary(stderr: &[u8], fallback: &str) -> String {
     let text = String::from_utf8_lossy(stderr);
     let trimmed = text.trim();
     if trimmed.is_empty() {

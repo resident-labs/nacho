@@ -451,13 +451,18 @@ pub struct DirectOpIdentity<'a> {
     pub expected_workspace_id: &'a str,
 }
 
-async fn post_direct_op(
+pub enum DirectOpError {
+    Unavailable(String),
+    Transport(String),
+}
+
+async fn post_direct_op_checked(
     env: &Env,
     path: &str,
     body: String,
     id: DirectOpIdentity<'_>,
-) -> Result<Response, String> {
-    let stub = container_stub(env, id.session_id)?;
+) -> Result<Response, DirectOpError> {
+    let stub = container_stub(env, id.session_id).map_err(DirectOpError::Unavailable)?;
     let url = format!("{CONTAINER_BASE_URL}{path}");
     let headers = Headers::new();
     let _ = headers.set("content-type", "application/json");
@@ -468,8 +473,21 @@ async fn post_direct_op(
     init.with_method(Method::Post);
     init.with_headers(headers);
     init.with_body(Some(JsValue::from_str(&body)));
-    let req = Request::new_with_init(&url, &init).map_err(|e| e.to_string())?;
-    stub_fetch(&stub, req).await
+    let req = Request::new_with_init(&url, &init).map_err(|e| DirectOpError::Transport(e.to_string()))?;
+    stub_fetch(&stub, req).await.map_err(DirectOpError::Transport)
+}
+
+async fn post_direct_op(
+    env: &Env,
+    path: &str,
+    body: String,
+    id: DirectOpIdentity<'_>,
+) -> Result<Response, String> {
+    post_direct_op_checked(env, path, body, id)
+        .await
+        .map_err(|err| match err {
+            DirectOpError::Unavailable(msg) | DirectOpError::Transport(msg) => msg,
+        })
 }
 
 pub async fn export_file(
@@ -506,6 +524,53 @@ pub async fn mark_published(
     id: DirectOpIdentity<'_>,
 ) -> Result<Response, String> {
     post_direct_op(env, "/__sandbox/changes/published", body, id).await
+}
+
+pub async fn probe_repo(
+    env: &Env,
+    body: String,
+    id: DirectOpIdentity<'_>,
+) -> Result<Response, DirectOpError> {
+    post_direct_op_checked(env, "/__sandbox/hydrate/probe", body, id).await
+}
+
+pub async fn hydrate_repo(
+    env: &Env,
+    session_id: &str,
+    incoming: &Request,
+    validated: &compute_ops::ValidatedHydrateRepoHeaders,
+) -> Result<Response, DirectOpError> {
+    let stub = container_stub(env, session_id).map_err(DirectOpError::Unavailable)?;
+    let url = format!("{CONTAINER_BASE_URL}/__sandbox/hydrate/repo");
+    let headers = Headers::new();
+    let _ = headers.set("content-type", &validated.content_type);
+    let _ = headers.set("x-nacho-session-id", session_id);
+    let _ = headers.set("x-nacho-expected-generation", &validated.expected_generation);
+    let _ = headers.set(
+        "x-nacho-expected-workspace-id",
+        &validated.expected_workspace_id,
+    );
+    let _ = headers.set("x-nacho-repo-subpath", &validated.repo_subpath);
+    let _ = headers.set("x-nacho-branch", &validated.branch);
+    let _ = headers.set("x-nacho-base-commit", &validated.base_commit);
+    let _ = headers.set("x-nacho-expected-tree-sha", &validated.expected_tree_sha);
+    if let Some(ref name) = validated.git_user_name {
+        let _ = headers.set("x-nacho-git-user-name", name);
+    }
+    if let Some(ref email) = validated.git_user_email {
+        let _ = headers.set("x-nacho-git-user-email", email);
+    }
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    init.with_headers(headers);
+    if let Ok(body_stream) = Reflect::get(incoming.inner(), &JsValue::from_str("body"))
+        && !body_stream.is_null()
+        && !body_stream.is_undefined()
+    {
+        init.with_body(Some(body_stream));
+    }
+    let req = Request::new_with_init(&url, &init).map_err(|e| DirectOpError::Transport(e.to_string()))?;
+    stub_fetch(&stub, req).await.map_err(DirectOpError::Transport)
 }
 
 pub async fn proxy_exec_ws(
