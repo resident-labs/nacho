@@ -648,6 +648,55 @@ fn list_thread_runtimes_keeps_only_registered_assignments() {
     assert!(!listed.assignments.contains_key("s2"));
 }
 
+#[test]
+fn get_thread_runtime_preserves_assigned_runtime_id_when_bound_runtime_is_disabled() {
+    let host = with_kernel(Some(json!({
+        "plugins": [
+            { "id": "nacho.runtime.local", "state": "Active" },
+            { "id": "nacho.runtime.cloudflare", "state": "Active" }
+        ]
+    })));
+    register_standard_pair(&host);
+
+    let unbound: ThreadRuntimeRes = decode(ok(
+        &host,
+        "get_thread_runtime",
+        json!({ "session_id": "s-unbound" }),
+    ))
+    .expect("unbound");
+    assert_eq!(unbound.runtime_id, "local");
+    assert_eq!(unbound.assigned_runtime_id, None);
+
+    let _ = ok(
+        &host,
+        "set_thread_runtime",
+        json!({ "session_id": "s-cf", "runtime_id": "cloudflare" }),
+    );
+    let active: ThreadRuntimeRes = decode(ok(
+        &host,
+        "get_thread_runtime",
+        json!({ "session_id": "s-cf" }),
+    ))
+    .expect("active");
+    assert_eq!(active.runtime_id, "cloudflare");
+    assert_eq!(active.assigned_runtime_id.as_deref(), Some("cloudflare"));
+
+    *host.kernel.lock().unwrap() = Some(json!({
+        "plugins": [
+            { "id": "nacho.runtime.local", "state": "Active" },
+            { "id": "nacho.runtime.cloudflare", "state": "Disabled" }
+        ]
+    }));
+    let disabled: ThreadRuntimeRes = decode(ok(
+        &host,
+        "get_thread_runtime",
+        json!({ "session_id": "s-cf" }),
+    ))
+    .expect("disabled");
+    assert_eq!(disabled.runtime_id, "local");
+    assert_eq!(disabled.assigned_runtime_id.as_deref(), Some("cloudflare"));
+}
+
 fn register_standard_pair(host: &FakeHost) {
     register(
         host,
