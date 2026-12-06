@@ -8,20 +8,33 @@ use crate::builtin;
 use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::store;
 
+pub(crate) fn normalized_parent_call_id(parent_call_id: Option<&str>) -> Option<&str> {
+    parent_call_id.map(str::trim).filter(|id| !id.is_empty())
+}
+
 pub(crate) async fn dispatch_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
-    let mode = store::session_tool_mode(host, &request.session_id).await;
-    if !mode.allows_tool(&request.tool_name) {
-        return Err(HostError::new(
-            "tool_disabled",
-            format!(
-                "tool '{}' is disabled in {} tool mode",
-                request.tool_name,
-                mode.as_str()
-            ),
-        ));
+    if normalized_parent_call_id(request.parent_call_id.as_deref()).is_some() {
+        if request.tool_name == "code_exec" {
+            return Err(HostError::new(
+                "nested_code_exec_forbidden",
+                "nested tool call cannot invoke 'code_exec'",
+            ));
+        }
+    } else {
+        let mode = store::session_tool_mode(host, &request.session_id).await;
+        if !mode.allows_tool(&request.tool_name) {
+            return Err(HostError::new(
+                "tool_disabled",
+                format!(
+                    "tool '{}' is disabled in {} tool mode",
+                    request.tool_name,
+                    mode.as_str()
+                ),
+            ));
+        }
     }
     if let Some(result) = run_pre_invoke(host, request).await? {
         return Ok(result);

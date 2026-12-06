@@ -161,6 +161,7 @@ fn invoke(host: &FakeHost, tool_name: &str, arguments: Value) -> InvokeToolRes {
         session_id: "s1".to_owned(),
         tool_name: tool_name.to_owned(),
         arguments,
+        parent_call_id: None,
     };
     let val = run(api::dispatch(
         host,
@@ -340,6 +341,7 @@ fn edit_file_rejects_empty_old_text_and_preserves_bytes() {
         session_id: "s1".to_owned(),
         tool_name: "edit_file".to_owned(),
         arguments: json!({ "path": "guard.txt", "old_text": "", "new_text": "x" }),
+        parent_call_id: None,
     };
     let err = run(api::dispatch(
         &host,

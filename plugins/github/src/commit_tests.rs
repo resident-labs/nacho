@@ -170,6 +170,7 @@ fn commit_files_updates_existing_branch_via_tool_dispatch() {
                 { "path": "src/b.rs", "content": "fn b() {}\n" }
             ]
         }),
+        parent_call_id: None,
     };
     let tool_res: InvokeToolRes = serde_json::from_value(
         run(api::dispatch(&host, services::GITHUB, "invoke_tool", json!(req))).unwrap(),

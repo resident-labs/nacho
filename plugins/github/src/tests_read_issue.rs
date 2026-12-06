@@ -159,6 +159,7 @@ fn github_read_issue_tool_invokes_read_issue_and_exposes_schema() {
         session_id: "s1".to_owned(),
         tool_name: "github_read_issue".to_owned(),
         arguments: json!({ "owner": "octocat", "repo": "demo", "number": 19 }),
+        parent_call_id: None,
     };
     let res: InvokeToolRes = serde_json::from_value(
         run(api::dispatch(

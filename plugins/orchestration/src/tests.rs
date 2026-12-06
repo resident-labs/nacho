@@ -416,6 +416,7 @@ fn invoke_tool_routes_delegate_task_cleanly() {
             "role": "test",
             "mode": "wait"
         }),
+        parent_call_id: None,
     };
     let out = run(api::dispatch(
         &host,
@@ -465,6 +466,7 @@ fn unready_providers_inherits_caller_checkpoint_for_delegate_and_launch() {
             session_id: "cf-parent".to_owned(),
             tool_name: "delegate_task".to_owned(),
             arguments: json!({ "task": "Say hi", "mode": "wait" }),
+            parent_call_id: None,
         })
         .unwrap(),
     );
@@ -476,6 +478,7 @@ fn unready_providers_inherits_caller_checkpoint_for_delegate_and_launch() {
             session_id: "cf-parent".to_owned(),
             tool_name: "launch_thread".to_owned(),
             arguments: json!({ "title": "Peer", "message": "Hi", "mode": "wait" }),
+            parent_call_id: None,
         })
         .unwrap(),
     );

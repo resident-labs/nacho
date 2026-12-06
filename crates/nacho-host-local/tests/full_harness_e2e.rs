@@ -192,6 +192,7 @@ async fn invoke_tool(
         session_id: session_id.to_owned(),
         tool_name: tool_name.to_owned(),
         arguments,
+        parent_call_id: None,
     };
     call_json(kernel, services::TOOLS, "invoke", &serde_json::to_value(req)?).await
 }
