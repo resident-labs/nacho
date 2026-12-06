@@ -230,10 +230,11 @@ fn assistant_parts(message: &ChatMessage) -> Vec<Value> {
 
 fn tool_parts(message: &ChatMessage, messages: &[ChatMessage], index: usize) -> Vec<Value> {
     let name = tool_name(messages, index, message.tool_call_id.as_deref());
+    let content = multimodal::tool_text_omitting_images(message);
     vec![json!({
         "functionResponse": {
             "name": name,
-            "response": { "content": message.content }
+            "response": { "content": content }
         }
     })]
 }

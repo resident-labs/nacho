@@ -207,10 +207,31 @@ fn assistant_blocks(message: &ChatMessage) -> Vec<Value> {
 }
 
 fn tool_blocks(message: &ChatMessage) -> Vec<Value> {
+    let tool_use_id = message.tool_call_id.clone().unwrap_or_default();
+    if message.images.is_empty() {
+        return vec![json!({
+            "type": "tool_result",
+            "tool_use_id": tool_use_id,
+            "content": message.content
+        })];
+    }
+    let mut content = Vec::with_capacity(message.images.len() + 1);
+    content.push(json!({ "type": "text", "text": message.content }));
+    for img in &message.images {
+        let media_type = multimodal::normalize_image_mime(&img.mime_type);
+        content.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": media_type,
+                "data": img.data_base64
+            }
+        }));
+    }
     vec![json!({
         "type": "tool_result",
-        "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
-        "content": message.content
+        "tool_use_id": tool_use_id,
+        "content": content
     })]
 }
 

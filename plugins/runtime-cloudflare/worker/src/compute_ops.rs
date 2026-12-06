@@ -1237,6 +1237,7 @@ pub async fn invoke_tool(
             backend_used: None,
             exit_code: None,
             run_id: None,
+            images: Vec::new(),
         });
     }
     nacho_compute_local::invoke_builtin_tool(ctx, request).await

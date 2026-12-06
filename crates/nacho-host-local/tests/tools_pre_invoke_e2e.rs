@@ -85,6 +85,7 @@ impl PluginInstance for FakeGithubToolPlugin {
                 backend_used: None,
                 exit_code: None,
                 run_id: None,
+                images: Vec::new(),
             })
         })
     }
@@ -163,6 +164,7 @@ impl PluginInstance for GatePlugin {
                         backend_used: None,
                         exit_code: None,
                         run_id: None,
+                        images: Vec::new(),
                     });
                     Ok(InterceptOutcome::Halt(Payload::json(&payload)?))
                 }

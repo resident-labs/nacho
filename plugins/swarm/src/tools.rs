@@ -238,6 +238,7 @@ fn ok_json<T: serde::Serialize>(summary: String, value: &T) -> InvokeToolRes {
         backend_used: None,
         exit_code: None,
         run_id: None,
+        images: Vec::new(),
     }
 }
 

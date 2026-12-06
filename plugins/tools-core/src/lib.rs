@@ -14,6 +14,7 @@ mod manifest;
 mod native;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod store;
+pub mod tool_images;
 #[cfg(all(test, feature = "native"))]
 mod tests;
 

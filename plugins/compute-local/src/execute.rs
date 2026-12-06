@@ -119,6 +119,7 @@ fn read_result(path: &str, response: LocalFsReadRes) -> InvokeToolRes {
         backend_used: None,
         exit_code: None,
         run_id: None,
+        images: Vec::new(),
     }
 }
 
@@ -190,6 +191,7 @@ fn write_result(path: &str, bytes: usize, additions: u32, deletions: u32) -> Inv
         backend_used: None,
         exit_code: None,
         run_id: None,
+        images: Vec::new(),
     }
 }
 
@@ -250,6 +252,7 @@ fn edit_result(path: &str, additions: u32, deletions: u32) -> InvokeToolRes {
         backend_used: None,
         exit_code: None,
         run_id: None,
+        images: Vec::new(),
     }
 }
 
@@ -312,6 +315,7 @@ async fn list_files_tool<H: Host>(
         backend_used: None,
         exit_code: None,
         run_id: None,
+        images: Vec::new(),
     })
 }
 
@@ -334,6 +338,7 @@ fn list_result(path: &str, entries: &[LocalFileEntry]) -> InvokeToolRes {
         backend_used: None,
         exit_code: None,
         run_id: None,
+        images: Vec::new(),
     }
 }
 
@@ -405,6 +410,7 @@ fn search_result(query: &str, hits: &[SearchHit]) -> InvokeToolRes {
         backend_used: None,
         exit_code: None,
         run_id: None,
+        images: Vec::new(),
     }
 }
 
@@ -466,6 +472,7 @@ fn command_result(response: &ShellRunRes, description: Option<&str>) -> InvokeTo
         backend_used: Some("local".to_owned()),
         exit_code: Some(response.exit_code),
         run_id: None,
+        images: Vec::new(),
     }
 }
 
@@ -504,6 +511,7 @@ fn code_result(response: &CodeModeRunRes, description: Option<&str>) -> InvokeTo
         backend_used: (!response.backend_used.is_empty()).then(|| response.backend_used.clone()),
         exit_code: Some(response.exit_code),
         run_id: None,
+        images: Vec::new(),
     }
 }
 
