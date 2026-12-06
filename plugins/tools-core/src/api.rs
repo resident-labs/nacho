@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::compute::{
     ComputeCapability, SessionCapabilitiesRes, SessionComputeReq,
@@ -31,6 +31,7 @@ pub(crate) async fn dispatch<H: Host>(
         "register_tool" => register_tool(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
         "set_disabled_builtins" => set_disabled_builtins(host, decode(input)?).await,
+        "set_disabled_plugin_tools" => set_disabled_plugin_tools(host, decode(input)?).await,
         "set_session_tool_mode" => set_session_tool_mode(host, decode(input)?).await,
         "get_session_tool_mode" => get_session_tool_mode(host, decode(input)?).await,
         "invoke" => invoke(host, decode(input)?).await,
@@ -53,7 +54,7 @@ async fn list_defs<H: Host>(host: &H, request: ListToolsReq) -> Result<Value, Ho
         builtin::required_capability(&tool.name)
             .is_none_or(|capability| capabilities.contains(&capability))
     });
-    let registered = store::list_tools(host).await;
+    let registered = enabled_registered_tools(host).await;
     let disabled = store::disabled_builtins(host).await;
     tools.retain(|tool| {
         !(disabled.contains(&tool.name) && registered.iter().any(|r| r.def.name == tool.name))
@@ -71,6 +72,26 @@ async fn list_defs<H: Host>(host: &H, request: ListToolsReq) -> Result<Value, Ho
         }
     }
     encode(&ListToolsRes { tools })
+}
+
+async fn enabled_registered_tools<H: Host>(host: &H) -> Vec<StoredTool> {
+    let registered = store::list_tools(host).await;
+    let mut disabled_by_plugin: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut enabled = Vec::with_capacity(registered.len());
+    for stored in registered {
+        let is_disabled = if let Some(set) = disabled_by_plugin.get(&stored.plugin_id) {
+            set.contains(&stored.def.name)
+        } else {
+            let set = store::disabled_plugin_tools(host, &stored.plugin_id).await;
+            let contains = set.contains(&stored.def.name);
+            disabled_by_plugin.insert(stored.plugin_id.clone(), set);
+            contains
+        };
+        if !is_disabled {
+            enabled.push(stored);
+        }
+    }
+    enabled
 }
 
 async fn available_capabilities<H: Host>(
@@ -117,6 +138,37 @@ async fn set_disabled_builtins<H: Host>(
         ));
     }
     store::set_disabled_builtins(host, &request.names).await?;
+    Ok(Value::Null)
+}
+
+#[derive(Debug, Deserialize)]
+struct DisabledPluginToolsReq {
+    plugin_id: String,
+    names: Vec<String>,
+}
+
+async fn set_disabled_plugin_tools<H: Host>(
+    host: &H,
+    request: DisabledPluginToolsReq,
+) -> Result<Value, HostError> {
+    let plugin_id = request.plugin_id.trim();
+    if plugin_id.is_empty() {
+        return Err(HostError::new("invalid_input", "plugin_id is required"));
+    }
+    let mut unique = BTreeSet::new();
+    for name in request.names {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(HostError::new(
+                "invalid_input",
+                "tool name must not be empty",
+            ));
+        }
+        unique.insert(trimmed.to_owned());
+    }
+    let names: Vec<String> = unique.into_iter().collect();
+    store::set_disabled_plugin_tools(host, plugin_id, &names).await?;
+    emit_ui(host, "set_disabled_plugin_tools", Some(plugin_id)).await;
     Ok(Value::Null)
 }
 

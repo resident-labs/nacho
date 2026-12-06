@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use nacho_contracts::llm::ToolDef;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
@@ -9,6 +11,7 @@ use crate::host::{Host, HostError, call_json, call_void, encode};
 pub(crate) const TOOLS_NS: &str = "tools_ext";
 const CONFIG_NS: &str = "tools_config";
 const DISABLED_KEY: &str = "disabled_builtins";
+const DISABLED_PLUGIN_TOOLS_PREFIX: &str = "disabled_plugin_tools:";
 const SESSION_MODE_PREFIX: &str = "session_tool_mode:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +93,60 @@ pub(crate) async fn set_disabled_builtins<H: Host>(
     let request = KvPutReq {
         namespace: CONFIG_NS.to_owned(),
         key: DISABLED_KEY.to_owned(),
+        value: encode(&names)?,
+    };
+    call_void(host, services::STORAGE, "kv_put", &request).await
+}
+
+fn disabled_plugin_tools_key(plugin_id: &str) -> String {
+    format!("{DISABLED_PLUGIN_TOOLS_PREFIX}{plugin_id}")
+}
+
+pub(crate) async fn disabled_plugin_tools<H: Host>(host: &H, plugin_id: &str) -> BTreeSet<String> {
+    let trimmed = plugin_id.trim();
+    if trimmed.is_empty() {
+        return BTreeSet::new();
+    }
+    let request = KvGetReq {
+        namespace: CONFIG_NS.to_owned(),
+        key: disabled_plugin_tools_key(trimmed),
+    };
+    let response: Option<KvGetRes> = call_json(host, services::STORAGE, "kv_get", &request)
+        .await
+        .ok();
+    response
+        .and_then(|response| response.value)
+        .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
+        .map(|names| names.into_iter().collect())
+        .unwrap_or_default()
+}
+
+pub(crate) async fn is_plugin_tool_disabled<H: Host>(
+    host: &H,
+    plugin_id: &str,
+    tool_name: &str,
+) -> bool {
+    disabled_plugin_tools(host, plugin_id)
+        .await
+        .contains(tool_name)
+}
+
+pub(crate) async fn set_disabled_plugin_tools<H: Host>(
+    host: &H,
+    plugin_id: &str,
+    names: &[String],
+) -> Result<(), HostError> {
+    let key = disabled_plugin_tools_key(plugin_id);
+    if names.is_empty() {
+        let request = KvDeleteReq {
+            namespace: CONFIG_NS.to_owned(),
+            key,
+        };
+        return call_void(host, services::STORAGE, "kv_delete", &request).await;
+    }
+    let request = KvPutReq {
+        namespace: CONFIG_NS.to_owned(),
+        key,
         value: encode(&names)?,
     };
     call_void(host, services::STORAGE, "kv_put", &request).await

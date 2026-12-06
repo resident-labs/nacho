@@ -62,14 +62,21 @@ async fn run_pre_invoke<H: Host>(
 }
 
 async fn is_replaced_builtin<H: Host>(host: &H, tool_name: &str) -> bool {
-    store::disabled_builtins(host)
+    if !store::disabled_builtins(host)
         .await
         .iter()
         .any(|name| name == tool_name)
-        && store::list_tools(host)
-            .await
-            .iter()
-            .any(|tool| tool.def.name == tool_name)
+    {
+        return false;
+    }
+    for tool in store::list_tools(host).await {
+        if tool.def.name == tool_name
+            && !store::is_plugin_tool_disabled(host, &tool.plugin_id, &tool.def.name).await
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn compute_tool<H: Host>(
@@ -117,14 +124,28 @@ async fn external_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
-    let tools = store::list_tools(host).await;
-    let Some(tool) = tools
+    let matching: Vec<_> = store::list_tools(host)
+        .await
         .into_iter()
-        .find(|tool| tool.def.name == request.tool_name)
-    else {
+        .filter(|tool| tool.def.name == request.tool_name)
+        .collect();
+    if matching.is_empty() {
         return Err(HostError::new(
             "unknown_tool",
             format!("tool {} is not registered", request.tool_name),
+        ));
+    }
+    let mut selected = None;
+    for tool in matching {
+        if !store::is_plugin_tool_disabled(host, &tool.plugin_id, &tool.def.name).await {
+            selected = Some(tool);
+            break;
+        }
+    }
+    let Some(tool) = selected else {
+        return Err(HostError::new(
+            "tool_disabled",
+            format!("tool '{}' is disabled", request.tool_name),
         ));
     };
     let input = json!({
