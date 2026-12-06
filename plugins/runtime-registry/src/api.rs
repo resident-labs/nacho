@@ -207,7 +207,6 @@ async fn resolve_strict_target<H: Host>(
     session_id: &str,
     expected_runtime_id: &str,
 ) -> Result<RuntimeTarget, HostError> {
-    let (runtimes, _) = snapshot(host).await?;
     let assigned: Option<String> = store::get(host, THREADS_NAMESPACE, session_id).await?;
     if assigned.as_deref() != Some(expected_runtime_id) {
         return Err(HostError::new(
@@ -218,15 +217,34 @@ async fn resolve_strict_target<H: Host>(
             ),
         ));
     }
-    runtimes
-        .into_iter()
-        .find(|target| target.id == expected_runtime_id)
-        .ok_or_else(|| {
-            HostError::new(
-                "runtime_assignment_mismatch",
-                format!("expected runtime {expected_runtime_id} is not active"),
-            )
-        })
+    resolve_exact_active_target(host, expected_runtime_id, "runtime_assignment_mismatch").await
+}
+
+async fn resolve_exact_active_target<H: Host>(
+    host: &H,
+    runtime_id: &str,
+    unavailable_code: &str,
+) -> Result<RuntimeTarget, HostError> {
+    let mut targets = load_targets(host).await?;
+    let Some(target) = targets.remove(runtime_id) else {
+        return Err(HostError::new(
+            unavailable_code,
+            format!("expected runtime {runtime_id} is not registered"),
+        ));
+    };
+    let Some(active) = active_plugins(host).await else {
+        return Err(HostError::new(
+            unavailable_code,
+            "kernel control status is unavailable or malformed",
+        ));
+    };
+    if !active.contains(&target.plugin_id) {
+        return Err(HostError::new(
+            unavailable_code,
+            format!("expected runtime {runtime_id} is not active"),
+        ));
+    }
+    Ok(target)
 }
 
 async fn resolve_turn_target<H: Host>(

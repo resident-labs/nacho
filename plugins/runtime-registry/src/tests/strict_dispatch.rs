@@ -154,3 +154,29 @@ fn omitted_expected_runtime_id_preserves_standalone_fallback() {
             .contains(&"service.runtime.local.resume".to_owned())
     );
 }
+
+#[test]
+fn strict_dispatch_refuses_when_kernel_status_errors_or_is_malformed() {
+    for status in [None, Some(json!({ "unexpected": true }))] {
+        let host = with_kernel(status);
+        register_standard_pair(&host);
+        let _ = ok(
+            &host,
+            "set_thread_runtime",
+            json!({ "session_id": "s-match", "runtime_id": "local" }),
+        );
+        let emitted_before = host.emitted().len();
+
+        let err = call(&host, "run_turn", turn_input("s-match", Some("local")))
+            .expect_err("strict run_turn without valid kernel status");
+        assert_eq!(err.code, "runtime_assignment_mismatch");
+        let err = call(&host, "resume", resume_input("s-match", Some("local")))
+            .expect_err("strict resume without valid kernel status");
+        assert_eq!(err.code, "runtime_assignment_mismatch");
+
+        assert_eq!(host.stored("runtime_threads", "s-match"), Some(json!("local")));
+        assert_eq!(host.emitted().len(), emitted_before);
+        assert!(!host.calls().iter().any(|c| c.ends_with(".run_turn")));
+        assert!(!host.calls().iter().any(|c| c.ends_with(".resume")));
+    }
+}
