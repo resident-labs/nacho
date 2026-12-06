@@ -108,7 +108,7 @@ pub(crate) async fn snapshot<H: Host>(
 pub(crate) async fn file_sizes<H: Host>(
     host: &H,
     session_id: &str,
-) -> Result<BTreeMap<String, usize>, HostError> {
+) -> Result<BTreeMap<String, u64>, HostError> {
     let request = KvListReq {
         namespace: namespace(session_id),
         prefix: String::new(),
@@ -117,7 +117,7 @@ pub(crate) async fn file_sizes<H: Host>(
     Ok(response
         .entries
         .into_iter()
-        .filter_map(|entry| entry.value.as_str().map(|s| (entry.key, s.len())))
+        .filter_map(|entry| entry.value.as_str().map(|s| (entry.key, s.len() as u64)))
         .collect())
 }
 

@@ -33,7 +33,7 @@ struct CachedEventUi {
     session_id: String,
     fingerprint: (usize, u64),
     has_events: bool,
-    files: BTreeMap<String, usize>,
+    files: BTreeMap<String, u64>,
     nodes: Vec<UiNode>,
 }
 
@@ -43,7 +43,7 @@ enum LoadedEvents {
         session_id: String,
         fingerprint: (usize, u64),
         has_events: bool,
-        files: BTreeMap<String, usize>,
+        files: BTreeMap<String, u64>,
         nodes: Vec<UiNode>,
         raw: Vec<u8>,
     },
@@ -63,7 +63,7 @@ impl LoadedEvents {
         }
     }
 
-    fn into_nodes(self, files: &BTreeMap<String, usize>) -> Vec<UiNode> {
+    fn into_nodes(self, files: &BTreeMap<String, u64>) -> Vec<UiNode> {
         match self {
             Self::Empty => Vec::new(),
             Self::Cached {
@@ -267,7 +267,7 @@ async fn load_live_drafts<H: Host>(
 
 #[derive(serde::Deserialize)]
 struct FileSizesRes {
-    files: BTreeMap<String, usize>,
+    files: BTreeMap<String, u64>,
 }
 
 async fn load_thread_extras<H: Host>(
@@ -275,7 +275,7 @@ async fn load_thread_extras<H: Host>(
     studio: &StudioState,
     projects: &ProjectsView,
     has_messages: bool,
-) -> Result<(BTreeMap<String, usize>, GitStatusRes), HostError> {
+) -> Result<(BTreeMap<String, u64>, GitStatusRes), HostError> {
     if !has_messages {
         return Ok((BTreeMap::new(), GitStatusRes::default()));
     }
@@ -385,7 +385,7 @@ async fn load_events<H: Host>(
 async fn load_files<H: Host>(
     host: &H,
     studio: &StudioState,
-) -> Result<BTreeMap<String, usize>, HostError> {
+) -> Result<BTreeMap<String, u64>, HostError> {
     let Some(session_id) = studio.selected_session_id.clone() else {
         return Ok(BTreeMap::new());
     };
@@ -399,7 +399,7 @@ async fn load_files<H: Host>(
         Ok(response) => Ok(response
             .files
             .into_iter()
-            .map(|(path, body)| (path, body.len()))
+            .map(|(path, body)| (path, body.len() as u64))
             .collect()),
         Err(_) => Ok(BTreeMap::new()),
     }

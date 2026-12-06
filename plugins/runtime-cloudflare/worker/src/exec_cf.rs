@@ -309,7 +309,7 @@ impl SandboxBackend for CfSandboxBackend {
     fn file_sizes<'a>(
         &'a self,
         session_id: &'a str,
-    ) -> BoxFuture<'a, Result<BTreeMap<String, usize>, KernelError>> {
+    ) -> BoxFuture<'a, Result<BTreeMap<String, u64>, KernelError>> {
         Box::pin(async move {
             let (status, text) = container_cf::post_container_json(
                 &self.env,

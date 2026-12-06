@@ -34,7 +34,7 @@ struct DaemonListRes {
 #[derive(Debug, Deserialize)]
 struct DaemonSizesRes {
     ok: bool,
-    sizes: BTreeMap<String, usize>,
+    sizes: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,7 +143,7 @@ pub fn parse_daemon_list_files(status: u16, text: &str) -> Result<Vec<String>, K
 pub fn parse_daemon_file_sizes(
     status: u16,
     text: &str,
-) -> Result<BTreeMap<String, usize>, KernelError> {
+) -> Result<BTreeMap<String, u64>, KernelError> {
     let parsed: DaemonSizesRes = decode_daemon_ok(status, text)?;
     ensure_ok_flag(parsed.ok, "/files/sizes")?;
     Ok(parsed.sizes)
@@ -219,11 +219,13 @@ mod tests {
             parse_daemon_list_files(200, r#"{"ok":true,"files":["a.rs","b.rs"]}"#).unwrap(),
             vec!["a.rs".to_owned(), "b.rs".to_owned()]
         );
-        let sizes =
-            parse_daemon_file_sizes(200, r#"{"ok":true,"sizes":{"a.rs":12,"big.bin":600000}}"#)
-                .unwrap();
+        let sizes = parse_daemon_file_sizes(
+            200,
+            r#"{"ok":true,"sizes":{"a.rs":12,"big.bin":5000000000}}"#,
+        )
+        .unwrap();
         assert_eq!(sizes.get("a.rs"), Some(&12));
-        assert_eq!(sizes.get("big.bin"), Some(&600000));
+        assert_eq!(sizes.get("big.bin"), Some(&5_000_000_000_u64));
         let snap = parse_daemon_snapshot(200, r#"{"ok":true,"files":{"a.rs":"fn a(){}"}}"#).unwrap();
         assert_eq!(snap.get("a.rs").map(String::as_str), Some("fn a(){}"));
         parse_daemon_ok_ack(200, r#"{"ok":true}"#, "/files/write").unwrap();
@@ -246,11 +248,19 @@ mod tests {
 
         let http_err = parse_daemon_snapshot(
             413,
-            r#"{"ok":false,"code":"snapshot_too_large","error":"too big"}"#,
+            r#"{"ok":false,"code":"snapshot_too_large","error":"snapshot_too_large","message":"detailed reason"}"#,
         )
         .unwrap_err();
         assert!(
-            matches!(http_err, KernelError::Plugin { ref code, .. } if code == "snapshot_too_large")
+            matches!(
+                http_err,
+                KernelError::Plugin { ref code, ref message }
+                    if code == "snapshot_too_large" && message == "detailed reason"
+            ),
+            "unexpected error: {http_err:?}"
         );
+        assert_eq!(compute_ops::plugin_error_status("snapshot_too_large"), 413);
+        assert_eq!(compute_ops::plugin_error_status("sizes_too_large"), 413);
+        assert_eq!(compute_ops::plugin_error_status("response_too_large"), 413);
     }
 }
