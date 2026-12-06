@@ -137,9 +137,10 @@ fn validate_args(args: &CommitFilesArgs) -> Result<(), HostError> {
 pub(crate) fn validate_repo_segment(label: &str, raw: &str) -> Result<(), HostError> {
     let invalid = raw.is_empty()
         || raw == "."
-        || raw.contains('/')
         || raw.contains("..")
-        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace());
+        || raw.chars().any(|ch| {
+            ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '\\' | '?' | '#')
+        });
     if invalid {
         return Err(HostError::new(
             "invalid_argument",
