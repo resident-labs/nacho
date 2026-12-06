@@ -406,31 +406,28 @@ async fn ws_exec_leader_exit_still_supervises_and_kills_descendants() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn ws_exec_delivers_exit_after_draining_full_stdout_burst() {
+async fn ws_exec_short_output_before_exit_is_complete_and_not_truncated() {
     let (_dir, addr, gen_id, server) = spawn_test_server().await;
     let (mut ws, _) = connect_async(ws_request(addr, Some(&gen_id)))
         .await
         .unwrap_or_else(|_| unreachable!());
-    let script = concat!(
-        "python3 -c 'import sys; ",
-        "pad = \"A\" * 4096; ",
-        "[sys.stdout.write(f\"chunk-{i}:{pad}\\n\") for i in range(150)]; ",
-        "sys.stdout.write(\"FINAL-MARKER\\n\"); sys.stdout.flush()'"
-    );
-    ws.send(Message::Text(json!({ "command": script }).to_string().into()))
-        .await
-        .unwrap_or_else(|_| unreachable!());
+    ws.send(Message::Text(
+        json!({ "command": "printf 'line-1\\nline-2\\n'" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap_or_else(|_| unreachable!());
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
     let mut stdout = String::new();
-    let mut exit_code = None;
+    let mut exit_val = None;
     let drained = tokio::time::timeout(Duration::from_secs(5), async {
         while let Some(Ok(Message::Text(text))) = ws.next().await {
             let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
             match val["type"].as_str() {
                 Some("stdout") => stdout.push_str(val["chunk"].as_str().unwrap_or_default()),
                 Some("exit") => {
-                    exit_code = val["code"].as_i64();
+                    exit_val = Some(val);
                     break;
                 }
                 _ => {}
@@ -438,10 +435,69 @@ async fn ws_exec_delivers_exit_after_draining_full_stdout_burst() {
         }
     })
     .await;
-    assert!(drained.is_ok(), "draining full >128-chunk burst must deliver Exit");
-    assert_eq!(exit_code, Some(0));
-    assert!(stdout.contains("chunk-0:"));
-    assert!(stdout.contains("FINAL-MARKER"));
+    assert!(drained.is_ok());
+    assert_eq!(stdout, "line-1\nline-2\n");
+    let exit_frame = exit_val.unwrap_or_else(|| unreachable!());
+    assert_eq!(exit_frame["code"], json!(0));
+    assert!(!exit_frame["output_truncated"].as_bool().unwrap_or(false));
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_exec_exceeding_flush_bound_still_delivers_exit_with_output_truncated() {
+    use axum::extract::{State, ws::WebSocketUpgrade};
+    use axum::routing::get;
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let ws_dir = dir.path().join("workspace");
+    let cargo = dir.path().join("cargo");
+    let persist = dir.path().join("persist");
+    std::fs::create_dir_all(&ws_dir).unwrap_or_else(|_| unreachable!());
+    std::fs::create_dir_all(&cargo).unwrap_or_else(|_| unreachable!());
+    std::fs::create_dir_all(&persist).unwrap_or_else(|_| unreachable!());
+    let state = AppState::new(ws_dir, cargo, persist);
+    let app = axum::Router::new()
+        .route(
+            "/exec/ws",
+            get(|ws: WebSocketUpgrade, State(st): State<AppState>| async move {
+                ws.on_upgrade(move |socket| {
+                    crate::ws_exec::handle_ws_connection_with_flush(socket, st, Duration::ZERO)
+                })
+            }),
+        )
+        .with_state(state);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let addr = listener.local_addr().unwrap_or_else(|_| unreachable!());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (mut ws, _) = connect_async(ws_request(addr, None))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let script = "python3 -c 'import sys; [sys.stdout.write(\"A\"*4096 + \"\\n\") for _ in range(150)]; sys.stdout.flush()'";
+    ws.send(Message::Text(json!({ "command": script }).to_string().into()))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut exit_val = None;
+    let drained = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+            if val["type"] == "exit" {
+                exit_val = Some(val);
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(drained.is_ok(), "Exit must arrive even when flush bound expires");
+    let exit_frame = exit_val.unwrap_or_else(|| unreachable!());
+    assert_eq!(exit_frame["code"], json!(0));
+    assert_eq!(exit_frame["output_truncated"], json!(true));
     server.abort();
 }
 

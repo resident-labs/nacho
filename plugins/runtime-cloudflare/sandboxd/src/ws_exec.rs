@@ -22,6 +22,7 @@ use crate::state::AppState;
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
 const START_FRAME_TIMEOUT: Duration = Duration::from_secs(10);
+const EXIT_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const KILL_GRACE_MS: u64 = 500;
@@ -82,6 +83,8 @@ enum WsOutMsg {
     },
     Exit {
         code: i32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        output_truncated: bool,
     },
     Cancelled,
     Failed {
@@ -127,6 +130,7 @@ struct RunIo {
     pending: PendingSet,
     out_tx: mpsc::Sender<WsOutMsg>,
     ctrl_tx: mpsc::Sender<WsOutMsg>,
+    ctrl_stop_tx: watch::Sender<bool>,
     terminal_tx: watch::Sender<Option<RunTerminal>>,
     terminal_rx: watch::Receiver<Option<RunTerminal>>,
 }
@@ -205,70 +209,137 @@ async fn write_ws_msg_bounded(
     )
 }
 
-async fn drain_output_before_exit(
+struct WriterQueues {
+    out_rx: mpsc::Receiver<WsOutMsg>,
+    ctrl_rx: mpsc::Receiver<WsOutMsg>,
+    ctrl_stop_rx: watch::Receiver<bool>,
+}
+
+async fn wait_ctrl_stop(rx: &mut watch::Receiver<bool>) -> bool {
+    rx.wait_for(|&stopped| stopped).await.is_ok()
+}
+
+enum FlushOutcome {
+    Complete,
+    Truncated,
+    Broken,
+}
+
+async fn flush_output_bounded(
     ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     out_rx: &mut mpsc::Receiver<WsOutMsg>,
-) -> bool {
-    let deadline = tokio::time::Instant::now() + WS_WRITE_TIMEOUT;
+    budget: Duration,
+) -> FlushOutcome {
+    let deadline = tokio::time::Instant::now() + budget;
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            return false;
+            return FlushOutcome::Truncated;
         }
         let rem = deadline - now;
         match tokio::time::timeout(rem, out_rx.recv()).await {
             Ok(Some(msg)) => {
                 let write_rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if write_rem.is_zero() || !write_ws_msg_bounded(ws_tx, &msg, write_rem).await {
-                    return false;
+                if write_rem.is_zero() {
+                    return FlushOutcome::Truncated;
+                }
+                let Ok(text) = serde_json::to_string(&msg) else {
+                    continue;
+                };
+                if text.len() > MAX_WS_FRAME_BYTES {
+                    return FlushOutcome::Truncated;
+                }
+                match tokio::time::timeout(write_rem, ws_tx.send(Message::Text(text.into()))).await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => return FlushOutcome::Broken,
+                    Err(_) => return FlushOutcome::Truncated,
                 }
             }
-            Ok(None) => return true,
-            Err(_) => return false,
+            Ok(None) => return FlushOutcome::Complete,
+            Err(_) => return FlushOutcome::Truncated,
         }
     }
 }
 
+async fn finish_ws_writer(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    mut out_rx: mpsc::Receiver<WsOutMsg>,
+    terminal: RunTerminal,
+    exit_flush_budget: Duration,
+) {
+    let wire_terminal = match terminal {
+        RunTerminal::Exit(code) => match flush_output_bounded(ws_tx, &mut out_rx, exit_flush_budget)
+            .await
+        {
+            FlushOutcome::Complete => Some(WsOutMsg::Exit {
+                code,
+                output_truncated: false,
+            }),
+            FlushOutcome::Truncated => Some(WsOutMsg::Exit {
+                code,
+                output_truncated: true,
+            }),
+            FlushOutcome::Broken => None,
+        },
+        RunTerminal::Cancelled => Some(WsOutMsg::Cancelled),
+        RunTerminal::Failed { code, message } => Some(WsOutMsg::Failed { code, message }),
+        RunTerminal::Disconnected => None,
+    };
+    drop(out_rx);
+    if let Some(msg) = wire_terminal {
+        let _ = write_ws_msg_bounded(ws_tx, &msg, WS_WRITE_TIMEOUT).await;
+    }
+    let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.close()).await;
+}
+
 async fn run_ws_writer(
     mut ws_tx: futures_util::stream::SplitSink<WebSocket, Message>,
-    mut out_rx: mpsc::Receiver<WsOutMsg>,
-    mut ctrl_rx: mpsc::Receiver<WsOutMsg>,
+    mut queues: WriterQueues,
     mut terminal_rx: watch::Receiver<Option<RunTerminal>>,
     terminal_tx: watch::Sender<Option<RunTerminal>>,
+    exit_flush_budget: Duration,
 ) {
+    let mut ctrl_open = !*queues.ctrl_stop_rx.borrow();
     let terminal = loop {
         let next_msg = tokio::select! {
             biased;
             term = wait_terminal(&mut terminal_rx) => {
                 break term.unwrap_or(RunTerminal::Disconnected);
             }
-            Some(msg) = ctrl_rx.recv() => msg,
-            Some(msg) = out_rx.recv() => msg,
+            true = wait_ctrl_stop(&mut queues.ctrl_stop_rx), if ctrl_open => {
+                ctrl_open = false;
+                continue;
+            }
+            msg = queues.ctrl_rx.recv(), if ctrl_open => {
+                match msg {
+                    Some(m) => m,
+                    None => {
+                        ctrl_open = false;
+                        continue;
+                    }
+                }
+            }
+            Some(msg) = queues.out_rx.recv() => msg,
         };
         if !write_ws_msg_bounded(&mut ws_tx, &next_msg, WS_WRITE_TIMEOUT).await {
             set_terminal_once(&terminal_tx, RunTerminal::Disconnected);
             return;
         }
     };
-    drop(ctrl_rx);
-    let wire_terminal = match terminal {
-        RunTerminal::Exit(code) => {
-            if !drain_output_before_exit(&mut ws_tx, &mut out_rx).await {
-                return;
-            }
-            Some(WsOutMsg::Exit { code })
-        }
-        RunTerminal::Cancelled => Some(WsOutMsg::Cancelled),
-        RunTerminal::Failed { code, message } => Some(WsOutMsg::Failed { code, message }),
-        RunTerminal::Disconnected => None,
-    };
-    if let Some(msg) = wire_terminal {
-        let _ = write_ws_msg_bounded(&mut ws_tx, &msg, WS_WRITE_TIMEOUT).await;
-    }
-    let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.close()).await;
+    drop(queues.ctrl_rx);
+    finish_ws_writer(&mut ws_tx, queues.out_rx, terminal, exit_flush_budget).await;
 }
 
 async fn handle_ws_connection(socket: WebSocket, state: AppState) {
+    handle_ws_connection_with_flush(socket, state, EXIT_FLUSH_TIMEOUT).await;
+}
+
+pub(crate) async fn handle_ws_connection_with_flush(
+    socket: WebSocket,
+    state: AppState,
+    exit_flush_budget: Duration,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let Some(start) = read_start_frame(&mut ws_rx).await else {
         let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.close()).await;
@@ -276,23 +347,31 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
     };
     let (out_tx, out_rx) = mpsc::channel::<WsOutMsg>(OUTPUT_CHANNEL_CAP);
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<WsOutMsg>(CONTROL_CHANNEL_CAP);
+    let (ctrl_stop_tx, ctrl_stop_rx) = watch::channel(false);
     let (terminal_tx, terminal_rx) = watch::channel::<Option<RunTerminal>>(None);
-    let mut writer_task = tokio::spawn(run_ws_writer(
-        ws_tx,
+    let queues = WriterQueues {
         out_rx,
         ctrl_rx,
+        ctrl_stop_rx,
+    };
+    let mut writer_task = tokio::spawn(run_ws_writer(
+        ws_tx,
+        queues,
         terminal_rx.clone(),
         terminal_tx.clone(),
+        exit_flush_budget,
     ));
     let io = RunIo {
         pending: Arc::new(Mutex::new(HashSet::new())),
         out_tx,
         ctrl_tx,
+        ctrl_stop_tx,
         terminal_tx,
         terminal_rx,
     };
     run_ws_command(&state, start, ws_rx, io).await;
-    if tokio::time::timeout(WS_WRITE_TIMEOUT, &mut writer_task)
+    let join_budget = exit_flush_budget + WS_WRITE_TIMEOUT + Duration::from_secs(1);
+    if tokio::time::timeout(join_budget, &mut writer_task)
         .await
         .is_err()
     {
@@ -497,6 +576,7 @@ async fn drive_child(
             .clamp(1_000, MAX_TIMEOUT_MS),
     );
     let pending_terminal = supervise_run(&mut run, &mut pipes, limit, ws_rx, io).await;
+    let _ = io.ctrl_stop_tx.send(true);
     for task in &run.ipc_tasks {
         task.abort();
     }

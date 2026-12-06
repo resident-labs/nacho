@@ -123,6 +123,8 @@ pub enum SandboxStreamEvent {
     },
     Exit {
         code: i32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        output_truncated: bool,
     },
 }
 
@@ -156,6 +158,8 @@ enum WsWireEvent {
     },
     Exit {
         code: i32,
+        #[serde(default)]
+        output_truncated: bool,
     },
     Cancelled,
     Failed {
@@ -167,7 +171,7 @@ enum WsWireEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamTerminal {
-    Exit(i32),
+    Exit { code: i32, output_truncated: bool },
     Cancelled,
     Failed(StreamExecError),
     Disconnected(StreamExecError),
@@ -226,22 +230,29 @@ impl SandboxExecStream {
                 "cancelled",
                 "sandbox exec stream cancelled",
             )),
-            Some(StreamTerminal::Exit(_)) | None => None,
+            Some(StreamTerminal::Exit { .. }) | None => None,
         }
     }
 
     pub async fn next_event(&mut self) -> Option<SandboxStreamEvent> {
         while let Some(ev) = self.evt_rx.recv().await {
-            if *self.cancel_tx.borrow() && matches!(ev, SandboxStreamEvent::ToolReq { .. }) {
+            let revoked = *self.cancel_tx.borrow() || self.terminal_rx.borrow().is_some();
+            if revoked && matches!(ev, SandboxStreamEvent::ToolReq { .. }) {
                 continue;
             }
             return Some(ev);
         }
         if !self.exit_yielded
-            && let Some(StreamTerminal::Exit(code)) = self.terminal_rx.borrow().clone()
+            && let Some(StreamTerminal::Exit {
+                code,
+                output_truncated,
+            }) = self.terminal_rx.borrow().clone()
         {
             self.exit_yielded = true;
-            return Some(SandboxStreamEvent::Exit { code });
+            return Some(SandboxStreamEvent::Exit {
+                code,
+                output_truncated,
+            });
         }
         None
     }
@@ -699,8 +710,17 @@ fn apply_wire_terminal(
     tx: &watch::Sender<Option<StreamTerminal>>,
 ) -> bool {
     match event {
-        WsWireEvent::Exit { code } => {
-            set_terminal_once(tx, StreamTerminal::Exit(*code));
+        WsWireEvent::Exit {
+            code,
+            output_truncated,
+        } => {
+            set_terminal_once(
+                tx,
+                StreamTerminal::Exit {
+                    code: *code,
+                    output_truncated: *output_truncated,
+                },
+            );
             true
         }
         WsWireEvent::Cancelled => {
@@ -867,7 +887,7 @@ async fn deliver_ws_frame(
                 Err(TrySendError::Full(_)) => {
                     set_terminal_once(
                         &ctrl.terminal_tx,
-                        StreamTerminal::Failed(StreamExecError::new(
+                        StreamTerminal::Disconnected(StreamExecError::new(
                             "event_queue_overflow",
                             "sandbox event queue overflowed; closing transport",
                         )),
