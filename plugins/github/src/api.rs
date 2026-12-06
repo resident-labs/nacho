@@ -2,6 +2,7 @@ use nacho_contracts::services;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::Value;
 
+use crate::branch;
 use crate::client;
 use crate::commit;
 use crate::host::{Host, HostError, decode, encode};
@@ -50,9 +51,21 @@ async fn dispatch_op<H: Host>(
     match method {
         "create_repo" => ops::create_repo(host, decode(input)?).await,
         "create_branch" => ops::create_branch(host, decode(input)?).await,
+        "read_branch" => branch::read_branch(host, decode(input)?).await,
         "get_file" => ops::get_file(host, decode(input)?).await,
         "put_file" => ops::put_file(host, decode(input)?).await,
         "commit_files" => commit::commit_files(host, decode(input)?).await,
+        _ => dispatch_pr_and_issue_op(host, service, method, input).await,
+    }
+}
+
+async fn dispatch_pr_and_issue_op<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    match method {
         "create_pr" => ops::create_pr(host, decode(input)?).await,
         "list_prs" => ops::list_prs(host, decode(input)?).await,
         "read_pr" => ops::read_pr(host, decode(input)?).await,

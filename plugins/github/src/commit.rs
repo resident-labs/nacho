@@ -163,7 +163,7 @@ pub(crate) fn validate_repo_segment(label: &str, raw: &str) -> Result<(), HostEr
     Ok(())
 }
 
-fn validate_branch_name(raw: &str) -> Result<(), HostError> {
+pub(crate) fn validate_branch_name(raw: &str) -> Result<(), HostError> {
     let bad_chars = raw.is_empty()
         || raw.starts_with('/')
         || raw.ends_with('/')
@@ -182,7 +182,7 @@ fn validate_commit_sha(sha: &str) -> Result<(), HostError> {
     validate_hex_sha(sha, "invalid_parent_sha", "parent_sha")
 }
 
-fn validate_hex_sha(sha: &str, code: &str, field: &str) -> Result<(), HostError> {
+pub(crate) fn validate_hex_sha(sha: &str, code: &str, field: &str) -> Result<(), HostError> {
     let valid = sha.len() == 40
         && sha
             .bytes()
