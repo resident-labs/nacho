@@ -67,6 +67,10 @@ pub(crate) struct ListPrsArgs {
     pub repo: String,
     #[serde(default = "default_open")]
     pub state: String,
+    #[serde(default)]
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub per_page: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -102,6 +106,10 @@ pub(crate) struct ListIssuesArgs {
     pub repo: String,
     #[serde(default = "default_open")]
     pub state: String,
+    #[serde(default)]
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub per_page: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -253,17 +261,24 @@ pub(crate) async fn create_pr<H: Host>(host: &H, args: CreatePrArgs) -> Result<V
 }
 
 pub(crate) async fn list_prs<H: Host>(host: &H, args: ListPrsArgs) -> Result<Value, HostError> {
+    let (page, per_page) = resolve_pagination(args.page, args.per_page)?;
     let cfg = client::require_config(host).await?;
     let path = format!(
-        "/repos/{}/{}/pulls?state={}&per_page=20",
+        "/repos/{}/{}/pulls?state={}&per_page={per_page}&page={page}",
         args.owner, args.repo, args.state
     );
     let res = client::request_json(host, &cfg, "GET", &path, None).await?;
-    let items: Vec<Value> = res
-        .as_array()
+    let raw = res.as_array();
+    let raw_count = raw.map_or(0, Vec::len);
+    let items: Vec<Value> = raw
         .map(|arr| arr.iter().map(pr_summary).collect())
         .unwrap_or_default();
-    Ok(json!({ "pull_requests": items }))
+    Ok(json!({
+        "pull_requests": items,
+        "page": page,
+        "per_page": per_page,
+        "has_more": raw_count >= per_page as usize,
+    }))
 }
 
 pub(crate) async fn read_pr<H: Host>(host: &H, args: ReadPrArgs) -> Result<Value, HostError> {
@@ -326,14 +341,16 @@ pub(crate) async fn list_issues<H: Host>(
     host: &H,
     args: ListIssuesArgs,
 ) -> Result<Value, HostError> {
+    let (page, per_page) = resolve_pagination(args.page, args.per_page)?;
     let cfg = client::require_config(host).await?;
     let path = format!(
-        "/repos/{}/{}/issues?state={}&per_page=20",
+        "/repos/{}/{}/issues?state={}&per_page={per_page}&page={page}",
         args.owner, args.repo, args.state
     );
     let res = client::request_json(host, &cfg, "GET", &path, None).await?;
-    let items: Vec<Value> = res
-        .as_array()
+    let raw = res.as_array();
+    let raw_count = raw.map_or(0, Vec::len);
+    let items: Vec<Value> = raw
         .map(|arr| {
             arr.iter()
                 .filter(|item| item.get("pull_request").is_none())
@@ -341,7 +358,12 @@ pub(crate) async fn list_issues<H: Host>(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(json!({ "issues": items }))
+    Ok(json!({
+        "issues": items,
+        "page": page,
+        "per_page": per_page,
+        "has_more": raw_count >= per_page as usize,
+    }))
 }
 
 pub(crate) async fn comment_issue<H: Host>(
@@ -361,12 +383,48 @@ pub(crate) async fn comment_issue<H: Host>(
     }))
 }
 
+fn resolve_pagination(
+    page: Option<u32>,
+    per_page: Option<u32>,
+) -> Result<(u32, u32), HostError> {
+    let page = page.unwrap_or(1);
+    let per_page = per_page.unwrap_or(20);
+    if page < 1 {
+        return Err(HostError::new("invalid_argument", "page must be >= 1"));
+    }
+    if !(1..=100).contains(&per_page) {
+        return Err(HostError::new(
+            "invalid_argument",
+            "per_page must be between 1 and 100",
+        ));
+    }
+    Ok((page, per_page))
+}
+
+fn label_names(item: &Value) -> Vec<String> {
+    item.get("labels")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|label| label.get("name").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn pr_summary(pr: &Value) -> Value {
+    let merged = pr
+        .get("merged")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| pr.get("merged_at").is_some_and(|v| !v.is_null()));
     json!({
         "number": pr["number"],
         "title": pr["title"],
         "state": pr["state"],
         "draft": pr["draft"],
+        "merged": merged,
+        "author": pr["user"]["login"],
+        "labels": label_names(pr),
         "html_url": pr["html_url"],
         "head": pr["head"]["ref"],
         "head_sha": pr["head"]["sha"],
@@ -379,6 +437,8 @@ fn issue_summary(issue: &Value) -> Value {
         "number": issue["number"],
         "title": issue["title"],
         "state": issue["state"],
+        "author": issue["user"]["login"],
+        "labels": label_names(issue),
         "html_url": issue["html_url"],
     })
 }
