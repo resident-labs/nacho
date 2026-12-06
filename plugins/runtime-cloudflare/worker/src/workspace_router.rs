@@ -61,6 +61,7 @@ pub trait SandboxBackend: Send + Sync + 'static {
         session_id: &'a str,
         files: BTreeMap<String, String>,
         hydration: Option<RepoHydration>,
+        reset_gen: u64,
     ) -> BoxFuture<'a, Result<(), KernelError>>;
 
     fn has_container_binding(&self) -> bool;
@@ -133,8 +134,9 @@ impl<B: SandboxBackend> SandboxBackend for Arc<B> {
         session_id: &'a str,
         files: BTreeMap<String, String>,
         hydration: Option<RepoHydration>,
+        reset_gen: u64,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
-        (**self).promote_checkout(session_id, files, hydration)
+        (**self).promote_checkout(session_id, files, hydration, reset_gen)
     }
 
     fn has_container_binding(&self) -> bool {
@@ -196,7 +198,11 @@ impl<B: SandboxBackend> CfSandboxPlugin<B> {
             .ok_or_else(|| KernelError::plugin("not_mounted", "cf sandbox is not mounted"))
     }
 
-    async fn run_promotion_handoff(&self, session_id: &str) -> Result<(), KernelError> {
+    async fn run_promotion_handoff(
+        &self,
+        session_id: &str,
+        reset_gen: u64,
+    ) -> Result<(), KernelError> {
         let snap_req = Payload::json(&SnapshotReq {
             session_id: session_id.to_owned(),
         })?;
@@ -214,7 +220,7 @@ impl<B: SandboxBackend> CfSandboxPlugin<B> {
             .await?
             .parse_json()?;
         self.backend
-            .promote_checkout(session_id, snap.files, hydration)
+            .promote_checkout(session_id, snap.files, hydration, reset_gen)
             .await
     }
 
@@ -246,7 +252,7 @@ impl<B: SandboxBackend> CfSandboxPlugin<B> {
             reset_gen,
         };
         compute_ops::set_workspace_owner(ctx, session_id, promoting).await?;
-        self.run_promotion_handoff(session_id).await?;
+        self.run_promotion_handoff(session_id, reset_gen).await?;
         match compute_ops::workspace_owner(ctx, session_id).await? {
             WorkspaceOwner::Promoting {
                 since,

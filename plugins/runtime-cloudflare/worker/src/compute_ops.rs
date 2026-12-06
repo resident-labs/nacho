@@ -551,16 +551,14 @@ pub async fn is_session_promoted(ctx: &Context, session_id: &str) -> Result<bool
     Ok(workspace_owner(ctx, session_id).await?.is_container())
 }
 
-pub async fn clear_session_promoted(ctx: &Context, session_id: &str) -> Result<(), KernelError> {
-    let prev = workspace_owner(ctx, session_id).await?;
-    set_workspace_owner(
-        ctx,
-        session_id,
-        WorkspaceOwner::Vfs {
-            reset_gen: prev.reset_gen().saturating_add(1),
-        },
-    )
-    .await
+pub async fn next_workspace_reset_gen(
+    ctx: &Context,
+    session_id: &str,
+) -> Result<u64, KernelError> {
+    Ok(workspace_owner(ctx, session_id)
+        .await?
+        .reset_gen()
+        .saturating_add(1))
 }
 
 pub fn is_javascript_language(language: &str) -> bool {

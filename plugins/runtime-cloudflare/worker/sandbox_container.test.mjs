@@ -1776,3 +1776,56 @@ test("direct hydrate/repo streams binary archive without bearer and hydrate/prob
   assert.equal(seen[1].path, "/hydrate/probe");
   assert.equal(seen[1].auth, null);
 });
+
+test("clear stores monotonic reset_gen and refuses stale hydrate before waking sandboxd", async () => {
+  const h = createHarness();
+
+  const clearRes = await h.doInstance.fetch(
+    makeReq("/__sandbox/clear", { method: "POST", body: { reset_gen: 2 } }),
+  );
+  assert.equal(clearRes.status, 200);
+
+  for (const headers of [
+    { "content-type": "application/json", "x-nacho-reset-gen": "0" },
+    { "content-type": "application/json", "x-nacho-reset-gen": "1" },
+    { "content-type": "application/json" },
+  ]) {
+    const staleResp = await h.doInstance.fetch(
+      new Request("https://sandbox.internal/hydrate", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ files: { "old.txt": "stale" } }),
+      }),
+    );
+    assert.equal(staleResp.status, 409);
+    const body = await staleResp.json();
+    assert.equal(body.code, "workspace_reset");
+  }
+  assert.equal(h.container.state.startCount, 0);
+
+  const lowerClearRes = await h.doInstance.fetch(
+    makeReq("/__sandbox/clear", { method: "POST", body: { reset_gen: 1 } }),
+  );
+  assert.equal(lowerClearRes.status, 200);
+  const stillStale = await h.doInstance.fetch(
+    new Request("https://sandbox.internal/hydrate", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-nacho-reset-gen": "1" },
+      body: JSON.stringify({ files: { "old.txt": "stale" } }),
+    }),
+  );
+  assert.equal(stillStale.status, 409);
+  assert.equal((await stillStale.json()).code, "workspace_reset");
+  assert.equal(h.container.state.startCount, 0);
+
+  const currentResp = await h.doInstance.fetch(
+    new Request("https://sandbox.internal/hydrate", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-nacho-reset-gen": "2" },
+      body: JSON.stringify({ files: { "fresh.txt": "ok" } }),
+    }),
+  );
+  assert.equal(currentResp.status, 200);
+  assert.equal(h.container.state.startCount, 1);
+  await h.flushPending();
+});

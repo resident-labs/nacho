@@ -158,12 +158,20 @@ async fn handle_clear(
     ctx: &Context,
     req: ComputeSessionReq,
 ) -> Result<Payload, KernelError> {
+    let next_gen = compute_ops::next_workspace_reset_gen(ctx, &req.session_id).await?;
     if container_cf::has_container_binding(env) {
-        container_cf::clear(env, &req.session_id)
+        container_cf::clear(env, &req.session_id, next_gen)
             .await
             .map_err(|err| KernelError::plugin(&err.code, err.message))?;
     }
-    compute_ops::clear_session_promoted(ctx, &req.session_id).await?;
+    compute_ops::set_workspace_owner(
+        ctx,
+        &req.session_id,
+        compute_ops::WorkspaceOwner::Vfs {
+            reset_gen: next_gen,
+        },
+    )
+    .await?;
     compute_ops::clear_session_vfs(ctx, &req.session_id).await?;
     Payload::json(&Value::Null)
 }
