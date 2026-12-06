@@ -35,6 +35,8 @@ pub(super) async fn plugin_repo_action<H: Host>(
         "toggle_plugin_repo" => toggle_plugin_repo(host, &request.payload).await,
         "set_plugin_auto_update" => set_plugin_auto_update(host, &request.payload).await,
         "install_repo_plugin" => install_repo_plugin(host, &request.payload).await,
+        "install_repo_bundle" => install_repo_bundle(host, &request.payload).await,
+        "remove_repo_bundle" => remove_repo_bundle(host, &request.payload).await,
         "update_all_plugins" => update_all_plugins(host).await,
         "revert_plugin" => revert_plugin(host, &request.payload).await,
         _ => plugin_repo_auth_action(host, request).await,
@@ -229,6 +231,39 @@ async fn install_repo_plugin<H: Host>(
         "install_plugin",
         json!({ "plugin_id": plugin_id, "repo_id": repo_id }),
         "Verified SHA-256 and loaded plugin live.",
+    )
+    .await
+}
+
+async fn install_repo_bundle<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(bundle_id) = state::payload_string(payload, "bundle_id") else {
+        return Ok(failed("missing bundle_id".to_owned()));
+    };
+    let repo_id = state::payload_string(payload, "repo_id");
+    call_plugin_repos(
+        host,
+        "install_bundle",
+        json!({ "bundle_id": bundle_id, "repo_id": repo_id }),
+        "Verified SHA-256 and installed bundle live.",
+    )
+    .await
+}
+
+async fn remove_repo_bundle<H: Host>(
+    host: &H,
+    payload: &Value,
+) -> Result<UiActionRes, HostError> {
+    let Some(bundle_id) = state::payload_string(payload, "bundle_id") else {
+        return Ok(failed("missing bundle_id".to_owned()));
+    };
+    call_plugin_repos(
+        host,
+        "remove_bundle",
+        json!({ "bundle_id": bundle_id }),
+        "Removed bundle plugins.",
     )
     .await
 }

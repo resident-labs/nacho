@@ -11,8 +11,8 @@ use crate::manifest::{
     OFFICIAL_REPO_OWNER, OFFICIAL_REPO_URL,
 };
 use crate::model::{
-    InstalledRecord, PendingDeviceAuth, RepoAuthState, RepoSettings, RepoSource, SignedRepoIndex,
-    StoredAuthToken,
+    InstalledBundleRecord, InstalledRecord, PendingDeviceAuth, RepoAuthState, RepoSettings,
+    RepoSource, SignedRepoIndex, StoredAuthToken,
 };
 
 const NAMESPACE: &str = "plugin_repos";
@@ -20,6 +20,7 @@ const AUTH_NAMESPACE: &str = "plugin_repos_auth";
 const SOURCES_KEY: &str = "sources";
 const SETTINGS_KEY: &str = "settings";
 const INSTALLED_KEY: &str = "installed";
+const INSTALLED_BUNDLES_KEY: &str = "installed_bundles";
 
 pub(crate) async fn load_sources<H: Host>(host: &H) -> Result<Vec<RepoSource>, HostError> {
     match kv_get(host, SOURCES_KEY).await? {
@@ -118,6 +119,22 @@ pub(crate) async fn save_installed<H: Host>(
     kv_put(host, INSTALLED_KEY, encode(installed)?).await
 }
 
+pub(crate) async fn load_installed_bundles<H: Host>(
+    host: &H,
+) -> Result<BTreeMap<String, InstalledBundleRecord>, HostError> {
+    match kv_get(host, INSTALLED_BUNDLES_KEY).await? {
+        Some(value) => decode(value),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+pub(crate) async fn save_installed_bundles<H: Host>(
+    host: &H,
+    bundles: &BTreeMap<String, InstalledBundleRecord>,
+) -> Result<(), HostError> {
+    kv_put(host, INSTALLED_BUNDLES_KEY, encode(bundles)?).await
+}
+
 pub(crate) async fn load_token<H: Host>(
     host: &H,
     repo_id: &str,
@@ -178,6 +195,7 @@ fn default_official_source() -> RepoSource {
         last_synced_at: None,
         last_error: None,
         plugin_count: 0,
+        bundle_count: 0,
         auth: None,
         auth_state: RepoAuthState::None,
     }
