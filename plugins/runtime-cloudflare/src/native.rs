@@ -90,7 +90,7 @@ impl RuntimeCloudflareNativePlugin {
         let ctx = self.context()?;
         let host = ContextHost::new(ctx);
         let config = api::load_config(&host).await.map_err(kernel_error)?;
-        export_changes::export_changes_via_host(&host, &config, req)
+        export_changes::export_changes_direct(&config, req)
             .await
             .map_err(|err| KernelError::plugin(err.code, err.message))
     }
@@ -103,7 +103,7 @@ impl RuntimeCloudflareNativePlugin {
         let ctx = self.context()?;
         let host = ContextHost::new(ctx);
         let config = api::load_config(&host).await.map_err(kernel_error)?;
-        export_changes::mark_published_via_host(&host, &config, req)
+        export_changes::mark_published_direct(&config, req)
             .await
             .map_err(|err| KernelError::plugin(err.code, err.message))
     }

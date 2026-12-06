@@ -2328,6 +2328,7 @@ dependencies = [
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
+ "reqwest",
  "rustls",
  "rustls-native-certs",
  "serde",

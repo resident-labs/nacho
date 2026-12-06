@@ -1,8 +1,8 @@
 use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
-use std::ffi::CString;
+use std::fs::OpenOptions;
 use std::hash::BuildHasher;
-use std::io::{Read, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,17 +17,13 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 
-use crate::export::{
-    ExportResult, export_err, open_root_dir, open_subdir_nofollow, path_to_cstring,
-    validate_export_path, verify_export_identity,
-};
+use crate::export::{ExportResult, export_err, validate_export_path, verify_export_identity};
 use crate::state::AppState;
 
 const MAX_CAPTURE_ENTRIES: usize = 2_048;
 const MAX_CAPTURE_FILE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CAPTURE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DISCOVERY_BYTES: usize = 1024 * 1024;
-const MAX_INDEX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENTRIES: usize = 200;
 const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
@@ -38,7 +34,6 @@ const MAX_SUBJECTS: usize = 64;
 const MAX_SUBJECT_BYTES: usize = 256;
 const MAX_TOTAL_SUBJECTS_BYTES: usize = 16 * 1024;
 const MAX_STDERR_BYTES: usize = 8 * 1024;
-const MAX_CONFIG_BYTES: usize = 256 * 1024;
 const READ_CHUNK_BYTES: usize = 8192;
 const CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const OVERALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -129,16 +124,6 @@ struct DeltaBudget {
     max_total_bytes: usize,
 }
 
-struct ExportRunParams<'a> {
-    workspace_dir: &'a Path,
-    subpath_segs: &'a [String],
-    base_tree_sha: &'a str,
-    base_commit_sha: Option<&'a str>,
-    budget: &'a DeltaBudget,
-    generation: &'a str,
-    workspace_id: &'a str,
-}
-
 struct StreamCaps {
     max_stdout_bytes: usize,
     max_nul_records: Option<usize>,
@@ -151,36 +136,26 @@ struct GitRunOutput {
     stderr: Vec<u8>,
 }
 
-#[cfg(unix)]
-struct RepoHandles {
-    repo_root_fd: std::os::fd::OwnedFd,
-    git_dir_fd: std::os::fd::OwnedFd,
-}
-
-#[cfg(unix)]
 struct TempIndexFile {
     path: PathBuf,
 }
 
-#[cfg(unix)]
 impl TempIndexFile {
-    fn create_private() -> ExportResult<(Self, std::fs::File)> {
-        use std::os::fd::FromRawFd;
-        use std::os::unix::ffi::OsStrExt;
+    fn create_private() -> ExportResult<Self> {
         let base = std::env::temp_dir();
         for _ in 0..16 {
             let path = unique_temp_index_path(&base);
-            let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
-                continue;
-            };
-            let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_CLOEXEC;
-            let fd = unsafe { libc::open(cpath.as_ptr(), flags, 0o600) };
-            if fd >= 0 {
-                let file = unsafe { std::fs::File::from_raw_fd(fd) };
-                return Ok((Self { path }, file));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
             }
-            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
-                break;
+            match opts.open(&path) {
+                Ok(_) => return Ok(Self { path }),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
             }
         }
         Err(export_err(
@@ -193,16 +168,21 @@ impl TempIndexFile {
     fn path(&self) -> &Path {
         &self.path
     }
-}
 
-#[cfg(unix)]
-impl Drop for TempIndexFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+    fn lock_path(&self) -> PathBuf {
+        let mut os = self.path.as_os_str().to_os_string();
+        os.push(".lock");
+        PathBuf::from(os)
     }
 }
 
-#[cfg(unix)]
+impl Drop for TempIndexFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.lock_path());
+    }
+}
+
 fn unique_temp_index_path(base: &Path) -> PathBuf {
     let seq = TMP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -255,15 +235,26 @@ fn validate_identity_inputs<'a>(
     Ok((gen_trimmed, ws_trimmed))
 }
 
-fn validate_repo_subpath(subpath: Option<&str>) -> ExportResult<Vec<String>> {
-    match subpath {
-        Some(raw) if !raw.is_empty() => validate_export_path(raw)
-            .map(|segs| segs.into_iter().map(str::to_owned).collect()),
-        _ => Ok(Vec::new()),
+fn resolve_repo_root(workspace_dir: &Path, subpath: Option<&str>) -> ExportResult<PathBuf> {
+    let root = match subpath {
+        Some(raw) if !raw.is_empty() => {
+            let segs = validate_export_path(raw)?;
+            segs.into_iter()
+                .fold(workspace_dir.to_path_buf(), |acc, seg| acc.join(seg))
+        }
+        _ => workspace_dir.to_path_buf(),
+    };
+    if !root.join(".git").exists() {
+        return Err(export_err(
+            StatusCode::BAD_REQUEST,
+            "not_a_git_repo",
+            "checkout must contain a .git repository",
+        ));
     }
+    Ok(root)
 }
 
-fn validate_candidate_path(raw: &str) -> ExportResult<Vec<&str>> {
+fn validate_candidate_path(raw: &str) -> ExportResult<()> {
     if raw.ends_with('/') {
         return Err(export_err(
             StatusCode::BAD_REQUEST,
@@ -277,6 +268,9 @@ fn validate_candidate_path(raw: &str) -> ExportResult<Vec<&str>> {
         || raw.starts_with('\\')
         || raw.contains('\\')
         || raw.chars().any(char::is_control)
+        || raw
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg == ".git")
     {
         return Err(export_err(
             StatusCode::BAD_REQUEST,
@@ -284,18 +278,7 @@ fn validate_candidate_path(raw: &str) -> ExportResult<Vec<&str>> {
             "path must be a valid literal UTF-8 repo-relative path",
         ));
     }
-    let mut segs = Vec::new();
-    for seg in raw.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." || seg == ".git" {
-            return Err(export_err(
-                StatusCode::BAD_REQUEST,
-                "invalid_path",
-                "path contains disallowed segment",
-            ));
-        }
-        segs.push(seg);
-    }
-    Ok(segs)
+    Ok(())
 }
 
 pub async fn export_changes(
@@ -306,23 +289,32 @@ pub async fn export_changes(
         validate_identity_inputs(&req.expected_generation, &req.expected_workspace_id)?;
     let base_tree_sha = validate_oid(&req.base_tree_sha, "base_tree_sha")?;
     let base_commit_sha = validate_optional_oid(req.base_commit_sha.as_deref(), "base_commit_sha")?;
-    let subpath_segs = validate_repo_subpath(req.repo_subpath.as_deref())?;
     let budget = DeltaBudget {
         max_entries: req.max_entries.min(MAX_ENTRIES),
         max_file_bytes: req.max_file_bytes.min(MAX_FILE_BYTES),
         max_total_bytes: req.max_total_bytes.min(MAX_TOTAL_BYTES),
     };
+    let _writer_guard = state.try_enter_writer().ok_or_else(|| {
+        export_err(
+            StatusCode::CONFLICT,
+            "container_busy",
+            "workspace is frozen for snapshot export",
+        )
+    })?;
     let _ws_guard = state.workspace_lock.read().await;
     let workspace_id = verify_export_identity(&state, expected_gen, expected_ws).await?;
-    let res = run_export_changes(&ExportRunParams {
-        workspace_dir: &state.workspace_dir,
-        subpath_segs: &subpath_segs,
-        base_tree_sha: &base_tree_sha,
-        base_commit_sha: base_commit_sha.as_deref(),
-        budget: &budget,
-        generation: &state.generation,
-        workspace_id: &workspace_id,
-    })
+    let repo_root = resolve_repo_root(&state.workspace_dir, req.repo_subpath.as_deref())?;
+    let git = GitRunner {
+        repo_root: &repo_root,
+        deadline: Instant::now() + OVERALL_TIMEOUT,
+    };
+    let res = run_export_changes(
+        &git,
+        &base_tree_sha,
+        base_commit_sha.as_deref(),
+        &budget,
+        (&state.generation, &workspace_id),
+    )
     .await?;
     serialize_bounded_response(&res)
 }
@@ -334,10 +326,45 @@ pub async fn mark_published(
     let (expected_gen, expected_ws) =
         validate_identity_inputs(&req.expected_generation, &req.expected_workspace_id)?;
     let snapshot_tree_sha = validate_oid(&req.snapshot_tree_sha, "snapshot_tree_sha")?;
-    let subpath_segs = validate_repo_subpath(req.repo_subpath.as_deref())?;
+    let _writer_guard = state.try_enter_writer().ok_or_else(|| {
+        export_err(
+            StatusCode::CONFLICT,
+            "container_busy",
+            "workspace is frozen for snapshot export",
+        )
+    })?;
     let _ws_guard = state.workspace_lock.read().await;
     let workspace_id = verify_export_identity(&state, expected_gen, expected_ws).await?;
-    run_mark_published(&state.workspace_dir, &subpath_segs, &snapshot_tree_sha).await?;
+    let repo_root = resolve_repo_root(&state.workspace_dir, req.repo_subpath.as_deref())?;
+    let git = GitRunner {
+        repo_root: &repo_root,
+        deadline: Instant::now() + OVERALL_TIMEOUT,
+    };
+    verify_tree_object(&git, &snapshot_tree_sha, "tree_not_found").await?;
+    let out = git
+        .run(
+            &[
+                "update-ref",
+                "--no-deref",
+                "refs/nacho/published",
+                &snapshot_tree_sha,
+            ],
+            None,
+            None,
+            StreamCaps {
+                max_stdout_bytes: 1024,
+                max_nul_records: None,
+                overflow_code: "git_error",
+            },
+        )
+        .await?;
+    if !out.success {
+        return Err(export_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "pin_failed",
+            stderr_summary(&out.stderr, "failed to update published ref"),
+        ));
+    }
     Ok(Json(MarkPublishedRes {
         generation: state.generation.clone(),
         workspace_id,
@@ -368,92 +395,32 @@ fn serialize_bounded_response(res: &ExportChangesRes) -> ExportResult<Response> 
     Ok(response)
 }
 
-#[cfg(not(unix))]
-async fn run_export_changes(_params: &ExportRunParams<'_>) -> ExportResult<ExportChangesRes> {
-    Err(export_err(
-        StatusCode::NOT_IMPLEMENTED,
-        "unsupported_platform",
-        "confined changeset export requires unix",
-    ))
-}
-
-#[cfg(not(unix))]
-async fn run_mark_published(
-    _workspace_dir: &Path,
-    _subpath_segs: &[String],
-    _snapshot_tree_sha: &str,
-) -> ExportResult<()> {
-    Err(export_err(
-        StatusCode::NOT_IMPLEMENTED,
-        "unsupported_platform",
-        "confined changeset export requires unix",
-    ))
-}
-
-#[cfg(unix)]
-async fn run_mark_published(
-    workspace_dir: &Path,
-    subpath_segs: &[String],
-    snapshot_tree_sha: &str,
-) -> ExportResult<()> {
-    let deadline = Instant::now() + OVERALL_TIMEOUT;
-    let handles = open_repo_handles(workspace_dir, subpath_segs)?;
-    let git = GitRunner {
-        handles: &handles,
-        deadline,
-    };
-    validate_repo_config(&git).await?;
-    verify_tree_object(&git, snapshot_tree_sha, "tree_not_found").await?;
-    let out = git
-        .run(
-            &["update-ref", "--no-deref", "refs/nacho/published", snapshot_tree_sha],
-            None,
-            None,
-            StreamCaps {
-                max_stdout_bytes: 1024,
-                max_nul_records: None,
-                overflow_code: "git_error",
-            },
-        )
-        .await?;
-    if !out.success {
-        return Err(export_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "pin_failed",
-            stderr_summary(&out.stderr, "failed to update published ref"),
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-async fn run_export_changes(params: &ExportRunParams<'_>) -> ExportResult<ExportChangesRes> {
-    let deadline = Instant::now() + OVERALL_TIMEOUT;
-    let handles = open_repo_handles(params.workspace_dir, params.subpath_segs)?;
-    let git = GitRunner {
-        handles: &handles,
-        deadline,
-    };
-    validate_repo_config(&git).await?;
-    verify_tree_object(&git, params.base_tree_sha, "base_tree_not_found").await?;
-    let tmp_index = seed_temp_index(&git).await?;
-    check_unmerged_index(&git, tmp_index.path()).await?;
-    let candidates = discover_candidates(&git, tmp_index.path()).await?;
-    let (removals, additions) = ingest_candidates(&git, tmp_index.path(), &candidates).await?;
-    apply_index_updates(&git, tmp_index.path(), &removals, &additions).await?;
-    let snapshot_tree_sha = write_snapshot_tree(&git, tmp_index.path()).await?;
-    let entries = if snapshot_tree_sha == params.base_tree_sha {
+async fn run_export_changes(
+    git: &GitRunner<'_>,
+    base_tree_sha: &str,
+    base_commit_sha: Option<&str>,
+    budget: &DeltaBudget,
+    identity: (&str, &str),
+) -> ExportResult<ExportChangesRes> {
+    verify_tree_object(git, base_tree_sha, "base_tree_not_found").await?;
+    let tmp_index = seed_temp_index(git).await?;
+    check_unmerged_index(git, tmp_index.path()).await?;
+    let candidates = discover_candidates(git, tmp_index.path()).await?;
+    let (removals, additions) = partition_candidates(git, tmp_index.path(), &candidates).await?;
+    apply_index_updates(git, tmp_index.path(), &removals, &additions).await?;
+    let snapshot_tree_sha = write_snapshot_tree(git, tmp_index.path()).await?;
+    let entries = if snapshot_tree_sha == base_tree_sha {
         Vec::new()
     } else {
-        collect_tree_delta(&git, params.base_tree_sha, &snapshot_tree_sha, params.budget).await?
+        collect_tree_delta(git, base_tree_sha, &snapshot_tree_sha, budget).await?
     };
-    let head_sha = resolve_head_commit(&git).await?;
+    let head_sha = resolve_head_commit(git).await?;
     let commit_subjects =
-        collect_commit_subjects(&git, params.base_commit_sha, head_sha.as_deref()).await?;
+        collect_commit_subjects(git, base_commit_sha, head_sha.as_deref()).await?;
     Ok(ExportChangesRes {
-        generation: params.generation.to_owned(),
-        workspace_id: params.workspace_id.to_owned(),
-        base_tree_sha: params.base_tree_sha.to_owned(),
+        generation: identity.0.to_owned(),
+        workspace_id: identity.1.to_owned(),
+        base_tree_sha: base_tree_sha.to_owned(),
         snapshot_tree_sha,
         head_sha,
         commit_subjects,
@@ -461,155 +428,11 @@ async fn run_export_changes(params: &ExportRunParams<'_>) -> ExportResult<Export
     })
 }
 
-#[cfg(unix)]
-fn open_repo_handles(workspace_dir: &Path, subpath_segs: &[String]) -> ExportResult<RepoHandles> {
-    let mut repo_root_fd = open_root_dir(workspace_dir)?;
-    for seg in subpath_segs {
-        repo_root_fd = open_subdir_nofollow(&repo_root_fd, seg)?;
-    }
-    let git_dir_fd = open_git_dir(&repo_root_fd)?;
-    validate_git_dir_layout(&git_dir_fd)?;
-    Ok(RepoHandles {
-        repo_root_fd,
-        git_dir_fd,
-    })
-}
-
-#[cfg(unix)]
-fn open_git_dir(repo_root_fd: &std::os::fd::OwnedFd) -> ExportResult<std::os::fd::OwnedFd> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let cgit = path_to_cstring(".git")?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let fd = unsafe { libc::openat(repo_root_fd.as_raw_fd(), cgit.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "not_a_git_repo",
-            "checkout must contain a real .git directory",
-        ));
-    }
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
-}
-
-#[cfg(unix)]
-fn fstatat_nofollow(
-    dir_fd: &std::os::fd::OwnedFd,
-    name: &str,
-) -> ExportResult<Option<libc::stat>> {
-    use std::os::fd::AsRawFd;
-    let cname = path_to_cstring(name)?;
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    let rc = unsafe {
-        libc::fstatat(
-            dir_fd.as_raw_fd(),
-            cname.as_ptr(),
-            st.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc == 0 {
-        return Ok(Some(unsafe { st.assume_init() }));
-    }
-    let err = std::io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ENOENT) {
-        return Ok(None);
-    }
-    Err(export_err(
-        StatusCode::BAD_REQUEST,
-        "invalid_path",
-        format!("failed to inspect {name}"),
-    ))
-}
-
-#[cfg(unix)]
-fn open_required_git_subdir(
-    dir_fd: &std::os::fd::OwnedFd,
-    name: &str,
-) -> ExportResult<std::os::fd::OwnedFd> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let cname = path_to_cstring(name)?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), cname.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "unsupported_repo_config",
-            format!(".git/{name} must be a real directory"),
-        ));
-    }
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
-}
-
-#[cfg(unix)]
-fn open_optional_git_subdir(
-    dir_fd: &std::os::fd::OwnedFd,
-    name: &str,
-) -> ExportResult<Option<std::os::fd::OwnedFd>> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let cname = path_to_cstring(name)?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let fd = unsafe { libc::openat(dir_fd.as_raw_fd(), cname.as_ptr(), flags) };
-    if fd >= 0 {
-        return Ok(Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }));
-    }
-    if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-        return Ok(None);
-    }
-    Err(export_err(
-        StatusCode::BAD_REQUEST,
-        "unsupported_repo_config",
-        format!(".git/{name} must be a real directory"),
-    ))
-}
-
-#[cfg(unix)]
-fn validate_git_dir_layout(git_dir_fd: &std::os::fd::OwnedFd) -> ExportResult<()> {
-    let objects_fd = open_required_git_subdir(git_dir_fd, "objects")?;
-    let _refs_fd = open_required_git_subdir(git_dir_fd, "refs")?;
-    if fstatat_nofollow(git_dir_fd, "commondir")?.is_some() {
-        return Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "unsupported_repo_config",
-            "git commondir/worktree indirection is not supported",
-        ));
-    }
-    if let Some(cfg_st) = fstatat_nofollow(git_dir_fd, "config")?
-        && (cfg_st.st_mode & libc::S_IFMT) != libc::S_IFREG
-    {
-        return Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "unsupported_repo_config",
-            ".git/config must be a regular file",
-        ));
-    }
-    if let Some(obj_info_fd) = open_optional_git_subdir(&objects_fd, "info")?
-        && fstatat_nofollow(&obj_info_fd, "alternates")?.is_some()
-    {
-        return Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "unsupported_repo_config",
-            "git object alternates are not supported",
-        ));
-    }
-    if let Some(info_fd) = open_optional_git_subdir(git_dir_fd, "info")?
-        && fstatat_nofollow(&info_fd, "sparse-checkout")?.is_some()
-    {
-        return Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "unsupported_repo_config",
-            "sparse-checkout repositories are not supported",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
 struct GitRunner<'a> {
-    handles: &'a RepoHandles,
+    repo_root: &'a Path,
     deadline: Instant,
 }
 
-#[cfg(unix)]
 impl<'a> GitRunner<'a> {
     async fn run(
         &self,
@@ -656,13 +479,10 @@ impl<'a> GitRunner<'a> {
         index_path: Option<&Path>,
         has_stdin: bool,
     ) -> ExportResult<Child> {
-        use std::os::fd::AsRawFd;
-        let repo_raw = self.handles.repo_root_fd.as_raw_fd();
-        let git_raw = self.handles.git_dir_fd.as_raw_fd();
         let mut cmd = Command::new("git");
-        cmd.arg("--no-optional-locks")
-            .arg(format!("--git-dir=/proc/self/fd/{git_raw}"))
-            .arg(format!("--work-tree=/proc/self/fd/{repo_raw}"))
+        cmd.current_dir(self.repo_root)
+            .kill_on_drop(true)
+            .arg("--no-optional-locks")
             .args([
                 "-c", "core.fsmonitor=false",
                 "-c", "core.hooksPath=/dev/null",
@@ -671,20 +491,12 @@ impl<'a> GitRunner<'a> {
                 "-c", "core.quotePath=false",
                 "-c", "core.symlinks=true",
                 "-c", "diff.external=",
-                "-c", "core.excludesFile=/dev/null",
-                "-c", "core.attributesFile=/dev/null",
-                "-c", "core.alternateRefsCommand=",
-                "-c", "core.sshCommand=",
-                "-c", "core.askPass=",
-                "-c", "core.editor=",
-                "-c", "core.pager=",
             ])
             .args(args)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .stdin(if has_stdin {
                 Stdio::piped()
             } else {
@@ -695,9 +507,6 @@ impl<'a> GitRunner<'a> {
         if let Some(idx) = index_path {
             cmd.env("GIT_INDEX_FILE", idx);
         }
-        unsafe {
-            cmd.pre_exec(move || clear_cloexec_pair(repo_raw, git_raw));
-        }
         cmd.spawn().map_err(|_| {
             export_err(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -706,21 +515,6 @@ impl<'a> GitRunner<'a> {
             )
         })
     }
-}
-
-#[cfg(unix)]
-fn clear_cloexec_pair(fd_a: i32, fd_b: i32) -> std::io::Result<()> {
-    for fd in [fd_a, fd_b] {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let rc = unsafe { libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
-        if rc < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    Ok(())
 }
 
 async fn kill_and_reap(child: &mut Child) {
@@ -830,51 +624,6 @@ fn stderr_summary(stderr: &[u8], fallback: &str) -> String {
     }
 }
 
-#[cfg(unix)]
-async fn validate_repo_config(git: &GitRunner<'_>) -> ExportResult<()> {
-    let out = git
-        .run(
-            &["config", "--local", "--list", "-z"],
-            None,
-            None,
-            StreamCaps {
-                max_stdout_bytes: MAX_CONFIG_BYTES,
-                max_nul_records: None,
-                overflow_code: "unsupported_repo_config",
-            },
-        )
-        .await?;
-    if !out.success {
-        return Ok(());
-    }
-    for entry in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-        let text = String::from_utf8_lossy(entry);
-        let (key, val) = text.split_once('\n').unwrap_or((text.as_ref(), ""));
-        let key_lower = key.to_ascii_lowercase();
-        let val_lower = val.trim().to_ascii_lowercase();
-        if is_unsupported_config_entry(&key_lower, &val_lower) {
-            return Err(export_err(
-                StatusCode::BAD_REQUEST,
-                "unsupported_repo_config",
-                format!("unsupported repository config key: {key_lower}"),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn is_unsupported_config_entry(key: &str, val: &str) -> bool {
-    matches!(
-        (key, val),
-        ("core.sparsecheckout", "true" | "1" | "yes")
-            | ("core.bare", "true" | "1" | "yes")
-            | ("extensions.worktreeconfig", "true" | "1" | "yes")
-    ) || key == "extensions.partialclone"
-        || key == "core.worktree"
-        || (key == "extensions.objectformat" && val != "sha1")
-}
-
-#[cfg(unix)]
 async fn verify_tree_object(
     git: &GitRunner<'_>,
     oid: &str,
@@ -902,11 +651,25 @@ async fn verify_tree_object(
     Ok(())
 }
 
-#[cfg(unix)]
 async fn seed_temp_index(git: &GitRunner<'_>) -> ExportResult<TempIndexFile> {
-    let (tmp_index, dst_file) = TempIndexFile::create_private()?;
-    let copied = copy_real_index_if_present(&git.handles.git_dir_fd, dst_file)?;
-    if copied {
+    let tmp_index = TempIndexFile::create_private()?;
+    let real_index = git.repo_root.join(".git").join("index");
+    if real_index.is_file() {
+        let src_mtime = std::fs::metadata(&real_index)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        std::fs::copy(&real_index, tmp_index.path()).map_err(|_| {
+            export_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "temp_index_failed",
+                "failed to copy .git/index into temporary index",
+            )
+        })?;
+        if let Some(mtime) = src_mtime
+            && let Ok(file) = OpenOptions::new().write(true).open(tmp_index.path())
+        {
+            let _ = file.set_modified(mtime);
+        }
         return Ok(tmp_index);
     }
     let _ = std::fs::remove_file(tmp_index.path());
@@ -946,101 +709,6 @@ async fn seed_temp_index(git: &GitRunner<'_>) -> ExportResult<TempIndexFile> {
     Ok(tmp_index)
 }
 
-#[cfg(unix)]
-fn copy_real_index_if_present(
-    git_dir_fd: &std::os::fd::OwnedFd,
-    mut dst: std::fs::File,
-) -> ExportResult<bool> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let cname = path_to_cstring("index")?;
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-    let fd = unsafe { libc::openat(git_dir_fd.as_raw_fd(), cname.as_ptr(), flags) };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(false);
-        }
-        return Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "unsupported_repo_config",
-            ".git/index must be a regular file",
-        ));
-    }
-    let src_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-    let stat = fstat_fd(&src_fd)?;
-    if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "unsupported_repo_config",
-            ".git/index must be a regular file",
-        ));
-    }
-    if stat.st_size.max(0) as u64 > MAX_INDEX_BYTES as u64 {
-        return Err(export_err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "capture_limit_exceeded",
-            ".git/index exceeds maximum allowed size",
-        ));
-    }
-    let mut src = std::fs::File::from(src_fd);
-    copy_file_bounded(&mut src, &mut dst, MAX_INDEX_BYTES)?;
-    Ok(true)
-}
-
-#[cfg(unix)]
-fn copy_file_bounded(
-    src: &mut std::fs::File,
-    dst: &mut std::fs::File,
-    max_bytes: usize,
-) -> ExportResult<()> {
-    let mut buf = [0_u8; READ_CHUNK_BYTES];
-    let mut total = 0_usize;
-    loop {
-        let n = src.read(&mut buf).map_err(|_| {
-            export_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "index_read_failed",
-                "failed to read .git/index",
-            )
-        })?;
-        if n == 0 {
-            break;
-        }
-        total = total.saturating_add(n);
-        if total > max_bytes {
-            return Err(export_err(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "capture_limit_exceeded",
-                ".git/index exceeds maximum allowed size",
-            ));
-        }
-        dst.write_all(&buf[..n]).map_err(|_| {
-            export_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "temp_index_failed",
-                "failed to write temporary index",
-            )
-        })?;
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn fstat_fd(fd: &std::os::fd::OwnedFd) -> ExportResult<libc::stat> {
-    use std::os::fd::AsRawFd;
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    let rc = unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) };
-    if rc != 0 {
-        return Err(export_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "stat_failed",
-            "failed to inspect file descriptor",
-        ));
-    }
-    Ok(unsafe { st.assume_init() })
-}
-
-#[cfg(unix)]
 async fn check_unmerged_index(git: &GitRunner<'_>, tmp_index: &Path) -> ExportResult<()> {
     let out = git
         .run(
@@ -1075,7 +743,6 @@ async fn check_unmerged_index(git: &GitRunner<'_>, tmp_index: &Path) -> ExportRe
     }
 }
 
-#[cfg(unix)]
 async fn discover_candidates(
     git: &GitRunner<'_>,
     tmp_index: &Path,
@@ -1140,296 +807,55 @@ fn parse_nul_paths(bytes: &[u8], out: &mut BTreeSet<String>) -> ExportResult<()>
                 "repository contains non-UTF-8 path",
             )
         })?;
-        let _ = validate_candidate_path(text)?;
+        validate_candidate_path(text)?;
         out.insert(text.to_owned());
     }
     Ok(())
 }
 
-#[cfg(unix)]
-enum WalkParent {
-    Dir(std::os::fd::OwnedFd),
-    MissingOrReplacedFile,
-}
-
-#[cfg(unix)]
-fn walk_to_parent(
-    repo_root_fd: &std::os::fd::OwnedFd,
-    segments: &[&str],
-) -> ExportResult<WalkParent> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let mut cur_fd: Option<std::os::fd::OwnedFd> = None;
-    for seg in &segments[..segments.len().saturating_sub(1)] {
-        let dir_raw = cur_fd
-            .as_ref()
-            .map_or(repo_root_fd.as_raw_fd(), AsRawFd::as_raw_fd);
-        let cseg = path_to_cstring(seg)?;
-        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let fd = unsafe { libc::openat(dir_raw, cseg.as_ptr(), flags) };
-        if fd >= 0 {
-            cur_fd = Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
-            continue;
-        }
-        let errno = std::io::Error::last_os_error().raw_os_error();
-        return classify_parent_open_error(dir_raw, &cseg, errno);
-    }
-    match cur_fd {
-        Some(fd) => Ok(WalkParent::Dir(fd)),
-        None => dup_dir_fd(repo_root_fd).map(WalkParent::Dir),
-    }
-}
-
-#[cfg(unix)]
-fn classify_parent_open_error(
-    dir_raw: i32,
-    cseg: &CString,
-    errno: Option<i32>,
-) -> ExportResult<WalkParent> {
-    if errno == Some(libc::ENOENT) {
-        return Ok(WalkParent::MissingOrReplacedFile);
-    }
-    if errno == Some(libc::ELOOP) {
-        return Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            "symlinked intermediate directory is not allowed",
-        ));
-    }
-    if errno == Some(libc::ENOTDIR) {
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        let rc = unsafe {
-            libc::fstatat(dir_raw, cseg.as_ptr(), st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW)
-        };
-        if rc != 0 {
-            if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-                return Ok(WalkParent::MissingOrReplacedFile);
-            }
-            return Err(export_err(
-                StatusCode::BAD_REQUEST,
-                "invalid_path",
-                "failed to inspect intermediate path segment",
-            ));
-        }
-        let mode = unsafe { st.assume_init() }.st_mode & libc::S_IFMT;
-        return match mode {
-            libc::S_IFREG => Ok(WalkParent::MissingOrReplacedFile),
-            libc::S_IFLNK => Err(export_err(
-                StatusCode::BAD_REQUEST,
-                "invalid_path",
-                "symlinked intermediate directory is not allowed",
-            )),
-            _ => Err(export_err(
-                StatusCode::BAD_REQUEST,
-                "unsupported_entry_type",
-                "unsupported intermediate path entry type",
-            )),
-        };
-    }
-    Err(export_err(
-        StatusCode::BAD_REQUEST,
-        "invalid_path",
-        "unable to traverse intermediate directory",
-    ))
-}
-
-#[cfg(unix)]
-fn dup_dir_fd(fd: &std::os::fd::OwnedFd) -> ExportResult<std::os::fd::OwnedFd> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let duped = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
-    if duped < 0 {
-        return Err(export_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "fd_dup_failed",
-            "failed to duplicate directory descriptor",
-        ));
-    }
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(duped) })
-}
-
-#[cfg(unix)]
-enum IngestedItem {
-    Remove,
-    Add { mode: &'static str, bytes: Vec<u8> },
-    InspectDir,
-}
-
-#[cfg(unix)]
-fn read_candidate_same_fd(
-    repo_root_fd: &std::os::fd::OwnedFd,
-    segments: &[&str],
-    remaining_capture: usize,
-) -> ExportResult<IngestedItem> {
-    let parent_fd = match walk_to_parent(repo_root_fd, segments)? {
-        WalkParent::Dir(fd) => fd,
-        WalkParent::MissingOrReplacedFile => return Ok(IngestedItem::Remove),
-    };
-    let Some(leaf) = segments.last() else {
-        return Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            "missing file name",
-        ));
-    };
-    let Some(st) = fstatat_nofollow(&parent_fd, leaf)? else {
-        return Ok(IngestedItem::Remove);
-    };
-    match st.st_mode & libc::S_IFMT {
-        libc::S_IFREG => read_regular_leaf(&parent_fd, leaf, remaining_capture),
-        libc::S_IFLNK => read_symlink_leaf(&parent_fd, leaf, remaining_capture),
-        libc::S_IFDIR => Ok(IngestedItem::InspectDir),
-        _ => Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "unsupported_entry_type",
-            "only regular files and symlinks can be exported",
-        )),
-    }
-}
-
-#[cfg(unix)]
-fn read_regular_leaf(
-    parent_fd: &std::os::fd::OwnedFd,
-    leaf: &str,
-    remaining_capture: usize,
-) -> ExportResult<IngestedItem> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    let cleaf = path_to_cstring(leaf)?;
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-    let fd = unsafe { libc::openat(parent_fd.as_raw_fd(), cleaf.as_ptr(), flags) };
-    if fd < 0 {
-        let errno = std::io::Error::last_os_error().raw_os_error();
-        if errno == Some(libc::ENOENT) {
-            return Ok(IngestedItem::Remove);
-        }
-        return Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            "failed to open worktree file safely",
-        ));
-    }
-    let leaf_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-    let stat = fstat_fd(&leaf_fd)?;
-    if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "unsupported_entry_type",
-            "leaf changed to non-regular file during capture",
-        ));
-    }
-    let limit = MAX_CAPTURE_FILE_BYTES.min(remaining_capture);
-    if stat.st_size.max(0) as u64 > limit as u64 {
-        return Err(export_err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "capture_limit_exceeded",
-            "file exceeds capture byte budget",
-        ));
-    }
-    let mode = if (stat.st_mode & 0o100) != 0 {
-        "100755"
-    } else {
-        "100644"
-    };
-    let bytes = read_file_bounded(std::fs::File::from(leaf_fd), limit)?;
-    Ok(IngestedItem::Add { mode, bytes })
-}
-
-#[cfg(unix)]
-fn read_file_bounded(mut file: std::fs::File, limit: usize) -> ExportResult<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut buf = [0_u8; READ_CHUNK_BYTES];
-    loop {
-        let n = file.read(&mut buf).map_err(|_| {
-            export_err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "read_failed",
-                "failed to read worktree file",
-            )
-        })?;
-        if n == 0 {
-            break;
-        }
-        if out.len().saturating_add(n) > limit {
-            return Err(export_err(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "capture_limit_exceeded",
-                "file grew beyond capture byte budget",
-            ));
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-    Ok(out)
-}
-
-#[cfg(unix)]
-fn read_symlink_leaf(
-    parent_fd: &std::os::fd::OwnedFd,
-    leaf: &str,
-    remaining_capture: usize,
-) -> ExportResult<IngestedItem> {
-    use std::os::fd::AsRawFd;
-    let cleaf = path_to_cstring(leaf)?;
-    let limit = MAX_CAPTURE_FILE_BYTES.min(remaining_capture);
-    let mut buf = vec![0_u8; MAX_PATH_BYTES + 1];
-    let n = unsafe {
-        libc::readlinkat(
-            parent_fd.as_raw_fd(),
-            cleaf.as_ptr(),
-            buf.as_mut_ptr().cast::<libc::c_char>(),
-            buf.len(),
-        )
-    };
-    if n < 0 {
-        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
-            return Ok(IngestedItem::Remove);
-        }
-        return Err(export_err(
-            StatusCode::BAD_REQUEST,
-            "invalid_path",
-            "failed to read symlink target",
-        ));
-    }
-    let len = n as usize;
-    if len > MAX_PATH_BYTES || len > limit {
-        return Err(export_err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "capture_limit_exceeded",
-            "symlink target exceeds capture byte budget",
-        ));
-    }
-    buf.truncate(len);
-    Ok(IngestedItem::Add {
-        mode: "120000",
-        bytes: buf,
-    })
-}
-
-#[cfg(unix)]
-async fn ingest_candidates(
+async fn partition_candidates(
     git: &GitRunner<'_>,
     tmp_index: &Path,
     candidates: &BTreeSet<String>,
-) -> ExportResult<(Vec<String>, Vec<(&'static str, String, String)>)> {
+) -> ExportResult<(Vec<String>, Vec<String>)> {
     let mut removals = Vec::new();
     let mut additions = Vec::new();
     let mut captured_bytes = 0_usize;
     for path in candidates {
-        let segs = validate_candidate_path(path)?;
-        let remaining = MAX_CAPTURE_TOTAL_BYTES.saturating_sub(captured_bytes);
-        match read_candidate_same_fd(&git.handles.repo_root_fd, &segs, remaining)? {
-            IngestedItem::Remove => removals.push(path.clone()),
-            IngestedItem::Add { mode, bytes } => {
-                captured_bytes = captured_bytes.saturating_add(bytes.len());
-                let oid = hash_blob_raw(git, &bytes).await?;
-                additions.push((mode, oid, path.clone()));
-            }
-            IngestedItem::InspectDir => {
+        let full = git.repo_root.join(path);
+        match std::fs::symlink_metadata(&full) {
+            Err(_) => removals.push(path.clone()),
+            Ok(meta) if meta.is_dir() => {
                 classify_directory_candidate(git, tmp_index, path, &mut removals).await?;
+            }
+            Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => {
+                let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+                if size > MAX_CAPTURE_FILE_BYTES
+                    || captured_bytes
+                        .checked_add(size)
+                        .is_none_or(|sum| sum > MAX_CAPTURE_TOTAL_BYTES)
+                {
+                    return Err(export_err(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "capture_limit_exceeded",
+                        "dirty/untracked bytes exceed capture budget",
+                    ));
+                }
+                captured_bytes = captured_bytes.saturating_add(size);
+                additions.push(path.clone());
+            }
+            Ok(_) => {
+                return Err(export_err(
+                    StatusCode::BAD_REQUEST,
+                    "unsupported_entry_type",
+                    "only regular files and symlinks can be exported",
+                ));
             }
         }
     }
     Ok((removals, additions))
 }
 
-#[cfg(unix)]
 async fn classify_directory_candidate(
     git: &GitRunner<'_>,
     tmp_index: &Path,
@@ -1488,44 +914,14 @@ async fn classify_directory_candidate(
     }
 }
 
-#[cfg(unix)]
-async fn hash_blob_raw(git: &GitRunner<'_>, bytes: &[u8]) -> ExportResult<String> {
-    let out = git
-        .run(
-            &["hash-object", "-w", "--stdin", "--no-filters"],
-            None,
-            Some(bytes),
-            StreamCaps {
-                max_stdout_bytes: 128,
-                max_nul_records: None,
-                overflow_code: "git_error",
-            },
-        )
-        .await?;
-    if !out.success {
-        return Err(export_err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "git_error",
-            stderr_summary(&out.stderr, "git hash-object failed"),
-        ));
-    }
-    let oid = String::from_utf8_lossy(&out.stdout);
-    validate_oid(oid.trim(), "blob_oid")
-}
-
-#[cfg(unix)]
 async fn apply_index_updates(
     git: &GitRunner<'_>,
     tmp_index: &Path,
     removals: &[String],
-    additions: &[(&'static str, String, String)],
+    additions: &[String],
 ) -> ExportResult<()> {
     if !removals.is_empty() {
-        let mut stdin = Vec::new();
-        for path in removals {
-            stdin.extend_from_slice(path.as_bytes());
-            stdin.push(0);
-        }
+        let stdin = join_nul_bytes(removals);
         let out = git
             .run(
                 &["update-index", "-z", "--force-remove", "--stdin"],
@@ -1547,18 +943,10 @@ async fn apply_index_updates(
         }
     }
     if !additions.is_empty() {
-        let mut stdin = Vec::new();
-        for (mode, oid, path) in additions {
-            stdin.extend_from_slice(mode.as_bytes());
-            stdin.push(b' ');
-            stdin.extend_from_slice(oid.as_bytes());
-            stdin.push(b'\t');
-            stdin.extend_from_slice(path.as_bytes());
-            stdin.push(0);
-        }
+        let stdin = join_nul_bytes(additions);
         let out = git
             .run(
-                &["update-index", "-z", "--index-info"],
+                &["update-index", "-z", "--add", "--stdin"],
                 Some(tmp_index),
                 Some(&stdin),
                 StreamCaps {
@@ -1579,7 +967,15 @@ async fn apply_index_updates(
     Ok(())
 }
 
-#[cfg(unix)]
+fn join_nul_bytes(paths: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for path in paths {
+        out.extend_from_slice(path.as_bytes());
+        out.push(0);
+    }
+    out
+}
+
 async fn write_snapshot_tree(git: &GitRunner<'_>, tmp_index: &Path) -> ExportResult<String> {
     let out = git
         .run(
@@ -1611,7 +1007,6 @@ struct DiffTreeItem {
     path: String,
 }
 
-#[cfg(unix)]
 async fn collect_tree_delta(
     git: &GitRunner<'_>,
     base_tree_sha: &str,
@@ -1621,7 +1016,14 @@ async fn collect_tree_delta(
     let max_nuls = budget.max_entries.saturating_mul(2);
     let out = git
         .run(
-            &["diff-tree", "-r", "--no-renames", "-z", base_tree_sha, snapshot_tree_sha],
+            &[
+                "diff-tree",
+                "-r",
+                "--no-renames",
+                "-z",
+                base_tree_sha,
+                snapshot_tree_sha,
+            ],
             None,
             None,
             StreamCaps {
@@ -1689,7 +1091,7 @@ fn parse_diff_tree_output(bytes: &[u8], max_entries: usize) -> ExportResult<Vec<
                 "diff contains non-UTF-8 path",
             )
         })?;
-        let _ = validate_candidate_path(path)?;
+        validate_candidate_path(path)?;
         let fields: Vec<&str> = header
             .strip_prefix(':')
             .unwrap_or(header)
@@ -1712,7 +1114,6 @@ fn parse_diff_tree_output(bytes: &[u8], max_entries: usize) -> ExportResult<Vec<
     Ok(items)
 }
 
-#[cfg(unix)]
 async fn materialize_diff_entry(
     git: &GitRunner<'_>,
     item: DiffTreeItem,
@@ -1759,7 +1160,6 @@ async fn materialize_diff_entry(
     })
 }
 
-#[cfg(unix)]
 async fn blob_size(git: &GitRunner<'_>, oid: &str) -> ExportResult<usize> {
     let out = git
         .run(
@@ -1792,7 +1192,6 @@ async fn blob_size(git: &GitRunner<'_>, oid: &str) -> ExportResult<usize> {
         })
 }
 
-#[cfg(unix)]
 async fn read_blob_exact(git: &GitRunner<'_>, oid: &str, expected: usize) -> ExportResult<Vec<u8>> {
     let out = git
         .run(
@@ -1823,7 +1222,6 @@ async fn read_blob_exact(git: &GitRunner<'_>, oid: &str, expected: usize) -> Exp
     Ok(out.stdout)
 }
 
-#[cfg(unix)]
 async fn resolve_head_commit(git: &GitRunner<'_>) -> ExportResult<Option<String>> {
     let out = git
         .run(
@@ -1849,7 +1247,6 @@ async fn resolve_head_commit(git: &GitRunner<'_>) -> ExportResult<Option<String>
     }
 }
 
-#[cfg(unix)]
 async fn collect_commit_subjects(
     git: &GitRunner<'_>,
     base_commit_sha: Option<&str>,

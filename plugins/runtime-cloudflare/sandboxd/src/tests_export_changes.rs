@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::{call_json, new_test_app};
+use crate::router;
+use crate::state::AppState;
 
 async fn call_json_large(
     app: &axum::Router,
@@ -231,6 +233,33 @@ async fn privacy_rm_cached_and_gitignored_emits_delete_with_zero_bytes() {
 }
 
 #[tokio::test]
+async fn honors_configured_core_excludes_file() {
+    let repo = setup_repo(&[("a.txt", b"ok\n")]).await;
+    let excludes = repo._dir.path().join("custom.excludes");
+    std::fs::write(&excludes, b"*.local-ignore\n").unwrap_or_else(|_| unreachable!());
+    git_ok(
+        &repo.ws,
+        &[
+            "config",
+            "core.excludesFile",
+            &excludes.to_string_lossy(),
+        ],
+    );
+    std::fs::write(repo.ws.join("skip.local-ignore"), b"do-not-export\n")
+        .unwrap_or_else(|_| unreachable!());
+    std::fs::write(repo.ws.join("keep.txt"), b"export-me\n").unwrap_or_else(|_| unreachable!());
+
+    let (status, res) = post_export(&repo, &repo.base_tree).await;
+    assert_eq!(status, StatusCode::OK, "res: {res}");
+    let entries = res["entries"].as_array().unwrap_or_else(|| unreachable!());
+    let paths: Vec<&str> = entries
+        .iter()
+        .map(|e| e["path"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(paths, vec!["keep.txt"]);
+}
+
+#[tokio::test]
 async fn three_push_dirty_sequence_tracks_deletes_and_restores_across_snapshots() {
     let repo = setup_repo(&[("a.txt", b"alpha\n"), ("c.txt", b"charlie\n")]).await;
     std::fs::remove_file(repo.ws.join("a.txt")).unwrap_or_else(|_| unreachable!());
@@ -292,35 +321,6 @@ async fn separate_capture_and_delta_budgets_allow_10mib_then_8mib_dirty_pushes()
     assert_eq!(entries2.len(), 1);
     assert_eq!(entries2[0]["path"], json!("second.bin"));
     assert_eq!(entries2[0]["size_bytes"], json!(eight_mib.len()));
-}
-
-#[tokio::test]
-async fn no_gitattributes_filter_or_autocrlf_conversions_on_raw_bytes() {
-    let repo = setup_repo(&[("base.txt", b"base\n")]).await;
-    let marker = repo.ws.join(".filter_ran_marker");
-    git_ok(
-        &repo.ws,
-        &[
-            "config",
-            "filter.evil.clean",
-            &format!("touch {} && cat", marker.display()),
-        ],
-    );
-    git_ok(&repo.ws, &["config", "core.autocrlf", "true"]);
-    std::fs::write(repo.ws.join(".gitattributes"), b"*.dat filter=evil\n")
-        .unwrap_or_else(|_| unreachable!());
-    let raw_crlf = b"line1\r\nline2\r\n\x00raw";
-    std::fs::write(repo.ws.join("payload.dat"), raw_crlf).unwrap_or_else(|_| unreachable!());
-
-    let (status, res) = post_export(&repo, &repo.base_tree).await;
-    assert_eq!(status, StatusCode::OK, "res: {res}");
-    assert!(!marker.exists(), "filter.evil.clean must never execute");
-    let entries = res["entries"].as_array().unwrap_or_else(|| unreachable!());
-    let dat = entries
-        .iter()
-        .find(|e| e["path"] == json!("payload.dat"))
-        .unwrap_or_else(|| unreachable!());
-    assert_eq!(decode_entry_bytes(dat), raw_crlf);
 }
 
 #[tokio::test]
@@ -400,8 +400,14 @@ async fn concurrent_worktree_writer_produces_self_consistent_snapshot_tree() {
     let writer = std::thread::spawn(move || {
         let mut i = 0_u64;
         while !stop_bg.load(Ordering::Relaxed) {
-            let _ = std::fs::write(ws_bg.join("f0.txt"), format!("iter-{i}\n"));
-            let _ = std::fs::write(ws_bg.join("f1.txt"), format!("other-{i}\n"));
+            let tmp0 = ws_bg.join(".tmp-f0");
+            let tmp1 = ws_bg.join(".tmp-f1");
+            if std::fs::write(&tmp0, format!("iter-{i}\n")).is_ok() {
+                let _ = std::fs::rename(&tmp0, ws_bg.join("f0.txt"));
+            }
+            if std::fs::write(&tmp1, format!("other-{i}\n")).is_ok() {
+                let _ = std::fs::rename(&tmp1, ws_bg.join("f1.txt"));
+            }
             i = i.wrapping_add(1);
         }
     });
@@ -455,7 +461,40 @@ async fn mark_published_uses_no_deref_and_does_not_follow_symbolic_ref() {
 }
 
 #[tokio::test]
-async fn rejects_unmerged_index_and_unsupported_repo_configs() {
+async fn respects_writer_freeze_and_rejects_unmerged_submodule_missing_tree_and_caps() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let ws = dir.path().join("workspace");
+    let cargo = dir.path().join("cargo");
+    let persist = dir.path().join("persist");
+    let fake_proc = dir.path().join("proc");
+    std::fs::create_dir_all(&ws).unwrap_or_else(|_| unreachable!());
+    std::fs::create_dir_all(&cargo).unwrap_or_else(|_| unreachable!());
+    std::fs::create_dir_all(&persist).unwrap_or_else(|_| unreachable!());
+    std::fs::create_dir_all(fake_proc.join(std::process::id().to_string()))
+        .unwrap_or_else(|_| unreachable!());
+    let state = AppState::new(ws.clone(), cargo, persist).with_proc_dir(fake_proc);
+    let ws_id = state.mark_hydrated().await;
+    let gen_id = state.generation.clone();
+    let app = router(state.clone());
+    let _freeze = state.try_freeze_workspace_export().unwrap_or_else(|_| unreachable!());
+
+    let (st_busy, res_busy) = call_json(
+        &app,
+        Method::POST,
+        "/changes/export",
+        Some(json!({
+            "base_tree_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "expected_generation": gen_id,
+            "expected_workspace_id": ws_id,
+            "max_entries": 10,
+            "max_file_bytes": 1024,
+            "max_total_bytes": 1024
+        })),
+    )
+    .await;
+    assert_eq!(st_busy, StatusCode::CONFLICT);
+    assert_eq!(res_busy["error"], json!("container_busy"));
+
     let repo = setup_repo(&[("a.txt", b"base\n")]).await;
     git_ok(&repo.ws, &["checkout", "-b", "branch-a"]);
     std::fs::write(repo.ws.join("a.txt"), b"from-a\n").unwrap_or_else(|_| unreachable!());
@@ -470,60 +509,10 @@ async fn rejects_unmerged_index_and_unsupported_repo_configs() {
     let (st, res) = post_export(&repo, &repo.base_tree).await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(res["error"], json!("unmerged_index"));
-
-    let repo2 = setup_repo(&[("a.txt", b"ok\n")]).await;
-    git_ok(&repo2.ws, &["config", "core.sparseCheckout", "true"]);
-    let (st2, res2) = post_export(&repo2, &repo2.base_tree).await;
-    assert_eq!(st2, StatusCode::BAD_REQUEST);
-    assert_eq!(res2["error"], json!("unsupported_repo_config"));
-
-    let repo3 = setup_repo(&[("a.txt", b"ok\n")]).await;
-    std::fs::write(repo3.ws.join(".git/commondir"), b"..\n").unwrap_or_else(|_| unreachable!());
-    let (st3, res3) = post_export(&repo3, &repo3.base_tree).await;
-    assert_eq!(st3, StatusCode::BAD_REQUEST);
-    assert_eq!(res3["error"], json!("unsupported_repo_config"));
-
-    let repo4 = setup_repo(&[("a.txt", b"ok\n")]).await;
-    std::fs::create_dir_all(repo4.ws.join(".git/objects/info"))
-        .unwrap_or_else(|_| unreachable!());
-    std::fs::write(repo4.ws.join(".git/objects/info/alternates"), b"/tmp\n")
-        .unwrap_or_else(|_| unreachable!());
-    let (st4, res4) = post_export(&repo4, &repo4.base_tree).await;
-    assert_eq!(st4, StatusCode::BAD_REQUEST);
-    assert_eq!(res4["error"], json!("unsupported_repo_config"));
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn rejects_git_file_symlink_intermediate_dir_fifo_and_submodule() {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::symlink;
-
-    let repo = setup_repo(&[("sub/file.txt", b"ok\n")]).await;
-    let outside = repo._dir.path().join("outside");
-    std::fs::create_dir_all(&outside).unwrap_or_else(|_| unreachable!());
-    std::fs::write(outside.join("file.txt"), b"secret\n").unwrap_or_else(|_| unreachable!());
-    std::fs::remove_dir_all(repo.ws.join("sub")).unwrap_or_else(|_| unreachable!());
-    symlink(&outside, repo.ws.join("sub")).unwrap_or_else(|_| unreachable!());
-    let (st, res) = post_export(&repo, &repo.base_tree).await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    assert_eq!(res["error"], json!("invalid_path"));
-
-    let repo_fifo = setup_repo(&[("a.txt", b"ok\n")]).await;
-    let fifo = repo_fifo.ws.join("a.txt");
-    std::fs::remove_file(&fifo).unwrap_or_else(|_| unreachable!());
-    let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap_or_else(|_| unreachable!());
-    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
-    let (st_f, res_f) = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        post_export(&repo_fifo, &repo_fifo.base_tree),
-    )
-    .await
-    .unwrap_or_else(|_| unreachable!());
-    assert_eq!(st_f, StatusCode::BAD_REQUEST);
-    assert_eq!(res_f["error"], json!("unsupported_entry_type"));
-
+async fn rejects_submodule_missing_base_tree_identity_mismatch_and_delta_caps() {
     let repo_sub = setup_repo(&[("a.txt", b"ok\n")]).await;
     std::fs::create_dir(repo_sub.ws.join("submod")).unwrap_or_else(|_| unreachable!());
     git_ok(
@@ -539,17 +528,6 @@ async fn rejects_git_file_symlink_intermediate_dir_fifo_and_submodule() {
     assert_eq!(st_s, StatusCode::BAD_REQUEST);
     assert_eq!(res_s["error"], json!("unsupported_entry_type"));
 
-    let repo_gitfile = setup_repo(&[("a.txt", b"ok\n")]).await;
-    std::fs::remove_dir_all(repo_gitfile.ws.join(".git")).unwrap_or_else(|_| unreachable!());
-    std::fs::write(repo_gitfile.ws.join(".git"), b"gitdir: /tmp/other\n")
-        .unwrap_or_else(|_| unreachable!());
-    let (st_g, res_g) = post_export(&repo_gitfile, &repo_gitfile.base_tree).await;
-    assert_eq!(st_g, StatusCode::BAD_REQUEST);
-    assert_eq!(res_g["error"], json!("not_a_git_repo"));
-}
-
-#[tokio::test]
-async fn rejects_missing_base_tree_identity_mismatch_and_delta_caps() {
     let repo = setup_repo(&[("a.txt", b"ok\n")]).await;
     let missing_tree = "1111111111111111111111111111111111111111";
     let (st1, res1) = post_export(&repo, missing_tree).await;

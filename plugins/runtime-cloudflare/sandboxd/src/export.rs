@@ -253,7 +253,7 @@ fn read_bounded(mut file: std::fs::File, limit: usize) -> ExportResult<Vec<u8>> 
 }
 
 #[cfg(unix)]
-pub(crate) fn path_to_cstring(raw: &str) -> ExportResult<CString> {
+fn path_to_cstring(raw: &str) -> ExportResult<CString> {
     CString::new(raw).map_err(|_| {
         export_err(
             StatusCode::BAD_REQUEST,
@@ -289,7 +289,7 @@ fn map_open_errno(err: std::io::Error) -> (StatusCode, Json<ExportErrorRes>) {
 }
 
 #[cfg(unix)]
-pub(crate) fn open_root_dir(root: &Path) -> ExportResult<std::os::fd::OwnedFd> {
+fn open_root_dir(root: &Path) -> ExportResult<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
     let cpath = CString::new(root.as_os_str().as_bytes()).map_err(|_| {
@@ -320,7 +320,7 @@ pub(crate) fn open_root_dir(root: &Path) -> ExportResult<std::os::fd::OwnedFd> {
 }
 
 #[cfg(unix)]
-pub(crate) fn open_subdir_nofollow(
+fn open_subdir_nofollow(
     dir_fd: &std::os::fd::OwnedFd,
     segment: &str,
 ) -> ExportResult<std::os::fd::OwnedFd> {

@@ -1,14 +1,14 @@
-use std::collections::BTreeSet;
+use std::fmt;
+use std::marker::PhantomData;
+use std::time::Duration;
 
 use base64::Engine as _;
-use nacho_contracts::http::{HttpRequest, HttpResponse};
-use nacho_contracts::services;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
-use crate::api::{CloudflareConfig, auth_headers};
+use crate::api::CloudflareConfig;
 use crate::compute_proxy;
-use crate::host::{Host, call_json};
 use crate::stream_exec::{
     StreamExecError, parse_export_http_error, validate_rel_path, validate_session_id,
 };
@@ -16,10 +16,16 @@ use crate::stream_exec::{
 pub const MAX_ENTRIES: usize = 200;
 pub const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 pub const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_WIRE_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_ERROR_RESPONSE_BYTES: usize = 64 * 1024;
 pub const MAX_PATH_BYTES: usize = 4096;
 pub const MAX_SUBJECTS: usize = 64;
 pub const MAX_SUBJECT_BYTES: usize = 256;
 pub const MAX_TOTAL_SUBJECTS_BYTES: usize = 16 * 1024;
+
+const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+const ENTRIES_LIMIT_SENTINEL: &str = "nacho_entries_limit_exceeded";
+const SUBJECTS_LIMIT_SENTINEL: &str = "nacho_subjects_limit_exceeded";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportChangesReq {
@@ -86,6 +92,122 @@ struct EffectiveCaps {
     max_total_bytes: usize,
 }
 
+struct BoundedVecSeed<T> {
+    max_len: usize,
+    sentinel: &'static str,
+    _marker: PhantomData<T>,
+}
+
+impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for BoundedVecSeed<T> {
+    type Value = Vec<T>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_seq(BoundedVecVisitor {
+            max_len: self.max_len,
+            sentinel: self.sentinel,
+            _marker: PhantomData,
+        })
+    }
+}
+
+struct BoundedVecVisitor<T> {
+    max_len: usize,
+    sentinel: &'static str,
+    _marker: PhantomData<T>,
+}
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedVecVisitor<T> {
+    type Value = Vec<T>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a sequence of at most {} items", self.max_len)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while let Some(item) = seq.next_element::<T>()? {
+            if out.len() >= self.max_len {
+                return Err(de::Error::custom(self.sentinel));
+            }
+            out.push(item);
+        }
+        Ok(out)
+    }
+}
+
+struct BoundedExportChangesSeed {
+    max_entries: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedExportChangesSeed {
+    type Value = ExportChangesRes;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(BoundedExportChangesVisitor {
+            max_entries: self.max_entries,
+        })
+    }
+}
+
+struct BoundedExportChangesVisitor {
+    max_entries: usize,
+}
+
+impl<'de> Visitor<'de> for BoundedExportChangesVisitor {
+    type Value = ExportChangesRes;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ExportChangesRes JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut generation = None;
+        let mut workspace_id = None;
+        let mut base_tree_sha = None;
+        let mut snapshot_tree_sha = None;
+        let mut head_sha = None;
+        let mut commit_subjects = Vec::new();
+        let mut entries = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "generation" => generation = Some(map.next_value()?),
+                "workspace_id" => workspace_id = Some(map.next_value()?),
+                "base_tree_sha" => base_tree_sha = Some(map.next_value()?),
+                "snapshot_tree_sha" => snapshot_tree_sha = Some(map.next_value()?),
+                "head_sha" => head_sha = map.next_value()?,
+                "commit_subjects" => {
+                    commit_subjects = map.next_value_seed(BoundedVecSeed::<String> {
+                        max_len: MAX_SUBJECTS,
+                        sentinel: SUBJECTS_LIMIT_SENTINEL,
+                        _marker: PhantomData,
+                    })?;
+                }
+                "entries" => {
+                    entries = Some(map.next_value_seed(BoundedVecSeed::<ExportChangeEntry> {
+                        max_len: self.max_entries,
+                        sentinel: ENTRIES_LIMIT_SENTINEL,
+                        _marker: PhantomData,
+                    })?);
+                }
+                _ => {
+                    let _ = map.next_value::<de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(ExportChangesRes {
+            generation: generation.ok_or_else(|| de::Error::missing_field("generation"))?,
+            workspace_id: workspace_id.ok_or_else(|| de::Error::missing_field("workspace_id"))?,
+            base_tree_sha: base_tree_sha
+                .ok_or_else(|| de::Error::missing_field("base_tree_sha"))?,
+            snapshot_tree_sha: snapshot_tree_sha
+                .ok_or_else(|| de::Error::missing_field("snapshot_tree_sha"))?,
+            head_sha,
+            commit_subjects,
+            entries: entries.ok_or_else(|| de::Error::missing_field("entries"))?,
+        })
+    }
+}
+
 fn validate_oid(raw: &str, field: &str) -> Result<String, StreamExecError> {
     let trimmed = raw.trim();
     if trimmed.len() != 40 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -108,15 +230,17 @@ fn validate_identity<'a>(
     expected_gen: &'a str,
     expected_ws: &'a str,
 ) -> Result<(&'a str, &'a str), StreamExecError> {
-    let gen_id = expected_gen.trim();
-    let ws_id = expected_ws.trim();
-    if gen_id.is_empty() || ws_id.is_empty() {
+    if expected_gen.is_empty()
+        || expected_gen.trim() != expected_gen
+        || expected_ws.is_empty()
+        || expected_ws.trim() != expected_ws
+    {
         return Err(StreamExecError::new(
             "invalid_input",
-            "expected_generation and expected_workspace_id are required",
+            "expected_generation and expected_workspace_id must be non-empty exact strings",
         ));
     }
-    Ok((gen_id, ws_id))
+    Ok((expected_gen, expected_ws))
 }
 
 fn validate_entry_path(path: &str) -> Result<(), StreamExecError> {
@@ -138,8 +262,7 @@ fn validate_entry_path(path: &str) -> Result<(), StreamExecError> {
     Ok(())
 }
 
-pub(crate) async fn export_changes_via_host<H: Host>(
-    host: &H,
+pub(crate) async fn export_changes_direct(
     config: &CloudflareConfig,
     req: &ExportChangesReq,
 ) -> Result<ExportChangesRes, StreamExecError> {
@@ -172,11 +295,37 @@ pub(crate) async fn export_changes_via_host<H: Host>(
         &caps,
     );
     let url = compute_proxy::compute_endpoint(config, &req.session_id, "changes/export");
-    let resp = post_json(host, config, &url, body).await?;
-    let parsed: ExportChangesRes = serde_json::from_str(&resp.body)
-        .map_err(|err| StreamExecError::new("cloudflare_decode", err.to_string()))?;
+    let raw = post_json_streaming(config, &url, body, MAX_WIRE_RESPONSE_BYTES).await?;
+    let parsed = parse_export_changes_bounded(&raw, caps.max_entries)?;
     validate_export_changes_response(&parsed, expected_gen, expected_ws, &base_tree_sha, &caps)?;
     Ok(parsed)
+}
+
+fn parse_export_changes_bounded(
+    raw: &[u8],
+    max_entries: usize,
+) -> Result<ExportChangesRes, StreamExecError> {
+    let mut de = serde_json::Deserializer::from_slice(raw);
+    let res = BoundedExportChangesSeed { max_entries }
+        .deserialize(&mut de)
+        .map_err(map_bounded_decode_error)?;
+    de.end()
+        .map_err(|err| StreamExecError::new("cloudflare_decode", err.to_string()))?;
+    Ok(res)
+}
+
+fn map_bounded_decode_error(err: serde_json::Error) -> StreamExecError {
+    let msg = err.to_string();
+    if msg.contains(ENTRIES_LIMIT_SENTINEL) {
+        StreamExecError::new(
+            "payload_too_large",
+            "exported entry count exceeds max_entries limit",
+        )
+    } else if msg.contains(SUBJECTS_LIMIT_SENTINEL) {
+        StreamExecError::new("cloudflare_decode", "commit_subjects count exceeds maximum")
+    } else {
+        StreamExecError::new("cloudflare_decode", msg)
+    }
 }
 
 fn build_export_body(
@@ -220,8 +369,7 @@ fn build_export_body(
     Value::Object(map)
 }
 
-pub(crate) async fn mark_published_via_host<H: Host>(
-    host: &H,
+pub(crate) async fn mark_published_direct(
     config: &CloudflareConfig,
     req: &MarkPublishedReq,
 ) -> Result<MarkPublishedRes, StreamExecError> {
@@ -249,32 +397,86 @@ pub(crate) async fn mark_published_via_host<H: Host>(
         Value::String(expected_ws.to_owned()),
     );
     let url = compute_proxy::compute_endpoint(config, &req.session_id, "changes/published");
-    let resp = post_json(host, config, &url, Value::Object(map)).await?;
-    let parsed: MarkPublishedRes = serde_json::from_str(&resp.body)
+    let raw = post_json_streaming(config, &url, Value::Object(map), MAX_ERROR_RESPONSE_BYTES).await?;
+    let parsed: MarkPublishedRes = serde_json::from_slice(&raw)
         .map_err(|err| StreamExecError::new("cloudflare_decode", err.to_string()))?;
     validate_mark_published_response(&parsed, expected_gen, expected_ws, &snapshot_tree_sha)?;
     Ok(parsed)
 }
 
-async fn post_json<H: Host>(
-    host: &H,
+async fn post_json_streaming(
     config: &CloudflareConfig,
     url: &str,
     body: Value,
-) -> Result<HttpResponse, StreamExecError> {
-    let mut headers = auth_headers(config);
-    headers.insert("content-type".to_owned(), "application/json".to_owned());
-    let http_req = HttpRequest {
-        method: "POST".to_owned(),
-        url: url.to_owned(),
-        headers,
-        body: Some(body.to_string()),
-    };
-    let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
-    if resp.status >= 400 {
-        return Err(parse_export_http_error(url, resp.status, &resp.body));
+    max_ok_bytes: usize,
+) -> Result<Vec<u8>, StreamExecError> {
+    let client = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .build()
+        .map_err(|err| StreamExecError::new("cloudflare_http", err.to_string()))?;
+    let mut req = client
+        .post(url)
+        .header("content-type", "application/json")
+        .body(body.to_string());
+    if let Some(token) = config.api_token.as_deref().filter(|t| !t.trim().is_empty()) {
+        req = req.bearer_auth(token);
     }
-    Ok(resp)
+    let resp = req
+        .send()
+        .await
+        .map_err(|err| StreamExecError::new("cloudflare_http", err.to_string()))?;
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        let err_bytes = read_error_bounded(resp, MAX_ERROR_RESPONSE_BYTES).await;
+        let err_text = String::from_utf8_lossy(&err_bytes);
+        return Err(parse_export_http_error(url, status, &err_text));
+    }
+    read_response_bounded(resp, max_ok_bytes).await
+}
+
+async fn read_response_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, StreamExecError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(StreamExecError::new(
+            "payload_too_large",
+            "response content-length exceeds maximum wire limit",
+        ));
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| StreamExecError::new("cloudflare_http", err.to_string()))?
+    {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(StreamExecError::new(
+                "payload_too_large",
+                "response body exceeds maximum wire limit",
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn read_error_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    out
 }
 
 fn validate_export_changes_response(
@@ -284,13 +486,13 @@ fn validate_export_changes_response(
     base_tree_sha: &str,
     caps: &EffectiveCaps,
 ) -> Result<(), StreamExecError> {
-    if parsed.generation.trim() != expected_gen {
+    if parsed.generation != expected_gen {
         return Err(StreamExecError::new(
             "sandbox_generation_changed",
             "changeset generation does not match expected generation",
         ));
     }
-    if parsed.workspace_id.trim() != expected_ws {
+    if parsed.workspace_id != expected_ws {
         return Err(StreamExecError::new(
             "workspace_mismatch",
             "changeset workspace_id does not match expected workspace_id",
@@ -306,6 +508,14 @@ fn validate_export_changes_response(
         return Err(StreamExecError::new(
             "cloudflare_decode",
             "response snapshot_tree_sha must be a 40-character lowercase hex OID",
+        ));
+    }
+    if let Some(ref head) = parsed.head_sha
+        && !is_lower_hex_oid(head)
+    {
+        return Err(StreamExecError::new(
+            "cloudflare_decode",
+            "response head_sha must be a 40-character lowercase hex OID",
         ));
     }
     if parsed.entries.is_empty() != (parsed.snapshot_tree_sha == parsed.base_tree_sha) {
@@ -356,34 +566,31 @@ fn validate_entries(
             "exported entry count exceeds max_entries limit",
         ));
     }
-    let mut seen = BTreeSet::new();
+    let mut prev_path: Option<&str> = None;
     let mut total_bytes = 0_usize;
     for entry in entries {
-        match entry {
-            ExportChangeEntry::Delete { path } => {
-                validate_entry_path(path)?;
-                if !seen.insert(path.as_str()) {
-                    return Err(StreamExecError::new(
-                        "cloudflare_decode",
-                        "duplicate entry path in changeset response",
-                    ));
-                }
-            }
-            ExportChangeEntry::File {
-                path,
-                mode,
-                bytes_base64,
-                size_bytes,
-            } => {
-                validate_entry_path(path)?;
-                if !seen.insert(path.as_str()) {
-                    return Err(StreamExecError::new(
-                        "cloudflare_decode",
-                        "duplicate entry path in changeset response",
-                    ));
-                }
-                validate_file_entry(mode, bytes_base64, *size_bytes, caps, &mut total_bytes)?;
-            }
+        let path = match entry {
+            ExportChangeEntry::Delete { path } => path.as_str(),
+            ExportChangeEntry::File { path, .. } => path.as_str(),
+        };
+        validate_entry_path(path)?;
+        if let Some(prev) = prev_path
+            && path <= prev
+        {
+            return Err(StreamExecError::new(
+                "cloudflare_decode",
+                "exported entry paths must be strictly sorted and unique",
+            ));
+        }
+        prev_path = Some(path);
+        if let ExportChangeEntry::File {
+            mode,
+            bytes_base64,
+            size_bytes,
+            ..
+        } = entry
+        {
+            validate_file_entry(mode, bytes_base64, *size_bytes, caps, &mut total_bytes)?;
         }
     }
     Ok(())
@@ -442,13 +649,13 @@ fn validate_mark_published_response(
     expected_ws: &str,
     snapshot_tree_sha: &str,
 ) -> Result<(), StreamExecError> {
-    if parsed.generation.trim() != expected_gen {
+    if parsed.generation != expected_gen {
         return Err(StreamExecError::new(
             "sandbox_generation_changed",
             "published response generation does not match expected generation",
         ));
     }
-    if parsed.workspace_id.trim() != expected_ws {
+    if parsed.workspace_id != expected_ws {
         return Err(StreamExecError::new(
             "workspace_mismatch",
             "published response workspace_id does not match expected workspace_id",
