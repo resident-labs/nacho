@@ -58,6 +58,10 @@ async fn dispatch_turns<H: Host>(
 }
 
 async fn register<H: Host>(host: &H, request: RegisterRuntimeReq) -> Result<Value, HostError> {
+    if !host.runtime_allowed(&request.target.id) {
+        host.note_refused_runtime(&request.target.id);
+        return Ok(json!({ "registered": false }));
+    }
     let mut targets = load_targets(host).await?;
     targets.insert(request.target.id.clone(), request.target);
     store::put(host, NAMESPACE, TARGETS_KEY, &targets).await?;
@@ -329,12 +333,15 @@ async fn snapshot<H: Host>(host: &H) -> Result<(Vec<RuntimeTarget>, String), Hos
 
 async fn filtered_targets<H: Host>(host: &H) -> Result<BTreeMap<String, RuntimeTarget>, HostError> {
     let targets = load_targets(host).await?;
-    let Some(active) = active_plugins(host).await else {
-        return Ok(targets);
-    };
+    let active = active_plugins(host).await;
     Ok(targets
         .into_iter()
-        .filter(|(_, target)| active.contains(&target.plugin_id))
+        .filter(|(_, target)| {
+            host.runtime_allowed(&target.id)
+                && active
+                    .as_ref()
+                    .is_none_or(|plugins| plugins.contains(&target.plugin_id))
+        })
         .collect())
 }
 
