@@ -66,6 +66,7 @@ async fn invoke_tool(
         session_id: session_id.to_owned(),
         tool_name: tool_name.to_owned(),
         arguments,
+        parent_call_id: None,
     };
     call_json(
         kernel,
@@ -419,6 +420,7 @@ async fn verify_unbound_tools_fail_closed(
         "list_defs",
         &serde_json::to_value(ListToolsReq {
             session_id: Some(session_id.to_owned()),
+            parent_call_id: None,
         })?,
     )
     .await?;

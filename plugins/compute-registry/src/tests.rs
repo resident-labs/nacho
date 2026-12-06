@@ -598,6 +598,7 @@ fn invoke_tool_dispatches_only_to_persisted_pin_service() {
             session_id: "s1".to_owned(),
             tool_name: "run_command".to_owned(),
             arguments: json!({ "command": "echo hi" }),
+            parent_call_id: None,
         },
         min_tier: Some(ComputeTier::Container),
         required_capabilities: vec![ComputeCapability::Shell],

@@ -176,6 +176,7 @@ mod tests {
             session_id: "s1".to_owned(),
             tool_name: "edit_file".to_owned(),
             arguments: json!({ "path": "app.rs", "old_text": "", "new_text": "x" }),
+            parent_call_id: None,
         };
         let err = run(invoke_tool(&ctx, &req)).unwrap_err();
         assert!(matches!(err, KernelError::Plugin { ref code, .. } if code == "invalid_arguments"));

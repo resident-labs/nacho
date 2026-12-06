@@ -345,6 +345,7 @@ fn stream_session(checkpoint: &LoopCheckpoint) -> Option<String> {
 async fn tool_definitions<H: Host>(host: &H, session_id: &str) -> Vec<ToolDef> {
     let request = ListToolsReq {
         session_id: Some(session_id.to_owned()),
+        parent_call_id: None,
     };
     call_json::<_, _, ListToolsRes>(host, services::TOOLS, "list_defs", &request)
         .await
@@ -545,6 +546,7 @@ async fn execute_call<H: Host>(
 async fn tools_expose<H: Host>(host: &H, session_id: &str, name: &str) -> bool {
     let request = ListToolsReq {
         session_id: Some(session_id.to_owned()),
+        parent_call_id: None,
     };
     call_json::<_, _, ListToolsRes>(host, services::TOOLS, "list_defs", &request)
         .await
@@ -561,6 +563,7 @@ async fn invoke_tool<H: Host>(
         session_id: checkpoint.session_id.clone(),
         tool_name: call.name.clone(),
         arguments: call.arguments.clone(),
+        parent_call_id: None,
     };
     let response: InvokeToolRes = call_json(host, services::TOOLS, "invoke", &request).await?;
     serde_json::to_value(&response)

@@ -42,6 +42,7 @@ async fn invoke_tool(
             session_id: session_id.to_owned(),
             tool_name: tool_name.to_owned(),
             arguments: args,
+            parent_call_id: None,
         })
         .unwrap(),
     )

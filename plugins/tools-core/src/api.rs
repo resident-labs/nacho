@@ -47,6 +47,19 @@ fn decode_list_req(input: Value) -> Result<ListToolsReq, HostError> {
 }
 
 async fn list_defs<H: Host>(host: &H, request: ListToolsReq) -> Result<Value, HostError> {
+    let is_nested = execute::normalized_parent_call_id(request.parent_call_id.as_deref()).is_some();
+    if is_nested
+        && request
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        return Err(HostError::new(
+            "invalid_argument",
+            "session_id is required for nested list_defs",
+        ));
+    }
     let capabilities = available_capabilities(host, request.session_id.as_deref()).await;
     let mut tools = builtin::definitions();
     tools.retain(|tool| {
@@ -64,7 +77,9 @@ async fn list_defs<H: Host>(host: &H, request: ListToolsReq) -> Result<Value, Ho
             tools.push(stored.def);
         }
     }
-    if let Some(session_id) = request.session_id.as_deref() {
+    if is_nested {
+        tools.retain(|tool| tool.name != "code_exec");
+    } else if let Some(session_id) = request.session_id.as_deref() {
         let mode = store::session_tool_mode(host, session_id).await;
         if mode != ToolMode::All {
             tools.retain(|tool| mode.allows_tool(&tool.name));
