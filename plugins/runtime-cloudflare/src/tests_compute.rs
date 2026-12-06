@@ -563,3 +563,51 @@ fn credential_bearing_remote_url_is_omitted_from_compute_hydration() {
         "sentinel-query-secret",
     );
 }
+
+#[test]
+fn unpin_compute_proxies_to_do_compute_endpoint_and_propagates_errors() {
+    let unconfigured = FakeHost::default();
+    let err = dispatch_compute(
+        &unconfigured,
+        crate::manifest::SERVICE,
+        "unpin_compute",
+        json!({ "session_id": "s-unpin" }),
+    )
+    .expect_err("unconfigured");
+    assert_eq!(err.code, "cloudflare_unconfigured");
+
+    let host = with_http(Value::Null);
+    let res = dispatch_compute(
+        &host,
+        crate::manifest::SERVICE,
+        "unpin_compute",
+        json!({ "session_id": "s-unpin" }),
+    )
+    .expect("unpin ok");
+    assert_eq!(res, Value::Null);
+    let reqs = host.http_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0]["url"].as_str(),
+        Some(format!("{}/compute/sessions/s-unpin/unpin_session", worker_url()).as_str())
+    );
+
+    let fail_host = with_config();
+    fail_host
+        .http_responses
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(json!({
+            "status": 502,
+            "headers": {},
+            "body": json!({ "code": "clear_failed", "error": "r2 delete failed" }).to_string(),
+        }));
+    let err = dispatch_compute(
+        &fail_host,
+        crate::manifest::SERVICE,
+        "unpin_compute",
+        json!({ "session_id": "s-unpin" }),
+    )
+    .expect_err("unpin fail");
+    assert_eq!(err.code, "clear_failed");
+}

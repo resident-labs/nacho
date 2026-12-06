@@ -7,8 +7,9 @@ use nacho_contracts::compute::{
 };
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::runtime::{
-    RegisterRuntimeReq, RuntimeAuthPrompt, RuntimeDeployPlan, RuntimeDeploymentInventory,
-    RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, UnregisterRuntimeReq,
+    METHOD_UNPIN_COMPUTE, RegisterRuntimeReq, RuntimeAuthPrompt, RuntimeDeployPlan,
+    RuntimeDeploymentInventory, RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq,
+    UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{AppendEventReq, GetEventsReq, GetEventsRes};
@@ -142,6 +143,7 @@ async fn dispatch_runtime<H: Host>(
         "pull_changes" => pull_changes(host, decode(input)?).await,
         "remote_git_status" => remote_git_status(host, decode(input)?).await,
         "remote_git_diff" => remote_git_diff(host, decode(input)?).await,
+        METHOD_UNPIN_COMPUTE => unpin_compute(host, decode(input)?).await,
         _ => Err(unknown(SERVICE, method)),
     }
 }
@@ -170,6 +172,13 @@ async fn get_session_compute<H: Host>(
 ) -> Result<Value, HostError> {
     post_do_compute::<_, _, SessionComputeRes>(host, &req.session_id, "get_session_compute", &req)
         .await
+}
+
+async fn unpin_compute<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
+    let config = load_config(host).await?;
+    let url = compute_proxy::compute_endpoint(&config, &req.session_id, "unpin_session");
+    let payload = encode(&req)?;
+    compute_proxy::post_compute_json(host, &config, &url, &payload).await
 }
 
 async fn compute_status<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {

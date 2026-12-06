@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
+pub const METHOD_UNPIN_COMPUTE: &str = "unpin_compute";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeReadiness {

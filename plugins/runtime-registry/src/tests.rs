@@ -20,6 +20,7 @@ use crate::native::RuntimeRegistryNativePlugin;
 
 mod lifecycle;
 mod switch_guard;
+mod unpin_compute;
 
 #[derive(Default)]
 struct FakeHost {
@@ -54,6 +55,17 @@ impl FakeHost {
             }
             ("service.runtime.remote" | "service.runtime.cloudflare", "get_session_compute") => {
                 self.remote_session_compute(service, input)
+            }
+            ("service.runtime.local" | "service.runtime.remote" | "service.runtime.cloudflare", "unpin_compute") => {
+                if let Some(error) = self
+                    .compute_error
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone()
+                {
+                    return Err(error);
+                }
+                Ok(Value::Null)
             }
             ("service.runtime.local" | "service.runtime.remote", "steer") => {
                 Ok(json!({ "queued": 1 }))

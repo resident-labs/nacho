@@ -693,6 +693,12 @@ impl NachoSessionDo {
         }
     }
 
+    async fn compute_unpin_session(&self, session_id: &str) -> Result<Response, KernelError> {
+        let kernel = self.compute_kernel().await?;
+        let out = crate::compute_ops::unpin_session(&kernel, session_id).await?;
+        payload_response(out)
+    }
+
     async fn dispatch_compute(
         &self,
         session_id: &str,
@@ -713,6 +719,7 @@ impl NachoSessionDo {
             match (req.method().as_ref(), tail) {
                 ("GET", "exec/ws") => return self.compute_exec_ws(session_id, req).await,
                 ("POST", "export") => return self.compute_export_file(session_id, req).await,
+                ("POST", "unpin_session") => return self.compute_unpin_session(session_id).await,
                 _ => {}
             }
             if tail.contains('/') {

@@ -1,11 +1,20 @@
-use nacho_contracts::compute::ComputeState;
+use nacho_contracts::compute::{ComputeState, UnpinSessionReq};
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_contracts::workspace::{DeleteFileReq, SnapshotReq, SnapshotRes};
-use nacho_kernel::{Context, KernelError, Payload};
+use nacho_kernel::{Context, Kernel, KernelError, Payload};
 
 pub fn should_reset_container(state: ComputeState) -> bool {
     matches!(state, ComputeState::Awake | ComputeState::Waking)
+}
+
+pub async fn unpin_session(kernel: &Kernel, session_id: &str) -> Result<Payload, KernelError> {
+    let req = UnpinSessionReq {
+        session_id: session_id.to_owned(),
+    };
+    kernel
+        .call_service(services::COMPUTE, "unpin_session", Payload::json(&req)?)
+        .await
 }
 
 pub async fn invoke_tool(
@@ -202,5 +211,201 @@ mod tests {
         *ws.fail_delete.lock().unwrap() = true;
         let err = run(clear_session_vfs(&ctx, "s1")).unwrap_err();
         assert!(matches!(err, KernelError::Plugin { ref code, .. } if code == "delete_failed"));
+    }
+
+    #[derive(Default)]
+    struct FakeStorage {
+        kv: Mutex<BTreeMap<(String, String), Value>>,
+    }
+
+    impl PluginInstance for FakeStorage {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: "test.storage".to_owned(),
+                version: "0.1.0".to_owned(),
+                provides: vec![services::STORAGE.to_owned()],
+                requires: Vec::new(),
+            }
+        }
+
+        fn mount<'a>(
+            &'a self,
+            ctx: Context,
+            _config: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                let _ = ctx.provide_service(services::STORAGE)?;
+                Ok(())
+            })
+        }
+
+        fn invoke_service<'a>(
+            &'a self,
+            _service: &'a str,
+            method: &'a str,
+            input: Payload,
+        ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+            Box::pin(async move {
+                let val: Value = input.parse_json()?;
+                match method {
+                    "kv_get" => {
+                        let ns = val["namespace"].as_str().unwrap_or_default().to_owned();
+                        let key = val["key"].as_str().unwrap_or_default().to_owned();
+                        let found = self.kv.lock().unwrap().get(&(ns, key)).cloned();
+                        Payload::json(&json!({ "value": found }))
+                    }
+                    "kv_put" => {
+                        let ns = val["namespace"].as_str().unwrap_or_default().to_owned();
+                        let key = val["key"].as_str().unwrap_or_default().to_owned();
+                        self.kv.lock().unwrap().insert((ns, key), val["value"].clone());
+                        Payload::json(&Value::Null)
+                    }
+                    "kv_delete" => {
+                        let ns = val["namespace"].as_str().unwrap_or_default().to_owned();
+                        let key = val["key"].as_str().unwrap_or_default().to_owned();
+                        self.kv.lock().unwrap().remove(&(ns, key));
+                        Payload::json(&Value::Null)
+                    }
+                    "kv_list" => {
+                        let ns = val["namespace"].as_str().unwrap_or_default();
+                        let prefix = val["prefix"].as_str().unwrap_or_default();
+                        let entries: Vec<Value> = self
+                            .kv
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|((n, k), _)| n == ns && k.starts_with(prefix))
+                            .map(|((_, k), v)| json!({ "key": k, "value": v }))
+                            .collect();
+                        Payload::json(&json!({ "entries": entries }))
+                    }
+                    other => Err(KernelError::plugin("unknown_method", other)),
+                }
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeCfProvider {
+        fail_clear: Mutex<bool>,
+        clear_calls: Mutex<Vec<String>>,
+    }
+
+    impl PluginInstance for FakeCfProvider {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: "test.cf.provider".to_owned(),
+                version: "0.1.0".to_owned(),
+                provides: vec!["service.compute.cloudflare".to_owned()],
+                requires: vec![services::COMPUTE.to_owned()],
+            }
+        }
+
+        fn mount<'a>(
+            &'a self,
+            ctx: Context,
+            _config: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                let _ = ctx.provide_service("service.compute.cloudflare")?;
+                let reg = json!({
+                    "provider": {
+                        "id": "cloudflare",
+                        "plugin_id": "test.cf.provider",
+                        "service": "service.compute.cloudflare",
+                        "label": "CF",
+                        "description": "CF",
+                        "tier": "container",
+                        "priority": 60,
+                        "admission": "open",
+                        "capabilities": ["workspace_files", "shell"]
+                    }
+                });
+                let _ = ctx
+                    .call_service(services::COMPUTE, "register", Payload::json(&reg)?)
+                    .await?;
+                Ok(())
+            })
+        }
+
+        fn invoke_service<'a>(
+            &'a self,
+            _service: &'a str,
+            method: &'a str,
+            input: Payload,
+        ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+            Box::pin(async move {
+                let val: Value = input.parse_json()?;
+                let sid = val["session_id"].as_str().unwrap_or_default().to_owned();
+                match method {
+                    "capacity" => Payload::json(&json!({
+                        "admission": "open",
+                        "available_slots": null,
+                        "active_sessions": 0
+                    })),
+                    "ensure" => Payload::json(&json!({
+                        "session_id": sid,
+                        "provider_id": "cloudflare",
+                        "service": "service.compute.cloudflare",
+                        "tier": "container",
+                        "generation": "gen-1",
+                        "capabilities": ["workspace_files", "shell"]
+                    })),
+                    "clear" => {
+                        self.clear_calls.lock().unwrap().push(sid);
+                        if *self.fail_clear.lock().unwrap() {
+                            return Err(KernelError::plugin("clear_failed", "r2 error"));
+                        }
+                        Payload::json(&Value::Null)
+                    }
+                    other => Err(KernelError::plugin("unknown_method", other)),
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn unpin_session_clears_pin_on_success_and_retains_pin_on_provider_clear_failure() {
+        let kernel = Kernel::new();
+        let storage = Arc::new(FakeStorage::default());
+        let registry = Arc::new(nacho_compute_registry::ComputeRegistryNativePlugin::new());
+        let provider = Arc::new(FakeCfProvider::default());
+        run(kernel.register_plugin(storage, Payload::empty())).unwrap();
+        run(kernel.register_plugin(registry, Payload::empty())).unwrap();
+        run(kernel.register_plugin(provider.clone(), Payload::empty())).unwrap();
+
+        let ensure_req = json!({ "session_id": "s-do", "required_capabilities": ["shell"] });
+        let _ = run(kernel.call_service(
+            services::COMPUTE,
+            "ensure",
+            Payload::json(&ensure_req).unwrap(),
+        ))
+        .unwrap();
+
+        *provider.fail_clear.lock().unwrap() = true;
+        let err = run(unpin_session(&kernel, "s-do")).unwrap_err();
+        assert!(matches!(err, KernelError::Plugin { ref code, .. } if code == "clear_failed"));
+        let still_pinned: Value = run(kernel.call_service(
+            services::COMPUTE,
+            "get_session_compute",
+            Payload::json(&json!({ "session_id": "s-do" })).unwrap(),
+        ))
+        .unwrap()
+        .parse_json()
+        .unwrap();
+        assert_eq!(still_pinned["pin"]["provider_id"], json!("cloudflare"));
+
+        *provider.fail_clear.lock().unwrap() = false;
+        let _ = run(unpin_session(&kernel, "s-do")).unwrap();
+        let after_unpin: Value = run(kernel.call_service(
+            services::COMPUTE,
+            "get_session_compute",
+            Payload::json(&json!({ "session_id": "s-do" })).unwrap(),
+        ))
+        .unwrap()
+        .parse_json()
+        .unwrap();
+        assert!(after_unpin["pin"].is_null());
+        assert_eq!(provider.clear_calls.lock().unwrap().len(), 2);
     }
 }

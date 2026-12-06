@@ -1,5 +1,7 @@
+use nacho_contracts::compute::{ComputeSessionReq, UnpinSessionReq};
 use nacho_contracts::runtime::{
-    RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget, UnregisterRuntimeReq,
+    METHOD_UNPIN_COMPUTE, RegisterRuntimeReq, RuntimeReadiness, RuntimeTarget,
+    UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use serde_json::Value;
@@ -36,8 +38,19 @@ pub(crate) async fn dispatch<H: Host>(
         "steer" => forward(host, "steer", input).await,
         "cancel_turn" => forward(host, "cancel_turn", input).await,
         "turn_status" => forward(host, "turn_status", input).await,
+        METHOD_UNPIN_COMPUTE => unpin_compute(host, input).await,
         _ => Err(unknown(service, method)),
     }
+}
+
+async fn unpin_compute<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let request: ComputeSessionReq = serde_json::from_value(input)
+        .map_err(|error| HostError::new("decode", error.to_string()))?;
+    let unpin = UnpinSessionReq {
+        session_id: request.session_id,
+    };
+    call_void(host, services::COMPUTE, "unpin_session", &unpin).await?;
+    Ok(Value::Null)
 }
 
 async fn forward<H: Host>(host: &H, method: &str, input: Value) -> Result<Value, HostError> {
