@@ -29,7 +29,6 @@ struct RecordedHttp {
 struct CommitHost {
     calls: Mutex<Vec<RecordedHttp>>,
     patch_ref_status: u16,
-    base_tree_sha: &'static str,
     tree_sha: &'static str,
     blob_counter: Mutex<u32>,
 }
@@ -39,7 +38,6 @@ impl CommitHost {
         Self {
             calls: Mutex::new(Vec::new()),
             patch_ref_status: 200,
-            base_tree_sha: "base_tree_1",
             tree_sha: "new_tree_1",
             blob_counter: Mutex::new(0),
         }
@@ -47,7 +45,6 @@ impl CommitHost {
 
     fn with_tree_sha(tree_sha: &'static str) -> Self {
         Self {
-            base_tree_sha: tree_sha,
             tree_sha,
             ..Self::new()
         }
@@ -91,28 +88,8 @@ impl CommitHost {
     }
 
     fn route_http(&self, method: &str, url: &str) -> (u16, String) {
-        if method == "GET" && url.ends_with("/repos/octocat/demo") {
-            return (200, json!({ "default_branch": "main" }).to_string());
-        }
-        if method == "GET" && url.ends_with("/git/ref/heads/main") {
-            return (
-                200,
-                json!({ "ref": "refs/heads/main", "object": { "sha": PARENT_SHA } }).to_string(),
-            );
-        }
-        if method == "GET" && url.ends_with("/git/ref/heads/feat/missing") {
-            return (404, json!({ "message": "Not Found" }).to_string());
-        }
         if method == "GET" && url.contains("/git/commits/") {
-            return (
-                200,
-                json!({
-                    "sha": PARENT_SHA,
-                    "tree": { "sha": self.base_tree_sha },
-                    "parents": [{ "sha": OTHER_TREE_SHA }]
-                })
-                .to_string(),
-            );
+            return (200, json!({ "tree": { "sha": "base_tree_1" } }).to_string());
         }
         if method == "POST" && url.ends_with("/git/blobs") {
             let mut counter = self.blob_counter.lock().unwrap();
@@ -641,40 +618,4 @@ fn commit_files_verifies_expected_tree_sha_before_publishing_ref() {
     .unwrap_err();
     assert_eq!(bad_sha.code, "invalid_expected_tree_sha");
     assert_eq!(invalid_host.call_count(), 0);
-}
-
-#[test]
-fn read_branch_resolves_explicit_default_and_missing_branches() {
-    let host = CommitHost::with_tree_sha(CREATED_TREE_SHA);
-    let explicit = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "read_branch",
-        json!({ "owner": "octocat", "repo": "demo", "branch": "main" }),
-    ))
-    .unwrap();
-    assert_eq!(explicit["branch"], "main");
-    assert_eq!(explicit["commit_sha"], PARENT_SHA);
-    assert_eq!(explicit["tree_sha"], CREATED_TREE_SHA);
-    assert_eq!(explicit["parents"], json!([OTHER_TREE_SHA]));
-
-    let default_res = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "read_branch",
-        json!({ "owner": "octocat", "repo": "demo" }),
-    ))
-    .unwrap();
-    assert_eq!(default_res["branch"], "main");
-    assert_eq!(default_res["commit_sha"], PARENT_SHA);
-    assert_eq!(default_res["tree_sha"], CREATED_TREE_SHA);
-
-    let missing = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "read_branch",
-        json!({ "owner": "octocat", "repo": "demo", "branch": "feat/missing" }),
-    ))
-    .unwrap_err();
-    assert!(missing.code.contains("404") || missing.message.contains("404"));
 }

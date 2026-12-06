@@ -138,6 +138,17 @@ pub(crate) async fn request_json<H: Host>(
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value, HostError> {
+    let (url, resp) = request_raw(host, cfg, method, path, body).await?;
+    parse_github_response(&url, &resp)
+}
+
+pub(crate) async fn request_raw<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<(String, HttpResponse), HostError> {
     let base = cfg
         .api_base
         .as_deref()
@@ -171,10 +182,10 @@ pub(crate) async fn request_json<H: Host>(
         body: serialized,
     };
     let resp: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
-    parse_github_response(&url, &resp)
+    Ok((url, resp))
 }
 
-fn parse_github_response(url: &str, resp: &HttpResponse) -> Result<Value, HostError> {
+pub(crate) fn parse_github_response(url: &str, resp: &HttpResponse) -> Result<Value, HostError> {
     if resp.status >= 400 {
         let detail = serde_json::from_str::<Value>(&resp.body)
             .ok()
