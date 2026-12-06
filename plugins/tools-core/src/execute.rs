@@ -39,7 +39,7 @@ pub(crate) async fn dispatch_tool<H: Host>(
     if let Some(result) = run_pre_invoke(host, request).await? {
         return Ok(result);
     }
-    if is_replaced_builtin(host, &request.tool_name).await {
+    if is_replaced_builtin(host, &request.tool_name).await? {
         return external_tool(host, request).await;
     }
     if builtin::is_builtin(&request.tool_name) {
@@ -74,15 +74,16 @@ async fn run_pre_invoke<H: Host>(
     Ok(resolved.result)
 }
 
-async fn is_replaced_builtin<H: Host>(host: &H, tool_name: &str) -> bool {
-    store::disabled_builtins(host)
+async fn is_replaced_builtin<H: Host>(host: &H, tool_name: &str) -> Result<bool, HostError> {
+    if !store::disabled_builtins(host)
         .await
         .iter()
         .any(|name| name == tool_name)
-        && store::list_tools(host)
-            .await
-            .iter()
-            .any(|tool| tool.def.name == tool_name)
+    {
+        return Ok(false);
+    }
+    let enabled = store::load_enabled_registered_tools(host).await?;
+    Ok(enabled.iter().any(|tool| tool.def.name == tool_name))
 }
 
 async fn compute_tool<H: Host>(
@@ -130,14 +131,25 @@ async fn external_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
-    let tools = store::list_tools(host).await;
-    let Some(tool) = tools
+    let hidden = store::load_hidden_plugins(host).await?;
+    let matching: Vec<_> = store::list_tools(host)
+        .await
         .into_iter()
-        .find(|tool| tool.def.name == request.tool_name)
-    else {
+        .filter(|tool| tool.def.name == request.tool_name)
+        .collect();
+    if matching.is_empty() {
         return Err(HostError::new(
             "unknown_tool",
             format!("tool {} is not registered", request.tool_name),
+        ));
+    }
+    let selected = matching
+        .into_iter()
+        .find(|tool| !hidden.contains(&tool.plugin_id));
+    let Some(tool) = selected else {
+        return Err(HostError::new(
+            "tool_disabled",
+            format!("tool '{}' is disabled", request.tool_name),
         ));
     };
     let input = json!({
