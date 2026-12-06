@@ -174,14 +174,10 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
     if let Some(assigned) =
         store::get::<_, String>(host, THREADS_NAMESPACE, &request.session_id).await?
-        && let Ok(target) = resolve_exact_active_target(host, &assigned, "runtime_unavailable").await
+        && !host.runtime_allowed(&assigned)
     {
-        return match forward(host, &target.service, "cancel_turn", &request).await {
-            Err(error) if error.code == "unknown_method" => {
-                forward(host, services::LOOP, "cancel_turn", &request).await
-            }
-            other => other,
-        };
+        let target = resolve_exact_active_target(host, &assigned, "runtime_unavailable").await?;
+        return forward(host, &target.service, "cancel_turn", &request).await;
     }
     forward_turn_call(host, &request.session_id, "cancel_turn", &request).await
 }
