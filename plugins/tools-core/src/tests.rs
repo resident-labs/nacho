@@ -99,6 +99,12 @@ impl FakeHost {
             (services::COMPUTE, "invoke_tool") => self.compute_invoke(input),
             ("service.custom", "invoke_tool") => Ok(external_result()),
             ("service.custom_alt", "invoke_tool") => Ok(alt_external_result()),
+            ("service.custom_run", "invoke_tool") => Ok(json!({
+                "ok": true,
+                "summary": "run ok",
+                "output": "done",
+                "run_id": "run_42"
+            })),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -185,6 +191,7 @@ impl FakeHost {
             deletions: 0,
             backend_used: Some("compute".to_owned()),
             exit_code: None,
+            run_id: None,
         })
     }
 
@@ -598,6 +605,8 @@ fn tool_names(host: &FakeHost) -> Vec<String> {
         .map(|tool| tool.name)
         .collect()
 }
+
+mod run_id;
 
 #[test]
 fn unknown_method_is_rejected() {

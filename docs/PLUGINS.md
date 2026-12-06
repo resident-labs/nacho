@@ -178,7 +178,7 @@ All standard topic names live in `nacho_contracts::topics`:
 
 ### Registering a Custom Agent Tool Plugin
 1. Call `service.tools` → `"register_tool"` with `RegisterToolReq { plugin_id, service, def: ToolDef { name, description, parameters } }` in `mount()`.
-2. Handle `method == "invoke_tool"` on your plugin's service, decoding `InvokeToolReq { session_id, tool_name, arguments }` and returning `InvokeToolRes { ok, summary, output, file_path, additions, deletions, backend_used, exit_code }`.
+2. Handle `method == "invoke_tool"` on your plugin's service, decoding `InvokeToolReq { session_id, tool_name, arguments }` and returning `InvokeToolRes { ok, summary, output, file_path, additions, deletions, backend_used, exit_code, run_id: None }`. `run_id` is the optional opaque ID of a tracked run the tool started and is omitted from JSON when `None`.
 3. Call `service.tools` → `"unregister_plugin"` with `{ "plugin_id": ID }` in `unmount()`.
 
 ### Registering a Slash Command

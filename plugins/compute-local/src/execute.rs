@@ -118,6 +118,7 @@ fn read_result(path: &str, response: LocalFsReadRes) -> InvokeToolRes {
         deletions: 0,
         backend_used: None,
         exit_code: None,
+        run_id: None,
     }
 }
 
@@ -188,6 +189,7 @@ fn write_result(path: &str, bytes: usize, additions: u32, deletions: u32) -> Inv
         deletions,
         backend_used: None,
         exit_code: None,
+        run_id: None,
     }
 }
 
@@ -247,6 +249,7 @@ fn edit_result(path: &str, additions: u32, deletions: u32) -> InvokeToolRes {
         deletions,
         backend_used: None,
         exit_code: None,
+        run_id: None,
     }
 }
 
@@ -308,6 +311,7 @@ async fn list_files_tool<H: Host>(
         deletions: 0,
         backend_used: None,
         exit_code: None,
+        run_id: None,
     })
 }
 
@@ -329,6 +333,7 @@ fn list_result(path: &str, entries: &[LocalFileEntry]) -> InvokeToolRes {
         deletions: 0,
         backend_used: None,
         exit_code: None,
+        run_id: None,
     }
 }
 
@@ -399,6 +404,7 @@ fn search_result(query: &str, hits: &[SearchHit]) -> InvokeToolRes {
         deletions: 0,
         backend_used: None,
         exit_code: None,
+        run_id: None,
     }
 }
 
@@ -459,6 +465,7 @@ fn command_result(response: &ShellRunRes, description: Option<&str>) -> InvokeTo
         deletions: 0,
         backend_used: Some("local".to_owned()),
         exit_code: Some(response.exit_code),
+        run_id: None,
     }
 }
 
@@ -496,6 +503,7 @@ fn code_result(response: &CodeModeRunRes, description: Option<&str>) -> InvokeTo
         deletions: 0,
         backend_used: (!response.backend_used.is_empty()).then(|| response.backend_used.clone()),
         exit_code: Some(response.exit_code),
+        run_id: None,
     }
 }
 

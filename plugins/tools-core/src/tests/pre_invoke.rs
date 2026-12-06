@@ -18,6 +18,7 @@ fn blocked_result(reason: &str) -> InvokeToolRes {
         deletions: 0,
         backend_used: None,
         exit_code: None,
+        run_id: None,
     }
 }
 

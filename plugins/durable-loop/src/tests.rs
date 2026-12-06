@@ -43,6 +43,7 @@ use crate::store;
 mod healing;
 mod interrupted;
 mod midstream_stop;
+mod run_id;
 mod pairing;
 mod prompt_hook;
 mod resume;
@@ -489,6 +490,7 @@ impl FakeHost {
             .unwrap_or_else(|error| error.into_inner())
             .push(request.tool_name.clone());
         let ok = request.tool_name != "run_command";
+        let run_id = (request.tool_name == "code_exec").then(|| "run_99".to_owned());
         encode(&InvokeToolRes {
             ok,
             summary: format!("invoked {}", request.tool_name),
@@ -502,6 +504,7 @@ impl FakeHost {
             deletions: 0,
             backend_used: None,
             exit_code: None,
+            run_id,
         })
     }
 

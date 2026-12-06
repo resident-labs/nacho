@@ -185,6 +185,7 @@ impl MockRemoteCompute {
             deletions: 0,
             backend_used: Some("remote-mock".to_owned()),
             exit_code: Some(0),
+            run_id: None,
         })
     }
 }

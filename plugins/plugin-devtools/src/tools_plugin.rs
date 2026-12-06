@@ -191,5 +191,6 @@ pub(crate) fn ok_res(summary: String, data: Value) -> InvokeToolRes {
         deletions: 0,
         backend_used: None,
         exit_code: None,
+        run_id: None,
     }
 }

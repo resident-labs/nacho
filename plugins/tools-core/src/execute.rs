@@ -171,6 +171,7 @@ async fn external_tool<H: Host>(
                 deletions: 0,
                 backend_used: None,
                 exit_code: None,
+                run_id: None,
             },
         },
     )
@@ -186,5 +187,6 @@ pub(crate) fn failure(message: impl Into<String>) -> InvokeToolRes {
         deletions: 0,
         backend_used: None,
         exit_code: None,
+        run_id: None,
     }
 }
