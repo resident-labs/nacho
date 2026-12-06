@@ -50,6 +50,7 @@ async fn dispatch_op<H: Host>(
     match method {
         "create_repo" => ops::create_repo(host, decode(input)?).await,
         "create_branch" => ops::create_branch(host, decode(input)?).await,
+        "read_branch" => ops::read_branch(host, decode(input)?).await,
         "get_file" => ops::get_file(host, decode(input)?).await,
         "put_file" => ops::put_file(host, decode(input)?).await,
         "commit_files" => commit::commit_files(host, decode(input)?).await,

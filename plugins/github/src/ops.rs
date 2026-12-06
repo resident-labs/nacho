@@ -29,6 +29,14 @@ pub(crate) struct CreateBranchArgs {
 }
 
 #[derive(Debug, Deserialize)]
+pub(crate) struct ReadBranchArgs {
+    pub owner: String,
+    pub repo: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 pub(crate) struct GetFileArgs {
     pub owner: String,
     pub repo: String,
@@ -192,6 +200,66 @@ pub(crate) async fn create_branch<H: Host>(
         "sha": created["object"]["sha"],
         "ref": created["ref"],
     }))
+}
+
+pub(crate) async fn read_branch<H: Host>(
+    host: &H,
+    args: ReadBranchArgs,
+) -> Result<Value, HostError> {
+    let prefix = repo_prefix(&args.owner, &args.repo)?;
+    let cfg = client::require_config(host).await?;
+    let branch = match args.branch.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        Some(branch) => {
+            validate_ref_name("branch", branch)?;
+            branch.to_owned()
+        }
+        None => {
+            let repo_info = client::request_json(host, &cfg, "GET", &prefix, None).await?;
+            let default_branch = repo_info["default_branch"]
+                .as_str()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .ok_or_else(|| {
+                    HostError::new("missing_default_branch", "could not resolve default branch")
+                })?;
+            validate_ref_name("branch", default_branch)?;
+            default_branch.to_owned()
+        }
+    };
+    let ref_path = format!("{prefix}/git/ref/heads/{}", encode_path_segments(&branch));
+    let head_ref = client::request_json(host, &cfg, "GET", &ref_path, None).await?;
+    let commit_sha = head_ref["object"]["sha"]
+        .as_str()
+        .filter(|sha| is_hex_sha(sha))
+        .ok_or_else(|| HostError::new("missing_sha", "could not resolve branch head SHA"))?;
+    let commit_path = format!("{prefix}/git/commits/{commit_sha}");
+    let commit_obj = client::request_json(host, &cfg, "GET", &commit_path, None).await?;
+    let tree_sha = commit_obj["tree"]["sha"]
+        .as_str()
+        .filter(|sha| is_hex_sha(sha))
+        .ok_or_else(|| HostError::new("missing_tree_sha", "could not resolve commit tree SHA"))?;
+    let parents: Vec<String> = commit_obj["parents"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p["sha"].as_str().filter(|sha| is_hex_sha(sha)))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "branch": branch,
+        "commit_sha": commit_sha,
+        "tree_sha": tree_sha,
+        "parents": parents,
+    }))
+}
+
+fn is_hex_sha(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub(crate) async fn get_file<H: Host>(host: &H, args: GetFileArgs) -> Result<Value, HostError> {
