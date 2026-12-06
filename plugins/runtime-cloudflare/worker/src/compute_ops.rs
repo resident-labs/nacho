@@ -1236,6 +1236,7 @@ pub async fn invoke_tool(
             deletions: 0,
             backend_used: None,
             exit_code: None,
+            run_id: None,
         });
     }
     nacho_compute_local::invoke_builtin_tool(ctx, request).await

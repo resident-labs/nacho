@@ -229,6 +229,7 @@ fn nested_invoke_runs_pre_invoke_and_honors_denial() {
                 deletions: 0,
                 backend_used: None,
                 exit_code: None,
+                run_id: None,
             });
         }
         encode(&payload)

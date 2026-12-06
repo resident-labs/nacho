@@ -370,6 +370,7 @@ impl NachoPlugin for ToolPlugin {
             deletions: 0,
             backend_used: None,
             exit_code: None,
+            run_id: None,
         })
     }
 }

@@ -99,6 +99,12 @@ impl FakeHost {
             (services::COMPUTE, "invoke_tool") => self.compute_invoke(input),
             ("service.custom", "invoke_tool") => Ok(external_result()),
             ("service.custom_alt", "invoke_tool") => Ok(alt_external_result()),
+            ("service.custom_run", "invoke_tool") => Ok(json!({
+                "ok": true,
+                "summary": "run ok",
+                "output": "done",
+                "run_id": "run_42"
+            })),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -185,6 +191,7 @@ impl FakeHost {
             deletions: 0,
             backend_used: Some("compute".to_owned()),
             exit_code: None,
+            run_id: None,
         })
     }
 
@@ -604,4 +611,31 @@ fn unknown_method_is_rejected() {
     let host = FakeHost::new();
     let error = call(&host, "missing", Value::Null).expect_err("error");
     assert_eq!(error.code, "unknown_method");
+}
+
+#[test]
+fn invoke_preserves_run_id_when_present_and_omits_when_none() {
+    let host = FakeHost::new();
+    register(&host, "plugin.run", "code_run", "service.custom_run");
+    register(&host, "plugin.plain", "plain_tool", "service.custom");
+
+    let with_run = call(
+        &host,
+        "invoke",
+        json!({ "session_id": "s1", "tool_name": "code_run", "arguments": {} }),
+    )
+    .unwrap();
+    assert_eq!(with_run["run_id"], json!("run_42"));
+    let decoded: InvokeToolRes = decode(with_run).unwrap();
+    assert_eq!(decoded.run_id.as_deref(), Some("run_42"));
+
+    let without_run = call(
+        &host,
+        "invoke",
+        json!({ "session_id": "s1", "tool_name": "plain_tool", "arguments": {} }),
+    )
+    .unwrap();
+    assert!(without_run.get("run_id").is_none());
+    let decoded: InvokeToolRes = decode(without_run).unwrap();
+    assert_eq!(decoded.run_id, None);
 }

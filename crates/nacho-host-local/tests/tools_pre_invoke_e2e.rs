@@ -84,6 +84,7 @@ impl PluginInstance for FakeGithubToolPlugin {
                 deletions: 0,
                 backend_used: None,
                 exit_code: None,
+                run_id: None,
             })
         })
     }
@@ -161,6 +162,7 @@ impl PluginInstance for GatePlugin {
                         deletions: 0,
                         backend_used: None,
                         exit_code: None,
+                        run_id: None,
                     });
                     Ok(InterceptOutcome::Halt(Payload::json(&payload)?))
                 }
