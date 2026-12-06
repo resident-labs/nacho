@@ -55,6 +55,17 @@ async fn dispatch_op<H: Host>(
         "get_file" => ops::get_file(host, decode(input)?).await,
         "put_file" => ops::put_file(host, decode(input)?).await,
         "commit_files" => commit::commit_files(host, decode(input)?).await,
+        _ => dispatch_pr_and_issue_op(host, service, method, input).await,
+    }
+}
+
+async fn dispatch_pr_and_issue_op<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    match method {
         "create_pr" => ops::create_pr(host, decode(input)?).await,
         "list_prs" => ops::list_prs(host, decode(input)?).await,
         "read_pr" => ops::read_pr(host, decode(input)?).await,
