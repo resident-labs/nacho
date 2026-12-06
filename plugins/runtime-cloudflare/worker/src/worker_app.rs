@@ -624,6 +624,7 @@ impl NachoSessionDo {
     }
 
     async fn compute_sleep(&self, session_id: &str) -> Result<Response, KernelError> {
+        self.admit_direct_compute(session_id).await?;
         match container_cf::sleep(&self.env, session_id).await {
             Ok(status) => json_response(&status, 200),
             Err(err) => json_response(
@@ -907,40 +908,65 @@ impl NachoSessionDo {
         payload_response(out)
     }
 
+    async fn admit_direct_compute(&self, session_id: &str) -> Result<(), KernelError> {
+        crate::compute_ops::validate_session_segment(session_id)?;
+        let kernel = self.compute_kernel().await?;
+        let _ = crate::compute_ops::admit_workspace_route_kernel(&kernel, session_id).await?;
+        Ok(())
+    }
+
+    async fn dispatch_compute_route(
+        &self,
+        route: crate::compute_ops::ComputeRoute<'_>,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let direct_sid = match route {
+            crate::compute_ops::ComputeRoute::ExecWs(sid)
+            | crate::compute_ops::ComputeRoute::ExportFile(sid)
+            | crate::compute_ops::ComputeRoute::ChangesExport(sid)
+            | crate::compute_ops::ComputeRoute::ChangesPublished(sid)
+            | crate::compute_ops::ComputeRoute::HydrateRepo(sid)
+            | crate::compute_ops::ComputeRoute::HydrateProbe(sid) => Some(sid),
+            _ => None,
+        };
+        if let Some(sid) = direct_sid {
+            self.admit_direct_compute(sid).await?;
+        }
+        match route {
+            crate::compute_ops::ComputeRoute::ExecWs(sid) => self.compute_exec_ws(sid, req).await,
+            crate::compute_ops::ComputeRoute::ExportFile(sid) => {
+                self.compute_export_file(sid, req).await
+            }
+            crate::compute_ops::ComputeRoute::ChangesExport(sid) => {
+                self.compute_export_changes(sid, req).await
+            }
+            crate::compute_ops::ComputeRoute::ChangesPublished(sid) => {
+                self.compute_mark_published(sid, req).await
+            }
+            crate::compute_ops::ComputeRoute::HydrateRepo(sid) => {
+                self.compute_hydrate_repo(sid, req).await
+            }
+            crate::compute_ops::ComputeRoute::HydrateProbe(sid) => {
+                self.compute_hydrate_probe(sid, req).await
+            }
+            crate::compute_ops::ComputeRoute::UnpinSession(sid) => {
+                self.compute_unpin_session(sid).await
+            }
+            crate::compute_ops::ComputeRoute::Method(sid, tail) => {
+                self.dispatch_compute(sid, tail, req).await
+            }
+            crate::compute_ops::ComputeRoute::NotFound => {
+                json_response(&json!({ "error": NOT_FOUND }), 404)
+            }
+        }
+    }
+
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
         if let Some(route) =
             crate::compute_ops::classify_compute_route(req.method().as_ref(), &path)
         {
-            return match route {
-                crate::compute_ops::ComputeRoute::ExecWs(sid) => {
-                    self.compute_exec_ws(sid, req).await
-                }
-                crate::compute_ops::ComputeRoute::ExportFile(sid) => {
-                    self.compute_export_file(sid, req).await
-                }
-                crate::compute_ops::ComputeRoute::ChangesExport(sid) => {
-                    self.compute_export_changes(sid, req).await
-                }
-                crate::compute_ops::ComputeRoute::ChangesPublished(sid) => {
-                    self.compute_mark_published(sid, req).await
-                }
-                crate::compute_ops::ComputeRoute::HydrateRepo(sid) => {
-                    self.compute_hydrate_repo(sid, req).await
-                }
-                crate::compute_ops::ComputeRoute::HydrateProbe(sid) => {
-                    self.compute_hydrate_probe(sid, req).await
-                }
-                crate::compute_ops::ComputeRoute::UnpinSession(sid) => {
-                    self.compute_unpin_session(sid).await
-                }
-                crate::compute_ops::ComputeRoute::Method(sid, tail) => {
-                    self.dispatch_compute(sid, tail, req).await
-                }
-                crate::compute_ops::ComputeRoute::NotFound => {
-                    json_response(&json!({ "error": NOT_FOUND }), 404)
-                }
-            };
+            return self.dispatch_compute_route(route, req).await;
         }
         if is_ui_path(&path) {
             return self.dispatch_ui(&path, req).await;

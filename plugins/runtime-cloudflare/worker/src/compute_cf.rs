@@ -158,13 +158,35 @@ async fn handle_clear(
     ctx: &Context,
     req: ComputeSessionReq,
 ) -> Result<Payload, KernelError> {
-    if container_cf::has_container_binding(env) {
-        container_cf::clear(env, &req.session_id)
-            .await
-            .map_err(|err| KernelError::plugin(&err.code, err.message))?;
+    match compute_ops::begin_workspace_clear(ctx, &req.session_id).await? {
+        compute_ops::ClearAdmission::Coalesced { reset_gen } => {
+            compute_ops::wait_for_clear_completion(ctx, &req.session_id, reset_gen).await?;
+        }
+        compute_ops::ClearAdmission::Admitted {
+            reset_gen,
+            since,
+            prior_owner,
+        } => {
+            if container_cf::has_container_binding(env)
+                && let Err(err) = container_cf::clear(env, &req.session_id, reset_gen).await
+            {
+                if err.code == "container_busy" {
+                    let _ = compute_ops::rollback_workspace_clear_on_busy(
+                        ctx,
+                        &req.session_id,
+                        reset_gen,
+                        since,
+                        prior_owner,
+                    )
+                    .await;
+                }
+                return Err(KernelError::plugin(&err.code, err.message));
+            }
+            if !compute_ops::finish_workspace_clear(ctx, &req.session_id, reset_gen, since).await? {
+                compute_ops::wait_for_clear_completion(ctx, &req.session_id, reset_gen).await?;
+            }
+        }
     }
-    compute_ops::clear_session_promoted(ctx, &req.session_id).await?;
-    compute_ops::clear_session_vfs(ctx, &req.session_id).await?;
     Payload::json(&Value::Null)
 }
 
@@ -173,7 +195,8 @@ async fn handle_changes(
     ctx: &Context,
     req: ComputeSessionReq,
 ) -> Result<Payload, KernelError> {
-    if compute_ops::is_session_promoted(ctx, &req.session_id).await? {
+    let owner = compute_ops::admit_workspace_route(ctx, &req.session_id).await?;
+    if owner.is_container() {
         let container_changes = container_cf::fetch_changes_waking(env, &req.session_id).await?;
         return Payload::json(&container_changes);
     }
@@ -204,7 +227,12 @@ async fn handle_changes(
     }))
 }
 
-async fn handle_git_status(env: &Env, req: ComputeSessionReq) -> Result<Payload, KernelError> {
+async fn handle_git_status(
+    env: &Env,
+    ctx: &Context,
+    req: ComputeSessionReq,
+) -> Result<Payload, KernelError> {
+    let _ = compute_ops::admit_workspace_route(ctx, &req.session_id).await?;
     if let Ok(Some(val)) = container_cf::fetch_changes(env, &req.session_id).await
         && let Some(status_val) = val.get("status")
         && let Ok(parsed) = serde_json::from_value::<GitStatusRes>(status_val.clone())
@@ -214,7 +242,12 @@ async fn handle_git_status(env: &Env, req: ComputeSessionReq) -> Result<Payload,
     Payload::json(&GitStatusRes::default())
 }
 
-async fn handle_git_diff(env: &Env, req: RemoteGitDiffReq) -> Result<Payload, KernelError> {
+async fn handle_git_diff(
+    env: &Env,
+    ctx: &Context,
+    req: RemoteGitDiffReq,
+) -> Result<Payload, KernelError> {
+    let _ = compute_ops::admit_workspace_route(ctx, &req.session_id).await?;
     if let Ok(Some(val)) = container_cf::fetch_changes(env, &req.session_id).await
         && let Some(path) = req.path.as_deref()
         && let Some(diff_val) = val.get("diffs").and_then(|diffs| diffs.get(path))
@@ -229,7 +262,8 @@ async fn handle_import_workspace(
     ctx: &Context,
     req: WorkspaceImportReq,
 ) -> Result<Payload, KernelError> {
-    if !compute_ops::workspace_owner(ctx, &req.session_id).await?.is_vfs() {
+    let owner = compute_ops::admit_workspace_route(ctx, &req.session_id).await?;
+    if !owner.is_vfs() {
         tracing::info!(
             session_id = %req.session_id,
             "ignoring baseline workspace import for already-promoted session"
@@ -316,6 +350,7 @@ async fn dispatch(
         "status" => handle_status(&plugin.env, input.parse_json()?).await,
         "sleep" => {
             let req: ComputeSessionReq = input.parse_json()?;
+            let _ = compute_ops::admit_workspace_route(&ctx, &req.session_id).await?;
             let status = container_cf::sleep(&plugin.env, &req.session_id)
                 .await
                 .map_err(|err| KernelError::plugin(&err.code, err.message))?;
@@ -323,8 +358,8 @@ async fn dispatch(
         }
         "clear" => handle_clear(&plugin.env, &ctx, input.parse_json()?).await,
         "changes" => handle_changes(&plugin.env, &ctx, input.parse_json()?).await,
-        "git_status" => handle_git_status(&plugin.env, input.parse_json()?).await,
-        "git_diff" => handle_git_diff(&plugin.env, input.parse_json()?).await,
+        "git_status" => handle_git_status(&plugin.env, &ctx, input.parse_json()?).await,
+        "git_diff" => handle_git_diff(&plugin.env, &ctx, input.parse_json()?).await,
         "import_workspace" => handle_import_workspace(&ctx, input.parse_json()?).await,
         other => Err(KernelError::plugin("unknown_method", other)),
     }

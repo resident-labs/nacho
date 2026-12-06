@@ -29,12 +29,15 @@ use nacho_tools_core::ToolsCoreNativePlugin;
 use serde_json::{Value, json};
 
 use crate::compute_ops::{
-    CF_COMPUTE_SERVICE, CF_PROVIDER_ID, HealthIdentity, PROMOTION_STALE_MS, WorkspaceOwner,
-    clear_session_promoted, clear_session_vfs, ensure_session, invoke_tool, is_session_promoted,
-    now_ms, parse_deployment_kind, parse_health_identity, parse_workspace_owner,
-    provider_capabilities, provider_container_capabilities, provider_tier, requires_container_wake,
-    resolve_ensure_owner, set_workspace_owner, should_hydrate_on_ensure, sync_workspace_payload,
-    unpin_session, workspace_owner_kernel,
+    CF_COMPUTE_SERVICE, CF_PROVIDER_ID, ClearAdmission, HealthIdentity, PROMOTION_STALE_MS,
+    RESETTING_STALE_MS, WorkspaceOwner, admit_workspace_route, admit_workspace_route_kernel,
+    begin_workspace_clear, ensure_session, finish_workspace_clear, invoke_tool,
+    is_session_promoted, now_ms, parse_deployment_kind, parse_health_identity,
+    parse_workspace_owner, plugin_error_status, provider_capabilities,
+    provider_container_capabilities, provider_tier, requires_container_wake, reset_completed,
+    resolve_ensure_owner, rollback_workspace_clear_on_busy, set_workspace_owner,
+    should_hydrate_on_ensure, sync_workspace_payload, unpin_session, wait_for_clear_completion,
+    workspace_owner_kernel, workspace_reset_err,
 };
 use crate::shell::ShellRunOutcome;
 use crate::workspace_router::{CfSandboxPlugin, SandboxBackend};
@@ -256,6 +259,7 @@ fn container_or_stream_ensure_fails_closed_when_binding_missing_or_wake_errors()
 #[derive(Default)]
 struct SharedKvStorage {
     entries: Mutex<BTreeMap<(String, String), Value>>,
+    fail_delete: Mutex<bool>,
 }
 
 impl PluginInstance for SharedKvStorage {
@@ -306,6 +310,9 @@ impl PluginInstance for SharedKvStorage {
                     Payload::json(&json!({ "ok": true }))
                 }
                 "kv_delete" => {
+                    if *self.fail_delete.lock().unwrap() {
+                        return Err(KernelError::plugin("delete_failed", "disk error"));
+                    }
                     let req: KvDeleteReq = input.parse_json()?;
                     self.entries
                         .lock()
@@ -386,7 +393,14 @@ fn promotion_flag_persists_across_kernels_and_clears_on_reset() {
         assert!(is_session_promoted(&light_ctx, "sess-p").await.unwrap());
         assert!(is_session_promoted(&full_ctx, "sess-p").await.unwrap());
 
-        clear_session_promoted(&full_ctx, "sess-p").await.unwrap();
+        let ClearAdmission::Admitted { reset_gen, .. } =
+            begin_workspace_clear(&full_ctx, "sess-p").await.unwrap()
+        else {
+            panic!("expected admitted clear");
+        };
+        set_workspace_owner(&full_ctx, "sess-p", WorkspaceOwner::Vfs { reset_gen })
+            .await
+            .unwrap();
         assert!(!is_session_promoted(&light_ctx, "sess-p").await.unwrap());
         assert!(!is_session_promoted(&full_ctx, "sess-p").await.unwrap());
     });
@@ -399,6 +413,7 @@ struct FakeSandboxBackend {
     promote_calls: Arc<AtomicUsize>,
     file_sizes_calls: Arc<AtomicUsize>,
     snapshot_calls: Arc<AtomicUsize>,
+    min_reset_gen: Arc<Mutex<u64>>,
     promote_gate: Arc<Mutex<Option<futures_channel::oneshot::Receiver<()>>>>,
     promote_error_once: Arc<Mutex<Option<String>>>,
     isolate_js_gate: Arc<Mutex<Option<futures_channel::oneshot::Receiver<()>>>>,
@@ -489,11 +504,15 @@ impl SandboxBackend for FakeSandboxBackend {
         _session_id: &'a str,
         files: BTreeMap<String, String>,
         _hydration: Option<RepoHydration>,
+        reset_gen: u64,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let gate = self.promote_gate.lock().unwrap().take();
             if let Some(rx) = gate {
                 let _ = rx.await;
+            }
+            if reset_gen < *self.min_reset_gen.lock().unwrap() {
+                return Err(workspace_reset_err());
             }
             self.promote_calls.fetch_add(1, Ordering::SeqCst);
             {
@@ -545,9 +564,10 @@ impl SandboxBackend for FakeSandboxBackend {
 
     fn exec_isolate_js<'a>(
         &'a self,
-        _req: ExecRequest,
+        req: ExecRequest,
     ) -> BoxFuture<'a, Result<ExecResult, KernelError>> {
         Box::pin(async move {
+            self.exec_calls.lock().unwrap().push(req);
             let gate = self.isolate_js_gate.lock().unwrap().take();
             if let Some(rx) = gate {
                 let _ = rx.await;
@@ -581,6 +601,8 @@ struct FakeCfClearProvider {
     ctx: Mutex<Option<Context>>,
     backend: FakeSandboxBackend,
     clears: AtomicUsize,
+    clear_gate: Mutex<Option<futures_channel::oneshot::Receiver<()>>>,
+    fail_clear_code: Mutex<Option<String>>,
 }
 
 impl PluginInstance for FakeCfClearProvider {
@@ -617,11 +639,45 @@ impl PluginInstance for FakeCfClearProvider {
             }
             let val: Value = input.parse_json()?;
             let sid = val["session_id"].as_str().unwrap_or_default();
-            self.clears.fetch_add(1, Ordering::SeqCst);
-            self.backend.files.lock().unwrap().clear();
             let ctx = self.ctx.lock().unwrap().clone().unwrap();
-            clear_session_promoted(&ctx, sid).await?;
-            clear_session_vfs(&ctx, sid).await?;
+            match begin_workspace_clear(&ctx, sid).await? {
+                ClearAdmission::Coalesced { reset_gen } => {
+                    wait_for_clear_completion(&ctx, sid, reset_gen).await?;
+                }
+                ClearAdmission::Admitted {
+                    reset_gen,
+                    since,
+                    prior_owner,
+                } => {
+                    self.clears.fetch_add(1, Ordering::SeqCst);
+                    let gate = self.clear_gate.lock().unwrap().take();
+                    if let Some(rx) = gate {
+                        let _ = rx.await;
+                    }
+                    let fail_code = self.fail_clear_code.lock().unwrap().take();
+                    if let Some(code) = fail_code {
+                        if code == "container_busy" {
+                            let _ = rollback_workspace_clear_on_busy(
+                                &ctx,
+                                sid,
+                                reset_gen,
+                                since,
+                                prior_owner,
+                            )
+                            .await;
+                        }
+                        return Err(KernelError::plugin(code, "simulated container clear error"));
+                    }
+                    {
+                        let mut min_gen = self.backend.min_reset_gen.lock().unwrap();
+                        *min_gen = (*min_gen).max(reset_gen);
+                    }
+                    self.backend.files.lock().unwrap().clear();
+                    if !finish_workspace_clear(&ctx, sid, reset_gen, since).await? {
+                        wait_for_clear_completion(&ctx, sid, reset_gen).await?;
+                    }
+                }
+            }
             Payload::json(&Value::Null)
         })
     }
@@ -639,6 +695,8 @@ fn boot_mounted_sandbox_kernel() -> (
         ctx: Mutex::new(None),
         backend: backend.clone(),
         clears: AtomicUsize::new(0),
+        clear_gate: Mutex::new(None),
+        fail_clear_code: Mutex::new(None),
     });
     let kernel = Kernel::new();
     run(kernel.register_plugin(storage.clone(), Payload::empty())).unwrap();
@@ -1850,5 +1908,505 @@ fn promoted_file_sizes_uses_metadata_endpoint_and_never_calls_snapshot() {
         assert_eq!(sizes_val["files"]["src/main.rs"], json!(12));
         assert_eq!(backend.file_sizes_calls.load(Ordering::SeqCst), 1);
         assert_eq!(backend.snapshot_calls.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn paused_promotion_late_hydrate_after_clear_is_refused_with_workspace_reset() {
+    run(async {
+        let (kernel, storage, backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-promote-vs-clear";
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "old.txt".to_owned(),
+                    content: "pre-clear-seed".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let (prom_tx, prom_rx) = futures_channel::oneshot::channel();
+        *backend.promote_gate.lock().unwrap() = Some(prom_rx);
+
+        let mut promote_fut = Box::pin(kernel.call_service(
+            services::WORKSPACE,
+            "promote",
+            Payload::json(&json!({ "session_id": sid })).unwrap(),
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(promote_fut.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Promoting { reset_gen: 0, .. }
+        ));
+
+        kernel
+            .call_service(
+                CF_COMPUTE_SERVICE,
+                "clear",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs { reset_gen: 1 }
+        );
+        assert!(vfs_entries(&storage).is_empty());
+
+        prom_tx.send(()).unwrap();
+        let err = promote_fut.await.unwrap_err();
+        assert!(
+            matches!(err, KernelError::Plugin { ref code, .. } if code == "workspace_reset"),
+            "expected workspace_reset, got {err:?}"
+        );
+        assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 0);
+        assert!(backend.files.lock().unwrap().is_empty());
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs { reset_gen: 1 }
+        );
+    });
+}
+
+#[test]
+fn js_and_reads_admitted_during_clear_wait_and_see_clean_vfs() {
+    run(async {
+        let (kernel, storage, backend, cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-js-during-clear";
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "old.txt".to_owned(),
+                    content: "old-secret".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let (c_tx, c_rx) = futures_channel::oneshot::channel();
+        *cf_clear.clear_gate.lock().unwrap() = Some(c_rx);
+        let mut clear_fut = Box::pin(kernel.call_service(
+            CF_COMPUTE_SERVICE,
+            "clear",
+            Payload::json(&json!({ "session_id": sid })).unwrap(),
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(clear_fut.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Resetting { reset_gen: 1, .. }
+        ));
+
+        let mut read_fut = Box::pin(kernel.call_service(
+            services::WORKSPACE,
+            "read_file",
+            Payload::json(&ReadFileReq {
+                session_id: sid.to_owned(),
+                path: "old.txt".to_owned(),
+            })
+            .unwrap(),
+        ));
+        let mut js_fut = Box::pin(kernel.call_service(
+            services::CODEMODE,
+            "run",
+            Payload::json(&CodeModeRunReq {
+                session_id: sid.to_owned(),
+                code: "return fs.list()".to_owned(),
+                language: "js".to_owned(),
+                backend: ExecBackendHint::Auto,
+                timeout_ms: None,
+                cwd: None,
+            })
+            .unwrap(),
+        ));
+        assert!(read_fut.as_mut().poll(&mut cx).is_pending());
+        assert!(js_fut.as_mut().poll(&mut cx).is_pending());
+
+        c_tx.send(()).unwrap();
+        let (clear_res, read_res, js_res) =
+            futures_util::future::join3(clear_fut, read_fut, js_fut).await;
+        clear_res.unwrap();
+        let read_out: ReadFileRes = read_res.unwrap().parse_json().unwrap();
+        assert_eq!(read_out.content, None);
+        js_res.unwrap();
+        assert!(backend.exec_calls.lock().unwrap()[0].workspace_files.is_empty());
+        assert!(vfs_entries(&storage).is_empty());
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs { reset_gen: 1 }
+        );
+    });
+}
+
+#[test]
+fn two_overlapping_clears_coalesce_into_one_reset_and_expired_takeover_keeps_same_gen() {
+    run(async {
+        let (kernel, storage, _backend, cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-coalesce-clears";
+
+        let (c_tx, c_rx) = futures_channel::oneshot::channel();
+        *cf_clear.clear_gate.lock().unwrap() = Some(c_rx);
+        let mut clear_a = Box::pin(kernel.call_service(
+            CF_COMPUTE_SERVICE,
+            "clear",
+            Payload::json(&json!({ "session_id": sid })).unwrap(),
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(clear_a.as_mut().poll(&mut cx).is_pending());
+
+        let mut clear_b = Box::pin(kernel.call_service(
+            CF_COMPUTE_SERVICE,
+            "clear",
+            Payload::json(&json!({ "session_id": sid })).unwrap(),
+        ));
+        assert!(clear_b.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(cf_clear.clears.load(Ordering::SeqCst), 1);
+
+        c_tx.send(()).unwrap();
+        let (res_a, res_b) = futures_util::future::join(clear_a, clear_b).await;
+        res_a.unwrap();
+        res_b.unwrap();
+        assert_eq!(cf_clear.clears.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs { reset_gen: 1 }
+        );
+
+        let expired_since = now_ms().saturating_sub(RESETTING_STALE_MS + 1_000);
+        storage.entries.lock().unwrap().insert(
+            ("compute_cf_owner".to_owned(), sid.to_owned()),
+            json!({ "state": "resetting", "since": expired_since, "reset_gen": 5 }),
+        );
+        kernel
+            .call_service(
+                CF_COMPUTE_SERVICE,
+                "clear",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs { reset_gen: 5 }
+        );
+    });
+}
+
+#[test]
+fn first_attempt_container_busy_restores_prior_owner_and_coalesced_caller_errors() {
+    run(async {
+        let (kernel, storage, _backend, cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-busy-rollback";
+
+        storage.entries.lock().unwrap().insert(
+            ("compute_cf_owner".to_owned(), sid.to_owned()),
+            json!({ "state": "container", "reset_gen": 2 }),
+        );
+
+        let (c_tx, c_rx) = futures_channel::oneshot::channel();
+        *cf_clear.clear_gate.lock().unwrap() = Some(c_rx);
+        *cf_clear.fail_clear_code.lock().unwrap() = Some("container_busy".to_owned());
+
+        let mut clear_a = Box::pin(kernel.call_service(
+            CF_COMPUTE_SERVICE,
+            "clear",
+            Payload::json(&json!({ "session_id": sid })).unwrap(),
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(clear_a.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Resetting { reset_gen: 3, .. }
+        ));
+
+        let mut clear_b = Box::pin(kernel.call_service(
+            CF_COMPUTE_SERVICE,
+            "clear",
+            Payload::json(&json!({ "session_id": sid })).unwrap(),
+        ));
+        assert!(clear_b.as_mut().poll(&mut cx).is_pending());
+
+        c_tx.send(()).unwrap();
+        let (res_a, res_b) = futures_util::future::join(clear_a, clear_b).await;
+        assert!(matches!(
+            res_a.unwrap_err(),
+            KernelError::Plugin { ref code, .. } if code == "container_busy"
+        ));
+        assert!(matches!(
+            res_b.unwrap_err(),
+            KernelError::Plugin { ref code, .. } if code == "container_busy"
+        ));
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Container { reset_gen: 2 }
+        );
+    });
+}
+
+#[test]
+fn displaced_claimant_returns_workspace_resetting_and_coalesced_waiter_accepts_promoted_target_gen() {
+    run(async {
+        let (kernel, storage, _backend, cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-displaced-claimant";
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "keep.txt".to_owned(),
+                    content: "must-not-be-wiped-by-stale-claimant".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let (a_tx, a_rx) = futures_channel::oneshot::channel();
+        *cf_clear.clear_gate.lock().unwrap() = Some(a_rx);
+        let mut clear_a = Box::pin(kernel.call_service(
+            CF_COMPUTE_SERVICE,
+            "clear",
+            Payload::json(&json!({ "session_id": sid })).unwrap(),
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(clear_a.as_mut().poll(&mut cx).is_pending());
+
+        let expired_since = now_ms().saturating_sub(RESETTING_STALE_MS + 1_000);
+        storage.entries.lock().unwrap().insert(
+            ("compute_cf_owner".to_owned(), sid.to_owned()),
+            json!({ "state": "resetting", "since": expired_since, "reset_gen": 1 }),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+
+        *cf_clear.fail_clear_code.lock().unwrap() = Some("container_busy".to_owned());
+        let b_err = kernel
+            .call_service(
+                CF_COMPUTE_SERVICE,
+                "clear",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(b_err, KernelError::Plugin { ref code, .. } if code == "container_busy"));
+        assert!(matches!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Resetting { reset_gen: 1, .. }
+        ));
+
+        a_tx.send(()).unwrap();
+        let a_err = clear_a.await.unwrap_err();
+        assert!(
+            matches!(a_err, KernelError::Plugin { ref code, .. } if code == "workspace_resetting")
+        );
+        assert!(!vfs_entries(&storage).is_empty());
+
+        let sid2 = "sess-coalesce-promoted";
+        storage.entries.lock().unwrap().insert(
+            ("compute_cf_owner".to_owned(), sid2.to_owned()),
+            json!({ "state": "resetting", "since": now_ms().max(1), "reset_gen": 3 }),
+        );
+        let mut waiter = Box::pin(kernel.call_service(
+            CF_COMPUTE_SERVICE,
+            "clear",
+            Payload::json(&json!({ "session_id": sid2 })).unwrap(),
+        ));
+        assert!(waiter.as_mut().poll(&mut cx).is_pending());
+
+        storage.entries.lock().unwrap().insert(
+            ("compute_cf_owner".to_owned(), sid2.to_owned()),
+            json!({ "state": "container", "reset_gen": 3 }),
+        );
+        assert!(reset_completed(
+            WorkspaceOwner::Container { reset_gen: 3 },
+            3
+        ));
+        assert!(!reset_completed(
+            WorkspaceOwner::Resetting {
+                since: 1,
+                reset_gen: 3,
+            },
+            3
+        ));
+        waiter.await.unwrap();
+    });
+}
+
+#[test]
+fn admit_workspace_route_and_sync_refuse_resetting_and_promoting_before_forward() {
+    run(async {
+        let (kernel, storage, _backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-direct-gate";
+
+        storage.entries.lock().unwrap().insert(
+            ("compute_cf_owner".to_owned(), sid.to_owned()),
+            json!({ "state": "resetting", "since": now_ms().max(1), "reset_gen": 2 }),
+        );
+        let gate_err = admit_workspace_route_kernel(&kernel, sid)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(gate_err, KernelError::Plugin { ref code, .. } if code == "workspace_resetting")
+        );
+        let sync_err = sync_workspace_payload(
+            &kernel,
+            sid,
+            &json!({ "files": { "x.txt": "nope" }, "baseline": true }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(sync_err, KernelError::Plugin { ref code, .. } if code == "workspace_resetting")
+        );
+        assert!(vfs_entries(&storage).is_empty());
+
+        storage.entries.lock().unwrap().insert(
+            ("compute_cf_owner".to_owned(), sid.to_owned()),
+            json!({ "state": "promoting", "since": now_ms().max(1), "reset_gen": 2 }),
+        );
+        let prom_err = admit_workspace_route_kernel(&kernel, sid)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(prom_err, KernelError::Plugin { ref code, .. } if code == "promotion_in_progress")
+        );
+    });
+}
+
+#[test]
+fn clear_vfs_fails_closed_on_storage_delete_error() {
+    run(async {
+        let (kernel, storage, _backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-clear-vfs-err";
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "keep.txt".to_owned(),
+                    content: "data".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        *storage.fail_delete.lock().unwrap() = true;
+        let err = kernel
+            .call_service(
+                services::WORKSPACE,
+                "clear_vfs",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, KernelError::Plugin { ref code, .. } if code == "kernel"));
+    });
+}
+
+#[test]
+fn set_hydration_and_explicit_sleep_are_refused_during_resetting_and_promoting() {
+    run(async {
+        let (kernel, storage, _backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-hydration-sleep-gate";
+        let initial_seed = RepoHydration {
+            remote_url: Some("https://example.invalid/initial.git".to_owned()),
+            branch: Some("main".to_owned()),
+            commit: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+            bundle_base64: None,
+            patch: None,
+            untracked_files: BTreeMap::new(),
+        };
+        let replacement_seed = RepoHydration {
+            remote_url: Some("https://example.invalid/new.git".to_owned()),
+            branch: Some("feat".to_owned()),
+            commit: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned()),
+            bundle_base64: None,
+            patch: None,
+            untracked_files: BTreeMap::new(),
+        };
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "set_hydration",
+                Payload::json(&json!({ "session_id": sid, "hydration": initial_seed })).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        storage.entries.lock().unwrap().insert(
+            ("compute_cf_owner".to_owned(), sid.to_owned()),
+            json!({ "state": "resetting", "since": now_ms().max(1), "reset_gen": 1 }),
+        );
+        let reset_err = kernel
+            .call_service(
+                services::WORKSPACE,
+                "set_hydration",
+                Payload::json(&json!({ "session_id": sid, "hydration": replacement_seed }))
+                    .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(reset_err, KernelError::Plugin { ref code, .. } if code == "workspace_resetting")
+        );
+
+        let ctx = boot_ctx_with_storage(Arc::clone(&storage));
+        let sleep_err = admit_workspace_route(&ctx, sid).await.unwrap_err();
+        assert!(
+            matches!(sleep_err, KernelError::Plugin { ref code, .. } if code == "workspace_resetting")
+        );
+        assert_eq!(plugin_error_status("workspace_resetting"), 409);
+        assert_eq!(plugin_error_status("workspace_reset"), 409);
+
+        storage.entries.lock().unwrap().insert(
+            ("compute_cf_owner".to_owned(), sid.to_owned()),
+            json!({ "state": "promoting", "since": now_ms().max(1), "reset_gen": 1 }),
+        );
+        let prom_err = kernel
+            .call_service(
+                services::WORKSPACE,
+                "set_hydration",
+                Payload::json(&json!({ "session_id": sid, "hydration": replacement_seed }))
+                    .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(prom_err, KernelError::Plugin { ref code, .. } if code == "promotion_in_progress")
+        );
+
+        storage.entries.lock().unwrap().insert(
+            ("compute_cf_owner".to_owned(), sid.to_owned()),
+            json!({ "state": "vfs", "reset_gen": 1 }),
+        );
+        let stored: Option<RepoHydration> = kernel
+            .call_service(
+                services::WORKSPACE,
+                "get_hydration",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert_eq!(
+            stored.and_then(|h| h.remote_url).as_deref(),
+            Some("https://example.invalid/initial.git")
+        );
     });
 }

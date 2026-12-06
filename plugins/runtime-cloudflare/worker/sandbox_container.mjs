@@ -193,10 +193,11 @@ export function createSandboxContainer(BaseClass) {
           meta_sha256 TEXT,
           sleep_error TEXT,
           sleep_retry_count INTEGER NOT NULL DEFAULT 0,
+          reset_gen INTEGER NOT NULL DEFAULT 0,
           updated_at INTEGER NOT NULL DEFAULT 0
         )
       `);
-      for (const col of ["meta_r2_key TEXT", "meta_sha256 TEXT"]) {
+      for (const col of ["meta_r2_key TEXT", "meta_sha256 TEXT", "reset_gen INTEGER NOT NULL DEFAULT 0"]) {
         try {
           sql.exec(`ALTER TABLE workspace_lifecycle ADD COLUMN ${col}`);
         } catch (_) {}
@@ -227,6 +228,7 @@ export function createSandboxContainer(BaseClass) {
         meta_sha256: r.meta_sha256 ?? null,
         sleep_error: r.sleep_error ?? null,
         sleep_retry_count: Number(r.sleep_retry_count || 0),
+        reset_gen: Number(r.reset_gen || 0),
         updated_at: Number(r.updated_at || 0),
       };
     }
@@ -238,8 +240,9 @@ export function createSandboxContainer(BaseClass) {
         `INSERT INTO workspace_lifecycle (
           id, session_id, last_admitted_generation, restore_pending, clear_pending,
           snapshot_kind, snapshot_r2_key, snapshot_sha256, snapshot_bytes,
-          snapshot_generation, meta_r2_key, meta_sha256, sleep_error, sleep_retry_count, updated_at
-        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          snapshot_generation, meta_r2_key, meta_sha256, sleep_error, sleep_retry_count,
+          reset_gen, updated_at
+        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           session_id = excluded.session_id,
           last_admitted_generation = excluded.last_admitted_generation,
@@ -254,6 +257,7 @@ export function createSandboxContainer(BaseClass) {
           meta_sha256 = excluded.meta_sha256,
           sleep_error = excluded.sleep_error,
           sleep_retry_count = excluded.sleep_retry_count,
+          reset_gen = excluded.reset_gen,
           updated_at = excluded.updated_at`,
         state.session_id,
         state.last_admitted_generation ?? null,
@@ -268,6 +272,7 @@ export function createSandboxContainer(BaseClass) {
         state.meta_sha256 ?? null,
         state.sleep_error ?? null,
         Number(state.sleep_retry_count || 0),
+        Number(state.reset_gen || 0),
         now,
       );
     }
@@ -287,6 +292,7 @@ export function createSandboxContainer(BaseClass) {
         meta_sha256: null,
         sleep_error: null,
         sleep_retry_count: 0,
+        reset_gen: 0,
       };
     }
 
@@ -1026,14 +1032,35 @@ export function createSandboxContainer(BaseClass) {
       return errorJsonResponse(status, code, errText);
     }
 
-    async performClear() {
+    async performClear(incomingResetGen = null) {
       const container = this.ctx.container;
       const row = this.readLifecycleRow();
       const baseRow = row ? { ...row } : this.defaultRow(this.sessionId);
       if (this.sessionId && baseRow.session_id === "unknown") {
         baseRow.session_id = this.sessionId;
       }
-      this.writeLifecycleRow({ ...baseRow, clear_pending: true });
+      const storedResetGen = Number(baseRow.reset_gen || 0);
+      if (incomingResetGen !== null && storedResetGen > 0) {
+        if (incomingResetGen < storedResetGen) {
+          return Response.json({
+            ok: true,
+            obsolete: true,
+            reset_gen: storedResetGen,
+          });
+        }
+        if (incomingResetGen === storedResetGen && !baseRow.clear_pending) {
+          return Response.json({
+            ok: true,
+            already_cleared: true,
+            reset_gen: storedResetGen,
+          });
+        }
+      }
+      const nextResetGen = incomingResetGen !== null
+        ? Math.max(storedResetGen, incomingResetGen)
+        : storedResetGen;
+      baseRow.reset_gen = nextResetGen;
+      this.writeLifecycleRow({ ...baseRow, clear_pending: true, reset_gen: nextResetGen });
       if (container && container.running) {
         const port = container.getTcpPort(SANDBOX_PORT);
         let resetResp;
@@ -1100,6 +1127,7 @@ export function createSandboxContainer(BaseClass) {
         meta_sha256: null,
         sleep_error: null,
         sleep_retry_count: 0,
+        reset_gen: nextResetGen,
       });
       await this.clearPreUpgradeRetry();
       this.hydrated = false;
@@ -1494,11 +1522,41 @@ export function createSandboxContainer(BaseClass) {
         return await promise;
       }
       if (url.pathname === "/__sandbox/clear") {
+        let incomingResetGen = null;
+        const headerGen = request.headers.get("x-nacho-reset-gen");
+        if (headerGen !== null) {
+          const trimmed = headerGen.trim();
+          const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+          if (!Number.isSafeInteger(parsed)) {
+            return errorJsonResponse(400, "invalid_reset_gen", "invalid x-nacho-reset-gen header");
+          }
+          incomingResetGen = parsed;
+        } else if (request.method === "POST") {
+          const rawBody = await request.text();
+          if (rawBody.trim().length > 0) {
+            let body;
+            try {
+              body = JSON.parse(rawBody);
+            } catch (_) {
+              return errorJsonResponse(400, "invalid_reset_gen", "invalid JSON body on clear");
+            }
+            if (body && typeof body === "object" && body.reset_gen !== undefined && body.reset_gen !== null) {
+              if (
+                typeof body.reset_gen !== "number"
+                || !Number.isSafeInteger(body.reset_gen)
+                || body.reset_gen < 0
+              ) {
+                return errorJsonResponse(400, "invalid_reset_gen", "invalid reset_gen in clear body");
+              }
+              incomingResetGen = body.reset_gen;
+            }
+          }
+        }
         if (this.inFlight > 0 || this.admissionClosed || this.sleepPromise || this.clearPromise) {
           return errorJsonResponse(409, "container_busy", "container has in-flight requests");
         }
         this.admissionClosed = true;
-        const promise = this.performClear().finally(() => {
+        const promise = this.performClear(incomingResetGen).finally(() => {
           this.admissionClosed = false;
           if (this.clearPromise === promise) {
             this.clearPromise = null;
@@ -1527,6 +1585,22 @@ export function createSandboxContainer(BaseClass) {
       }
       if (this.admissionClosed || this.sleepPromise || this.clearPromise) {
         return errorJsonResponse(409, "container_busy", "container is sleeping or clearing");
+      }
+      if (url.pathname === "/hydrate") {
+        const storedResetGen = Number(this.readLifecycleRow()?.reset_gen || 0);
+        if (storedResetGen > 0) {
+          const rawHeader = request.headers.get("x-nacho-reset-gen");
+          const parsed = rawHeader !== null && /^\d+$/.test(rawHeader.trim())
+            ? Number(rawHeader.trim())
+            : null;
+          if (parsed === null || !Number.isSafeInteger(parsed) || parsed < storedResetGen) {
+            return errorJsonResponse(
+              409,
+              "workspace_reset",
+              "Session workspace was reset during promotion; retry the request",
+            );
+          }
+        }
       }
       this.inFlight += 1;
       let ticker = null;

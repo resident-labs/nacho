@@ -1776,3 +1776,174 @@ test("direct hydrate/repo streams binary archive without bearer and hydrate/prob
   assert.equal(seen[1].path, "/hydrate/probe");
   assert.equal(seen[1].auth, null);
 });
+
+test("clear stores monotonic reset_gen and refuses stale hydrate before waking sandboxd", async () => {
+  const h = createHarness();
+
+  const clearRes = await h.doInstance.fetch(
+    makeReq("/__sandbox/clear", { method: "POST", body: { reset_gen: 2 } }),
+  );
+  assert.equal(clearRes.status, 200);
+
+  for (const headers of [
+    { "content-type": "application/json", "x-nacho-reset-gen": "0" },
+    { "content-type": "application/json", "x-nacho-reset-gen": "1" },
+    { "content-type": "application/json" },
+  ]) {
+    const staleResp = await h.doInstance.fetch(
+      new Request("https://sandbox.internal/hydrate", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ files: { "old.txt": "stale" } }),
+      }),
+    );
+    assert.equal(staleResp.status, 409);
+    const body = await staleResp.json();
+    assert.equal(body.code, "workspace_reset");
+  }
+  assert.equal(h.container.state.startCount, 0);
+
+  const lowerClearRes = await h.doInstance.fetch(
+    makeReq("/__sandbox/clear", { method: "POST", body: { reset_gen: 1 } }),
+  );
+  assert.equal(lowerClearRes.status, 200);
+  const lowerBody = await lowerClearRes.json();
+  assert.equal(lowerBody.ok, true);
+  assert.equal(lowerBody.obsolete, true);
+  assert.equal(lowerBody.reset_gen, 2);
+  const stillStale = await h.doInstance.fetch(
+    new Request("https://sandbox.internal/hydrate", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-nacho-reset-gen": "1" },
+      body: JSON.stringify({ files: { "old.txt": "stale" } }),
+    }),
+  );
+  assert.equal(stillStale.status, 409);
+  assert.equal((await stillStale.json()).code, "workspace_reset");
+  assert.equal(h.container.state.startCount, 0);
+
+  const currentResp = await h.doInstance.fetch(
+    new Request("https://sandbox.internal/hydrate", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-nacho-reset-gen": "2" },
+      body: JSON.stringify({ files: { "fresh.txt": "ok" } }),
+    }),
+  );
+  assert.equal(currentResp.status, 200);
+  assert.equal(h.container.state.startCount, 1);
+  await h.flushPending();
+
+  const destroysBeforeStale = h.container.state.destroyCount;
+  const obsoleteClear = await h.doInstance.fetch(
+    new Request("https://sandbox.internal/__sandbox/clear", {
+      method: "POST",
+      headers: { "x-nacho-reset-gen": "1" },
+    }),
+  );
+  assert.equal(obsoleteClear.status, 200);
+  const obsJson = await obsoleteClear.json();
+  assert.equal(obsJson.ok, true);
+  assert.equal(obsJson.obsolete, true);
+  assert.equal(obsJson.reset_gen, 2);
+  assert.equal(h.container.state.destroyCount, destroysBeforeStale);
+  assert.equal(h.container.running, true);
+  const listAfterObsolete = await h.doInstance.fetch(
+    makeReq("/files/list", { method: "POST", body: {} }),
+  );
+  assert.equal(listAfterObsolete.status, 200);
+
+  const sameGenClear = await h.doInstance.fetch(
+    new Request("https://sandbox.internal/__sandbox/clear", {
+      method: "POST",
+      headers: { "x-nacho-reset-gen": "2" },
+    }),
+  );
+  assert.equal(sameGenClear.status, 200);
+  const sameJson = await sameGenClear.json();
+  assert.equal(sameJson.ok, true);
+  assert.equal(sameJson.already_cleared, true);
+  assert.equal(sameJson.reset_gen, 2);
+  assert.equal(h.container.state.destroyCount, destroysBeforeStale);
+  assert.equal(h.container.running, true);
+  await h.flushPending();
+});
+
+test("clear rejects malformed reset_gen with 400 and refuses busy admission when work enters before claim", async () => {
+  const h = createHarness();
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  const destroysBefore = h.container.state.destroyCount;
+
+  for (const badReq of [
+    new Request("https://sandbox.internal/__sandbox/clear", {
+      method: "POST",
+      headers: { "x-nacho-reset-gen": "not-a-number" },
+    }),
+    new Request("https://sandbox.internal/__sandbox/clear", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reset_gen: -5 }),
+    }),
+    new Request("https://sandbox.internal/__sandbox/clear", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{bad-json",
+    }),
+  ]) {
+    const resp = await h.doInstance.fetch(badReq);
+    assert.equal(resp.status, 400);
+    assert.equal((await resp.json()).code, "invalid_reset_gen");
+  }
+  assert.equal(h.container.state.destroyCount, destroysBefore);
+  assert.equal(h.doInstance.admissionClosed, false);
+
+  let releaseExec;
+  const execStarted = new Promise((resolve) => {
+    const origGetTcpPort = h.container.getTcpPort.bind(h.container);
+    h.container.getTcpPort = () => {
+      const port = origGetTcpPort();
+      return {
+        async fetch(req) {
+          if (new URL(req.url).pathname === "/exec") {
+            resolve();
+            await new Promise((r) => {
+              releaseExec = r;
+            });
+          }
+          return port.fetch(req);
+        },
+      };
+    };
+  });
+
+  let releaseBody;
+  const slowBody = new ReadableStream({
+    start(controller) {
+      releaseBody = () => {
+        controller.enqueue(new TextEncoder().encode(JSON.stringify({ reset_gen: 3 })));
+        controller.close();
+      };
+    },
+  });
+  const clearPromise = h.doInstance.fetch(
+    new Request("https://sandbox.internal/__sandbox/clear", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: slowBody,
+      duplex: "half",
+    }),
+  );
+
+  const execPromise = h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo hi" } }));
+  await execStarted;
+  releaseBody();
+
+  const busyResp = await clearPromise;
+  assert.equal(busyResp.status, 409);
+  assert.equal((await busyResp.json()).code, "container_busy");
+  assert.equal(h.container.state.destroyCount, destroysBefore);
+
+  releaseExec();
+  const execResp = await execPromise;
+  assert.equal(execResp.status, 200);
+  await h.flushPending();
+});

@@ -345,13 +345,14 @@ impl SandboxBackend for CfSandboxBackend {
         session_id: &'a str,
         files: BTreeMap<String, String>,
         hydration: Option<RepoHydration>,
+        reset_gen: u64,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             if container_cf::needs_ensure_hydration(&self.env, session_id)
                 .await
                 .map_err(|err| KernelError::plugin(&err.code, err.message))?
             {
-                container_cf::hydrate_for_ensure(&self.env, session_id, files, hydration)
+                container_cf::hydrate_for_ensure(&self.env, session_id, files, hydration, reset_gen)
                     .await
                     .map_err(|err| KernelError::plugin(&err.code, err.message))?;
             }
