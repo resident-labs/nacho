@@ -1,4 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::too_many_lines
+)]
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -19,10 +24,10 @@ use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, P
 use serde_json::{Value, json};
 
 use crate::compute_ops::{
-    CF_COMPUTE_SERVICE, HealthIdentity, clear_session_promoted, ensure_session,
-    is_session_promoted, is_session_promoted_kernel, mark_session_promoted, parse_deployment_kind,
-    parse_health_identity, provider_capabilities, provider_tier, requires_container_wake,
-    should_hydrate_on_ensure, sync_workspace_payload, unpin_session,
+    CF_COMPUTE_SERVICE, HealthIdentity, PROMOTION_STALE_MS, WorkspaceOwner, clear_session_promoted,
+    ensure_session, is_session_promoted, now_ms, parse_deployment_kind, parse_health_identity,
+    provider_capabilities, provider_tier, requires_container_wake, set_workspace_owner,
+    should_hydrate_on_ensure, sync_workspace_payload, unpin_session, workspace_owner_kernel,
 };
 use crate::shell::ShellRunOutcome;
 use crate::workspace_router::{CfSandboxPlugin, SandboxBackend};
@@ -355,8 +360,7 @@ fn boot_ctx_with_storage(storage: Arc<SharedKvStorage>) -> Context {
     });
     run(kernel.register_plugin(storage, Payload::empty())).unwrap();
     run(kernel.register_plugin(cap.clone(), Payload::empty())).unwrap();
-    let out = cap.ctx.lock().unwrap().clone().unwrap();
-    out
+    cap.ctx.lock().unwrap().clone().unwrap()
 }
 
 #[test]
@@ -369,7 +373,9 @@ fn promotion_flag_persists_across_kernels_and_clears_on_reset() {
         assert!(!is_session_promoted(&light_ctx, "sess-p").await.unwrap());
         assert!(!is_session_promoted(&full_ctx, "sess-p").await.unwrap());
 
-        mark_session_promoted(&light_ctx, "sess-p").await.unwrap();
+        set_workspace_owner(&light_ctx, "sess-p", WorkspaceOwner::Container)
+            .await
+            .unwrap();
         assert!(is_session_promoted(&light_ctx, "sess-p").await.unwrap());
         assert!(is_session_promoted(&full_ctx, "sess-p").await.unwrap());
 
@@ -384,6 +390,9 @@ struct FakeSandboxBackend {
     files: Arc<Mutex<BTreeMap<String, String>>>,
     exec_calls: Arc<Mutex<Vec<ExecRequest>>>,
     promote_calls: Arc<AtomicUsize>,
+    promote_gate: Arc<Mutex<Option<futures_channel::oneshot::Receiver<()>>>>,
+    isolate_js_gate: Arc<Mutex<Option<futures_channel::oneshot::Receiver<()>>>>,
+    isolate_js_writes: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl SandboxBackend for FakeSandboxBackend {
@@ -452,6 +461,10 @@ impl SandboxBackend for FakeSandboxBackend {
         _hydration: Option<RepoHydration>,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            let gate = self.promote_gate.lock().unwrap().take();
+            if let Some(rx) = gate {
+                let _ = rx.await;
+            }
             self.promote_calls.fetch_add(1, Ordering::SeqCst);
             let mut dst = self.files.lock().unwrap();
             if dst.is_empty() {
@@ -494,12 +507,17 @@ impl SandboxBackend for FakeSandboxBackend {
         &'a self,
         _req: ExecRequest,
     ) -> BoxFuture<'a, Result<ExecResult, KernelError>> {
-        Box::pin(async {
+        Box::pin(async move {
+            let gate = self.isolate_js_gate.lock().unwrap().take();
+            if let Some(rx) = gate {
+                let _ = rx.await;
+            }
+            let file_changes = self.isolate_js_writes.lock().unwrap().clone();
             Ok(ExecResult {
                 stdout: "isolate-js-ok".to_owned(),
                 stderr: String::new(),
                 exit_code: 0,
-                file_changes: BTreeMap::new(),
+                file_changes,
                 deleted_files: Vec::new(),
                 backend_used: "cf-isolate".to_owned(),
             })
@@ -621,7 +639,10 @@ fn mounted_router_switches_workspace_and_codemode_to_container_and_unpins_withou
             .filter(|(ns, _)| ns != "compute_cf_owner")
             .count();
         assert!(vfs_keys_before >= 1);
-        assert!(!is_session_promoted_kernel(&kernel, sid).await.unwrap());
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs
+        );
 
         let shell_out: CodeModeRunRes = kernel
             .call_service(
@@ -644,7 +665,10 @@ fn mounted_router_switches_workspace_and_codemode_to_container_and_unpins_withou
         assert_eq!(shell_out.backend_used, "cf-container");
         assert!(backend.exec_calls.lock().unwrap()[0].workspace_files.is_empty());
         assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 1);
-        assert!(is_session_promoted_kernel(&kernel, sid).await.unwrap());
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Container
+        );
 
         let read_seeded: ReadFileRes = kernel
             .call_service(
@@ -733,7 +757,10 @@ fn mounted_router_switches_workspace_and_codemode_to_container_and_unpins_withou
 
         unpin_session(&kernel, sid).await.unwrap();
         assert_eq!(cf_clear.clears.load(Ordering::SeqCst), 1);
-        assert!(!is_session_promoted_kernel(&kernel, sid).await.unwrap());
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs
+        );
         assert!(backend.files.lock().unwrap().is_empty());
     });
 }
@@ -787,7 +814,10 @@ fn xargs_external_command_triggers_needs_container_promotes_and_leaves_vfs_untou
             .unwrap();
         assert_eq!(run_res.backend_used, "cf-container");
         assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 1);
-        assert!(is_session_promoted_kernel(&kernel, sid).await.unwrap());
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Container
+        );
 
         let read_cksum: ReadFileRes = kernel
             .call_service(
@@ -814,5 +844,262 @@ fn xargs_external_command_triggers_needs_container_promotes_and_leaves_vfs_untou
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         assert_eq!(vfs_snapshot_after, vfs_snapshot_before);
+    });
+}
+
+fn vfs_entries(storage: &SharedKvStorage) -> BTreeMap<(String, String), Value> {
+    storage
+        .entries
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|((ns, _), _)| ns != "compute_cf_owner")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+#[test]
+fn overlapping_write_file_during_paused_promote_lands_in_container_not_vfs() {
+    run(async {
+        let (kernel, storage, backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-overlap-write";
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "prep.txt".to_owned(),
+                    content: "seed-v1".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vfs_before = vfs_entries(&storage);
+
+        let (prom_tx, prom_rx) = futures_channel::oneshot::channel();
+        *backend.promote_gate.lock().unwrap() = Some(prom_rx);
+
+        let mut promote_fut = Box::pin(kernel.call_service(
+            services::WORKSPACE,
+            "promote",
+            Payload::json(&json!({ "session_id": sid })).unwrap(),
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(promote_fut.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Promoting { .. }
+        ));
+
+        let mut write_fut = Box::pin(kernel.call_service(
+            services::WORKSPACE,
+            "write_file",
+            Payload::json(&WriteFileReq {
+                session_id: sid.to_owned(),
+                path: "concurrent.txt".to_owned(),
+                content: "container-bound".to_owned(),
+            })
+            .unwrap(),
+        ));
+        assert!(write_fut.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(vfs_entries(&storage), vfs_before);
+
+        prom_tx.send(()).unwrap();
+        let (prom_res, write_res) = futures_util::future::join(promote_fut, write_fut).await;
+        prom_res.unwrap();
+        write_res.unwrap();
+
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Container
+        );
+        let container_files = backend.files.lock().unwrap().clone();
+        assert_eq!(
+            container_files.get("prep.txt").map(String::as_str),
+            Some("seed-v1")
+        );
+        assert_eq!(
+            container_files.get("concurrent.txt").map(String::as_str),
+            Some("container-bound")
+        );
+        assert_eq!(vfs_entries(&storage), vfs_before);
+    });
+}
+
+#[test]
+fn paused_isolate_run_finishing_after_promoting_commits_nothing_and_returns_retryable_error() {
+    run(async {
+        let (kernel, storage, backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-overlap-isolate";
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "prep.txt".to_owned(),
+                    content: "seed-v1".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vfs_before = vfs_entries(&storage);
+
+        backend
+            .isolate_js_writes
+            .lock()
+            .unwrap()
+            .insert("stale-js.txt".to_owned(), "must-not-land".to_owned());
+        let (js_tx, js_rx) = futures_channel::oneshot::channel();
+        *backend.isolate_js_gate.lock().unwrap() = Some(js_rx);
+        let (prom_tx, prom_rx) = futures_channel::oneshot::channel();
+        *backend.promote_gate.lock().unwrap() = Some(prom_rx);
+
+        let mut js_fut = Box::pin(kernel.call_service(
+            services::CODEMODE,
+            "run",
+            Payload::json(&CodeModeRunReq {
+                session_id: sid.to_owned(),
+                code: "fs.writeFile('stale-js.txt', 'must-not-land')".to_owned(),
+                language: "js".to_owned(),
+                backend: ExecBackendHint::Auto,
+                timeout_ms: None,
+                cwd: None,
+            })
+            .unwrap(),
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(js_fut.as_mut().poll(&mut cx).is_pending());
+
+        let mut promote_fut = Box::pin(kernel.call_service(
+            services::WORKSPACE,
+            "promote",
+            Payload::json(&json!({ "session_id": sid })).unwrap(),
+        ));
+        assert!(promote_fut.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Promoting { .. }
+        ));
+
+        js_tx.send(()).unwrap();
+        let js_err = js_fut.await.unwrap_err();
+        assert!(
+            matches!(js_err, KernelError::Plugin { ref code, .. } if code == "promotion_in_progress")
+        );
+        assert_eq!(vfs_entries(&storage), vfs_before);
+
+        prom_tx.send(()).unwrap();
+        promote_fut.await.unwrap();
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Container
+        );
+        assert!(!backend.files.lock().unwrap().contains_key("stale-js.txt"));
+        assert_eq!(vfs_entries(&storage), vfs_before);
+    });
+}
+
+#[test]
+fn stale_promoting_state_older_than_two_minutes_allows_next_promote_takeover() {
+    run(async {
+        let (kernel, storage, backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-stale-promote";
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "prep.txt".to_owned(),
+                    content: "from-vfs".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let stale_since = now_ms().saturating_sub(PROMOTION_STALE_MS + 5_000);
+        storage.entries.lock().unwrap().insert(
+            ("compute_cf_owner".to_owned(), sid.to_owned()),
+            json!({ "state": "promoting", "since": stale_since }),
+        );
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "promote",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Container
+        );
+        assert_eq!(
+            backend.files.lock().unwrap().get("prep.txt").map(String::as_str),
+            Some("from-vfs")
+        );
+    });
+}
+
+#[test]
+fn js_with_container_backend_fails_before_promotion() {
+    run(async {
+        let (kernel, _storage, backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-js-container";
+
+        let exec_err = kernel
+            .call_service(
+                services::EXEC,
+                "exec",
+                Payload::json(&ExecRequest {
+                    session_id: sid.to_owned(),
+                    code: "return 1;".to_owned(),
+                    language: "js".to_owned(),
+                    workspace_files: BTreeMap::new(),
+                    backend: ExecBackendHint::Container,
+                    timeout_ms: 5_000,
+                    cwd: None,
+                    hydration: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(exec_err, KernelError::Plugin { ref code, .. } if code == "js_unavailable_after_promotion")
+        );
+
+        let cm_err = kernel
+            .call_service(
+                services::CODEMODE,
+                "run",
+                Payload::json(&CodeModeRunReq {
+                    session_id: sid.to_owned(),
+                    code: "return 1;".to_owned(),
+                    language: "javascript".to_owned(),
+                    backend: ExecBackendHint::Container,
+                    timeout_ms: None,
+                    cwd: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(cm_err, KernelError::Plugin { ref code, .. } if code == "js_unavailable_after_promotion")
+        );
+        assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 0);
+        assert!(backend.exec_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs
+        );
     });
 }

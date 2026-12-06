@@ -97,8 +97,14 @@ async fn handle_ensure(
     req: ComputeEnsureReq,
 ) -> Result<Payload, KernelError> {
     let has_container = container_cf::has_container_binding(env);
-    let promoted = compute_ops::is_session_promoted(ctx, &req.session_id).await?;
-    let effective_req = if promoted {
+    let mut owner = compute_ops::workspace_owner(ctx, &req.session_id).await?;
+    if matches!(owner, compute_ops::WorkspaceOwner::Promoting { .. })
+        && !compute_ops::requires_container_wake(&req)
+    {
+        owner = compute_ops::wait_for_promotion_settle(ctx, &req.session_id).await?;
+    }
+    let already_container = owner == compute_ops::WorkspaceOwner::Container;
+    let effective_req = if already_container {
         ComputeEnsureReq {
             min_tier: Some(ComputeTier::Container),
             ..req
@@ -107,7 +113,7 @@ async fn handle_ensure(
         req
     };
     let res = compute_ops::ensure_session(effective_req, has_container, |sid| async move {
-        if !promoted {
+        if !already_container {
             call_void(
                 ctx,
                 services::WORKSPACE,
@@ -207,7 +213,8 @@ async fn handle_import_workspace(
     ctx: &Context,
     req: WorkspaceImportReq,
 ) -> Result<Payload, KernelError> {
-    if compute_ops::is_session_promoted(ctx, &req.session_id).await? {
+    if compute_ops::workspace_owner(ctx, &req.session_id).await? != compute_ops::WorkspaceOwner::Vfs
+    {
         tracing::info!(
             session_id = %req.session_id,
             "ignoring baseline workspace import for already-promoted session"

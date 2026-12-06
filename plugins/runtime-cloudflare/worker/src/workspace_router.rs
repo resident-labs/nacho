@@ -14,12 +14,15 @@ use nacho_contracts::workspace::{
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::{Value, json};
 
-use crate::compute_ops;
+use crate::compute_ops::{self, WorkspaceOwner};
 use crate::shell::{self, ShellRunOutcome};
 
 const PLUGIN_ID: &str = "nacho.cf.sandbox";
 const VERSION: &str = "0.1.0";
+const ISOLATE_TIMEOUT_MS: u64 = 15_000;
+const AUTO_TIMEOUT_MS: u64 = 180_000;
 const DEFAULT_CONTAINER_TIMEOUT_MS: u64 = 180_000;
+const MAX_TIMEOUT_MS: u64 = 600_000;
 const NEEDS_CONTAINER_CODE: &str = "needs_container";
 
 pub trait SandboxBackend: Send + Sync + 'static {
@@ -187,10 +190,7 @@ impl<B: SandboxBackend> CfSandboxPlugin<B> {
             .ok_or_else(|| KernelError::plugin("not_mounted", "cf sandbox is not mounted"))
     }
 
-    async fn promote(&self, ctx: &Context, session_id: &str) -> Result<(), KernelError> {
-        if compute_ops::is_session_promoted(ctx, session_id).await? {
-            return Ok(());
-        }
+    async fn run_promotion_handoff(&self, session_id: &str) -> Result<(), KernelError> {
         let snap_req = Payload::json(&SnapshotReq {
             session_id: session_id.to_owned(),
         })?;
@@ -209,8 +209,34 @@ impl<B: SandboxBackend> CfSandboxPlugin<B> {
             .parse_json()?;
         self.backend
             .promote_checkout(session_id, snap.files, hydration)
-            .await?;
-        compute_ops::mark_session_promoted(ctx, session_id).await
+            .await
+    }
+
+    async fn promote(&self, ctx: &Context, session_id: &str) -> Result<(), KernelError> {
+        match compute_ops::workspace_owner(ctx, session_id).await? {
+            WorkspaceOwner::Container => return Ok(()),
+            WorkspaceOwner::Promoting { since } if !compute_ops::is_promotion_stale(since) => {
+                match compute_ops::wait_for_promotion_settle(ctx, session_id).await? {
+                    WorkspaceOwner::Container => return Ok(()),
+                    WorkspaceOwner::Promoting { since: s }
+                        if !compute_ops::is_promotion_stale(s) =>
+                    {
+                        return Err(compute_ops::promotion_in_progress_err());
+                    }
+                    WorkspaceOwner::Vfs | WorkspaceOwner::Promoting { .. } => {}
+                }
+            }
+            WorkspaceOwner::Vfs | WorkspaceOwner::Promoting { .. } => {}
+        }
+        let promoting = WorkspaceOwner::Promoting {
+            since: compute_ops::now_ms(),
+        };
+        compute_ops::set_workspace_owner(ctx, session_id, promoting).await?;
+        if let Err(err) = self.run_promotion_handoff(session_id).await {
+            let _ = compute_ops::set_workspace_owner(ctx, session_id, WorkspaceOwner::Vfs).await;
+            return Err(err);
+        }
+        compute_ops::set_workspace_owner(ctx, session_id, WorkspaceOwner::Container).await
     }
 }
 
@@ -348,30 +374,166 @@ fn is_needs_container_err(err: &KernelError) -> bool {
     }
 }
 
+fn effective_isolate_timeout_ms(backend: ExecBackendHint, requested: Option<u64>) -> u64 {
+    let default_ms = match backend {
+        ExecBackendHint::Isolate | ExecBackendHint::LocalWasm => ISOLATE_TIMEOUT_MS,
+        ExecBackendHint::Container => DEFAULT_CONTAINER_TIMEOUT_MS,
+        ExecBackendHint::Auto => AUTO_TIMEOUT_MS,
+    };
+    requested.unwrap_or(default_ms).clamp(1_000, MAX_TIMEOUT_MS)
+}
+
+async fn resolve_settled_owner(
+    ctx: &Context,
+    session_id: &str,
+) -> Result<WorkspaceOwner, KernelError> {
+    match compute_ops::workspace_owner(ctx, session_id).await? {
+        WorkspaceOwner::Promoting { .. } => {
+            compute_ops::wait_for_promotion_settle(ctx, session_id).await
+        }
+        other => Ok(other),
+    }
+}
+
+async fn commit_isolate_changes<B: SandboxBackend>(
+    plugin: &CfSandboxPlugin<B>,
+    session_id: &str,
+    changes: BTreeMap<String, String>,
+    deleted: Vec<String>,
+) -> Result<(Vec<String>, Vec<String>), KernelError> {
+    let mut modified_paths = Vec::with_capacity(changes.len());
+    for (path, content) in changes {
+        let req = WriteFileReq {
+            session_id: session_id.to_owned(),
+            path: path.clone(),
+            content,
+        };
+        let _ = plugin
+            .inner
+            .invoke_service(services::WORKSPACE, "write_file", Payload::json(&req)?)
+            .await?;
+        modified_paths.push(path);
+    }
+    let mut deleted_paths = Vec::with_capacity(deleted.len());
+    for path in deleted {
+        let req = DeleteFileReq {
+            session_id: session_id.to_owned(),
+            path: path.clone(),
+        };
+        let _ = plugin
+            .inner
+            .invoke_service(services::WORKSPACE, "delete_file", Payload::json(&req)?)
+            .await?;
+        deleted_paths.push(path);
+    }
+    Ok((modified_paths, deleted_paths))
+}
+
+async fn run_isolate_exec<B: SandboxBackend>(
+    plugin: &CfSandboxPlugin<B>,
+    req: ExecRequest,
+) -> Result<ExecResult, KernelError> {
+    if is_shell(&req.language) {
+        run_isolate_shell(plugin, req).await
+    } else if compute_ops::is_javascript_language(&req.language) {
+        plugin.backend.exec_isolate_js(req).await
+    } else {
+        let lang = req.language;
+        Ok(error_exec_result(
+            format!(
+                "Cloudflare sandbox runs JavaScript (language: \"js\") via code_exec or POSIX shell commands via run_command. Unsupported language: {lang}"
+            ),
+            "cf-isolate",
+        ))
+    }
+}
+
+async fn run_isolate_codemode<B: SandboxBackend>(
+    plugin: &CfSandboxPlugin<B>,
+    ctx: &Context,
+    req: CodeModeRunReq,
+) -> Result<Payload, KernelError> {
+    let snap: SnapshotRes = plugin
+        .inner
+        .invoke_service(
+            services::WORKSPACE,
+            "snapshot",
+            Payload::json(&SnapshotReq {
+                session_id: req.session_id.clone(),
+            })?,
+        )
+        .await?
+        .parse_json()?;
+    let hydration: Option<RepoHydration> = plugin
+        .inner
+        .invoke_service(
+            services::WORKSPACE,
+            "get_hydration",
+            Payload::json(&SnapshotReq {
+                session_id: req.session_id.clone(),
+            })?,
+        )
+        .await?
+        .parse_json()?;
+    let exec_req = ExecRequest {
+        session_id: req.session_id.clone(),
+        code: req.code.clone(),
+        language: req.language.clone(),
+        workspace_files: snap.files,
+        backend: req.backend,
+        timeout_ms: effective_isolate_timeout_ms(req.backend, req.timeout_ms),
+        cwd: req.cwd.clone(),
+        hydration,
+    };
+    let result = match run_isolate_exec(plugin, exec_req).await {
+        Ok(out) => out,
+        Err(err) if is_needs_container_err(&err) => {
+            plugin.promote(ctx, &req.session_id).await?;
+            return run_promoted_codemode(plugin, req).await;
+        }
+        Err(err) => return Err(err),
+    };
+    if compute_ops::workspace_owner(ctx, &req.session_id).await? != WorkspaceOwner::Vfs {
+        return Err(compute_ops::promotion_in_progress_err());
+    }
+    let (files_modified, files_deleted) = commit_isolate_changes(
+        plugin,
+        &req.session_id,
+        result.file_changes,
+        result.deleted_files,
+    )
+    .await?;
+    Payload::json(&CodeModeRunRes {
+        stdout: result.stdout,
+        stderr: result.stderr,
+        exit_code: result.exit_code,
+        files_modified,
+        files_deleted,
+        backend_used: result.backend_used,
+    })
+}
+
 async fn dispatch_codemode_run<B: SandboxBackend>(
     plugin: &CfSandboxPlugin<B>,
     ctx: &Context,
     input: Payload,
 ) -> Result<Payload, KernelError> {
     let req: CodeModeRunReq = input.parse_json()?;
-    if compute_ops::is_session_promoted(ctx, &req.session_id).await? {
-        return run_promoted_codemode(plugin, req).await;
-    }
-    if req.backend == ExecBackendHint::Container {
-        plugin.promote(ctx, &req.session_id).await?;
-        return run_promoted_codemode(plugin, req).await;
-    }
-    match plugin
-        .inner
-        .invoke_service(services::CODEMODE, "run", Payload::json(&req)?)
-        .await
+    if compute_ops::is_javascript_language(&req.language)
+        && req.backend == ExecBackendHint::Container
     {
-        Ok(out) => Ok(out),
-        Err(err) if is_needs_container_err(&err) => {
-            plugin.promote(ctx, &req.session_id).await?;
-            run_promoted_codemode(plugin, req).await
+        return Err(compute_ops::js_unavailable_after_promotion_err());
+    }
+    match resolve_settled_owner(ctx, &req.session_id).await? {
+        WorkspaceOwner::Container => run_promoted_codemode(plugin, req).await,
+        WorkspaceOwner::Promoting { .. } => Err(compute_ops::promotion_in_progress_err()),
+        WorkspaceOwner::Vfs => {
+            if req.backend == ExecBackendHint::Container {
+                plugin.promote(ctx, &req.session_id).await?;
+                return run_promoted_codemode(plugin, req).await;
+            }
+            run_isolate_codemode(plugin, ctx, req).await
         }
-        Err(err) => Err(err),
     }
 }
 
@@ -420,29 +582,66 @@ async fn dispatch_exec<B: SandboxBackend>(
         return Err(KernelError::plugin("unknown_method", method));
     }
     let req: ExecRequest = input.parse_json()?;
-    let promoted = compute_ops::is_session_promoted(ctx, &req.session_id).await?;
-    if promoted && compute_ops::is_javascript_language(&req.language) {
+    if compute_ops::is_javascript_language(&req.language)
+        && req.backend == ExecBackendHint::Container
+    {
         return Err(compute_ops::js_unavailable_after_promotion_err());
     }
-    let result = if promoted || req.backend == ExecBackendHint::Container {
-        if !promoted {
-            plugin.promote(ctx, &req.session_id).await?;
+    let result = match resolve_settled_owner(ctx, &req.session_id).await? {
+        WorkspaceOwner::Container => {
+            if compute_ops::is_javascript_language(&req.language) {
+                return Err(compute_ops::js_unavailable_after_promotion_err());
+            }
+            plugin.backend.exec_container(&req).await?
         }
-        plugin.backend.exec_container(&req).await?
-    } else if is_shell(&req.language) {
-        run_isolate_shell(plugin, req).await?
-    } else if compute_ops::is_javascript_language(&req.language) {
-        plugin.backend.exec_isolate_js(req).await?
-    } else {
-        let lang = req.language;
-        error_exec_result(
-            format!(
-                "Cloudflare sandbox runs JavaScript (language: \"js\") via code_exec or POSIX shell commands via run_command. Unsupported language: {lang}"
-            ),
-            "cf-isolate",
-        )
+        WorkspaceOwner::Promoting { .. } => {
+            return Err(compute_ops::promotion_in_progress_err());
+        }
+        WorkspaceOwner::Vfs => {
+            if req.backend == ExecBackendHint::Container {
+                plugin.promote(ctx, &req.session_id).await?;
+                plugin.backend.exec_container(&req).await?
+            } else {
+                run_isolate_exec(plugin, req).await?
+            }
+        }
     };
     Payload::json(&result)
+}
+
+async fn dispatch_workspace<B: SandboxBackend>(
+    plugin: &CfSandboxPlugin<B>,
+    ctx: &Context,
+    method: &str,
+    input: Payload,
+) -> Result<Payload, KernelError> {
+    if method == "promote" {
+        let req: ComputeSessionReq = input.parse_json()?;
+        plugin.promote(ctx, &req.session_id).await?;
+        return Payload::json(&Value::Null);
+    }
+    if matches!(method, "set_hydration" | "get_hydration") {
+        return plugin
+            .inner
+            .invoke_service(services::WORKSPACE, method, input)
+            .await;
+    }
+    if let Some(session_id) = extract_session_id(&input) {
+        return match resolve_settled_owner(ctx, &session_id).await? {
+            WorkspaceOwner::Container => dispatch_promoted_workspace(plugin, method, input).await,
+            WorkspaceOwner::Promoting { .. } => Err(compute_ops::promotion_in_progress_err()),
+            WorkspaceOwner::Vfs => {
+                plugin
+                    .inner
+                    .invoke_service(services::WORKSPACE, method, input)
+                    .await
+            }
+        };
+    }
+    plugin
+        .inner
+        .invoke_service(services::WORKSPACE, method, input)
+        .await
 }
 
 impl<B: SandboxBackend> PluginInstance for CfSandboxPlugin<B> {
@@ -482,19 +681,11 @@ impl<B: SandboxBackend> PluginInstance for CfSandboxPlugin<B> {
             if service == services::EXEC {
                 return dispatch_exec(self, &ctx, method, input).await;
             }
-            if service == services::WORKSPACE && method == "promote" {
-                let req: ComputeSessionReq = input.parse_json()?;
-                self.promote(&ctx, &req.session_id).await?;
-                return Payload::json(&Value::Null);
+            if service == services::WORKSPACE {
+                return dispatch_workspace(self, &ctx, method, input).await;
             }
             if service == services::CODEMODE && method == "run" {
                 return dispatch_codemode_run(self, &ctx, input).await;
-            }
-            if service == services::WORKSPACE
-                && let Some(session_id) = extract_session_id(&input)
-                && compute_ops::is_session_promoted(&ctx, &session_id).await?
-            {
-                return dispatch_promoted_workspace(self, method, input).await;
             }
             self.inner.invoke_service(service, method, input).await
         })

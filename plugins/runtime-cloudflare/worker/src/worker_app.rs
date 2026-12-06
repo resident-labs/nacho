@@ -123,7 +123,8 @@ fn error_response(error: &KernelError) -> worker::Result<Response> {
                 "container_busy"
                 | "clear_pending"
                 | "checkout_uninitialized"
-                | "js_unavailable_after_promotion" => 409,
+                | "js_unavailable_after_promotion"
+                | "promotion_in_progress" => 409,
                 "workspace_too_large" => 413,
                 "sleep_unsupported"
                 | "sleep_snapshot_failed"

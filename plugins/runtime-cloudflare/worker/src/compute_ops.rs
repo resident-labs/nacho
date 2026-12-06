@@ -15,8 +15,63 @@ use serde_json::{Value, json};
 
 pub const CF_PROVIDER_ID: &str = "cloudflare";
 pub const CF_COMPUTE_SERVICE: &str = "service.compute.cloudflare";
+pub const PROMOTION_STALE_MS: u64 = 120_000;
 const OWNER_NAMESPACE: &str = "compute_cf_owner";
 const WORKSPACE_ROOT: &str = "/workspace";
+const PROMOTION_WAIT_MAX_ATTEMPTS: usize = 100;
+#[cfg(target_arch = "wasm32")]
+const PROMOTION_WAIT_STEP_MS: u64 = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceOwner {
+    Vfs,
+    Promoting { since: u64 },
+    Container,
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn now_ms() -> u64 {
+    js_sys::Date::now().max(0.0) as u64
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct YieldOnce(bool);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Future for YieldOnce {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if self.0 {
+            std::task::Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub async fn promotion_poll_delay() {
+    worker::Delay::from(std::time::Duration::from_millis(PROMOTION_WAIT_STEP_MS)).await;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn promotion_poll_delay() {
+    YieldOnce(false).await;
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ComputeRoute<'a> {
@@ -181,7 +236,29 @@ pub fn should_hydrate_on_ensure(
         && (hydrated || (generation.is_some() && generation == hydrated_generation)))
 }
 
-pub async fn is_session_promoted(ctx: &Context, session_id: &str) -> Result<bool, KernelError> {
+fn parse_workspace_owner(value: Option<Value>) -> WorkspaceOwner {
+    let Some(val) = value else {
+        return WorkspaceOwner::Vfs;
+    };
+    if let Some(state) = val.get("state").and_then(Value::as_str) {
+        return match state {
+            "container" => WorkspaceOwner::Container,
+            "promoting" => WorkspaceOwner::Promoting {
+                since: val.get("since").and_then(Value::as_u64).unwrap_or(0),
+            },
+            _ => WorkspaceOwner::Vfs,
+        };
+    }
+    if val.get("promoted").and_then(Value::as_bool) == Some(true) {
+        return WorkspaceOwner::Container;
+    }
+    WorkspaceOwner::Vfs
+}
+
+pub async fn workspace_owner(
+    ctx: &Context,
+    session_id: &str,
+) -> Result<WorkspaceOwner, KernelError> {
     let req = KvGetReq {
         namespace: OWNER_NAMESPACE.to_owned(),
         key: session_id.to_owned(),
@@ -190,33 +267,89 @@ pub async fn is_session_promoted(ctx: &Context, session_id: &str) -> Result<bool
         .call_service(services::STORAGE, "kv_get", Payload::json(&req)?)
         .await?;
     let res: KvGetRes = out.parse_json()?;
-    Ok(res
-        .value
-        .and_then(|v| v.get("promoted").and_then(Value::as_bool))
-        .unwrap_or(false))
+    Ok(parse_workspace_owner(res.value))
 }
 
-pub async fn mark_session_promoted(ctx: &Context, session_id: &str) -> Result<(), KernelError> {
-    let req = KvPutReq {
+pub async fn workspace_owner_kernel(
+    kernel: &Kernel,
+    session_id: &str,
+) -> Result<WorkspaceOwner, KernelError> {
+    let req = KvGetReq {
         namespace: OWNER_NAMESPACE.to_owned(),
         key: session_id.to_owned(),
-        value: json!({ "promoted": true }),
     };
-    let _ = ctx
-        .call_service(services::STORAGE, "kv_put", Payload::json(&req)?)
+    let out = kernel
+        .call_service(services::STORAGE, "kv_get", Payload::json(&req)?)
         .await?;
+    let res: KvGetRes = out.parse_json()?;
+    Ok(parse_workspace_owner(res.value))
+}
+
+pub async fn set_workspace_owner(
+    ctx: &Context,
+    session_id: &str,
+    owner: WorkspaceOwner,
+) -> Result<(), KernelError> {
+    match owner {
+        WorkspaceOwner::Vfs => {
+            let req = KvDeleteReq {
+                namespace: OWNER_NAMESPACE.to_owned(),
+                key: session_id.to_owned(),
+            };
+            let _ = ctx
+                .call_service(services::STORAGE, "kv_delete", Payload::json(&req)?)
+                .await?;
+        }
+        WorkspaceOwner::Promoting { since } => {
+            let req = KvPutReq {
+                namespace: OWNER_NAMESPACE.to_owned(),
+                key: session_id.to_owned(),
+                value: json!({ "state": "promoting", "since": since }),
+            };
+            let _ = ctx
+                .call_service(services::STORAGE, "kv_put", Payload::json(&req)?)
+                .await?;
+        }
+        WorkspaceOwner::Container => {
+            let req = KvPutReq {
+                namespace: OWNER_NAMESPACE.to_owned(),
+                key: session_id.to_owned(),
+                value: json!({ "state": "container" }),
+            };
+            let _ = ctx
+                .call_service(services::STORAGE, "kv_put", Payload::json(&req)?)
+                .await?;
+        }
+    }
     Ok(())
+}
+
+pub fn is_promotion_stale(since: u64) -> bool {
+    now_ms().saturating_sub(since) >= PROMOTION_STALE_MS
+}
+
+pub async fn wait_for_promotion_settle(
+    ctx: &Context,
+    session_id: &str,
+) -> Result<WorkspaceOwner, KernelError> {
+    for _ in 0..PROMOTION_WAIT_MAX_ATTEMPTS {
+        let owner = workspace_owner(ctx, session_id).await?;
+        match owner {
+            WorkspaceOwner::Promoting { since } if !is_promotion_stale(since) => {
+                promotion_poll_delay().await;
+            }
+            settled => return Ok(settled),
+        }
+    }
+    workspace_owner(ctx, session_id).await
+}
+
+pub async fn is_session_promoted(ctx: &Context, session_id: &str) -> Result<bool, KernelError> {
+    Ok(workspace_owner(ctx, session_id).await? == WorkspaceOwner::Container)
 }
 
 pub async fn clear_session_promoted(ctx: &Context, session_id: &str) -> Result<(), KernelError> {
-    let req = KvDeleteReq {
-        namespace: OWNER_NAMESPACE.to_owned(),
-        key: session_id.to_owned(),
-    };
-    let _ = ctx
-        .call_service(services::STORAGE, "kv_delete", Payload::json(&req)?)
-        .await?;
-    Ok(())
+    set_workspace_owner(ctx, session_id, WorkspaceOwner::Vfs).await
 }
 
 pub fn is_javascript_language(language: &str) -> bool {
@@ -233,22 +366,11 @@ pub fn js_unavailable_after_promotion_err() -> KernelError {
     )
 }
 
-pub async fn is_session_promoted_kernel(
-    kernel: &Kernel,
-    session_id: &str,
-) -> Result<bool, KernelError> {
-    let req = KvGetReq {
-        namespace: OWNER_NAMESPACE.to_owned(),
-        key: session_id.to_owned(),
-    };
-    let out = kernel
-        .call_service(services::STORAGE, "kv_get", Payload::json(&req)?)
-        .await?;
-    let res: KvGetRes = out.parse_json()?;
-    Ok(res
-        .value
-        .and_then(|v| v.get("promoted").and_then(Value::as_bool))
-        .unwrap_or(false))
+pub fn promotion_in_progress_err() -> KernelError {
+    KernelError::plugin(
+        "promotion_in_progress",
+        "Session workspace is promoting to container; retry the request",
+    )
 }
 
 pub fn parse_do_error(status: u16, body: &str, default_code: &str) -> (u16, String, String) {
@@ -417,7 +539,7 @@ pub async fn sync_workspace_payload(
         .get("baseline")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if baseline && is_session_promoted_kernel(kernel, session_id).await? {
+    if baseline && workspace_owner_kernel(kernel, session_id).await? != WorkspaceOwner::Vfs {
         return Ok((0, true));
     }
     let mut count = 0_usize;
@@ -446,7 +568,7 @@ pub async fn unpin_session(kernel: &Kernel, session_id: &str) -> Result<Payload,
     let out = kernel
         .call_service(services::COMPUTE, "unpin_session", Payload::json(&req)?)
         .await?;
-    if is_session_promoted_kernel(kernel, session_id).await? {
+    if workspace_owner_kernel(kernel, session_id).await? != WorkspaceOwner::Vfs {
         let clear_req = ComputeSessionReq {
             session_id: session_id.to_owned(),
         };
@@ -1026,6 +1148,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     fn worker_route_dispatch_and_typed_changes_requests_reject_malformed_inputs() {
         assert_eq!(
             classify_compute_route("POST", "/compute/sessions/s1/changes/export"),
