@@ -160,7 +160,7 @@ fn runtime_forwards_get_session_compute_and_status_to_do_authority() {
         responses.push_back(ok_json_response(json!({
             "session_id": "s-do",
             "override_provider_id": null,
-            "pin": active_pin("s-do", "cf-container")
+            "pin": active_pin("s-do", "cloudflare")
         })));
         responses.push_back(ok_json_response(sample_status(
             "s-do",
@@ -194,8 +194,8 @@ fn runtime_forwards_get_session_compute_and_status_to_do_authority() {
         urls,
         vec![
             format!("{}/sessions/s-do/service/service.compute/get_session_compute", worker_url()),
-            format!("{}/sessions/s-do/service/service.compute/status", worker_url()),
-            format!("{}/sessions/s-do/service/service.compute/sleep", worker_url()),
+            format!("{}/sessions/s-do/compute/status", worker_url()),
+            format!("{}/sessions/s-do/compute/sleep", worker_url()),
         ]
     );
 }
@@ -203,36 +203,39 @@ fn runtime_forwards_get_session_compute_and_status_to_do_authority() {
 #[test]
 fn runtime_forwards_remote_git_workbench_methods_to_do_authority() {
     let host = with_config();
+    let changes_body = json!({
+        "files": { "src/lib.rs": "pub fn x() {}\n" },
+        "deleted_files": [],
+        "status": {
+            "is_repo": true,
+            "branch": "feat/cf",
+            "files": [{ "path": "src/lib.rs", "status": "M", "additions": 3, "deletions": 1 }],
+            "total_additions": 3,
+            "total_deletions": 1
+        },
+        "diffs": {
+            "src/lib.rs": {
+                "path": "src/lib.rs",
+                "additions": 2,
+                "deletions": 1,
+                "lines": []
+            }
+        }
+    });
     {
         let mut responses = host
             .http_responses
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        responses.push_back(ok_json_response(
-            serde_json::to_value(GitStatusRes {
-                is_repo: true,
-                branch: Some("feat/cf".to_owned()),
-                files: Vec::new(),
-                total_additions: 3,
-                total_deletions: 1,
-            })
-            .expect("git status"),
-        ));
-        responses.push_back(ok_json_response(
-            serde_json::to_value(GitDiffRes {
-                path: "src/lib.rs".to_owned(),
-                additions: 2,
-                deletions: 1,
-                lines: Vec::new(),
-            })
-            .expect("git diff"),
-        ));
+        responses.push_back(ok_json_response(changes_body.clone()));
+        responses.push_back(ok_json_response(changes_body));
     }
     let git_status: GitStatusRes = decode(
         dispatch(&host, "remote_git_status", json!({ "session_id": "s-do" })).expect("git_status"),
     )
     .expect("decode git_status");
     assert_eq!(git_status.branch.as_deref(), Some("feat/cf"));
+    assert_eq!(git_status.files.len(), 1);
     let git_diff: GitDiffRes = decode(
         dispatch(
             &host,
@@ -251,8 +254,8 @@ fn runtime_forwards_remote_git_workbench_methods_to_do_authority() {
     assert_eq!(
         urls,
         vec![
-            format!("{}/sessions/s-do/service/service.compute/git_status", worker_url()),
-            format!("{}/sessions/s-do/service/service.compute/git_diff", worker_url()),
+            format!("{}/sessions/s-do/changes", worker_url()),
+            format!("{}/sessions/s-do/changes", worker_url()),
         ]
     );
 }
@@ -402,4 +405,104 @@ fn compute_hydration_skips_unbound_sessions_and_uses_compute_import_for_bound_se
     let import_body: Value =
         serde_json::from_str(reqs[1]["body"].as_str().expect("import body")).expect("import json");
     assert_eq!(import_body["files"]["README.md"], json!("hello cloud"));
+}
+
+fn shell_ok(stdout: &str) -> Value {
+    json!({ "exit_code": 0, "stdout": stdout, "stderr": "" })
+}
+
+#[test]
+fn clean_pushed_checkout_keeps_remote_url_and_exact_head_without_bundle() {
+    let host = with_config();
+    seed_global_project(&host);
+    host.session_projects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert("s-git".to_owned(), "p-global".to_owned());
+    {
+        let mut shells = host
+            .shell_responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shells.push_back(shell_ok("abc1234\n--\n"));
+        shells.push_back(shell_ok("abc1234567890abcdef\n"));
+        shells.push_back(shell_ok("main\n"));
+        shells.push_back(shell_ok("https://github.com/org/repo.git\n"));
+        shells.push_back(shell_ok("0\n"));
+        shells.push_back(shell_ok(""));
+        shells.push_back(shell_ok(""));
+        shells.push_back(shell_ok("README.md\n"));
+    }
+    {
+        let mut responses = host
+            .http_responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        responses.push_back(ok_json_response(json!({ "ok": true })));
+        responses.push_back(cf_ensure_response("s-git"));
+    }
+    dispatch_compute(
+        &host,
+        COMPUTE_SERVICE,
+        "ensure",
+        json!({ "session_id": "s-git", "required_capabilities": [] }),
+    )
+    .expect("ensure");
+    let reqs = host.http_requests();
+    let import_body: Value =
+        serde_json::from_str(reqs[0]["body"].as_str().expect("import body")).expect("import json");
+    assert_eq!(
+        import_body["hydration"]["remote_url"],
+        json!("https://github.com/org/repo.git")
+    );
+    assert_eq!(
+        import_body["hydration"]["commit"],
+        json!("abc1234567890abcdef")
+    );
+    assert!(import_body["hydration"]["bundle_base64"].is_null());
+}
+
+#[test]
+fn workbench_reads_awake_dirty_pre_pin_workspace_without_allocating() {
+    let host = with_config();
+    {
+        let mut responses = host
+            .http_responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        responses.push_back(ok_json_response(sample_status(
+            "s-prepin",
+            ComputeState::Awake,
+            true,
+        )));
+        responses.push_back(ok_json_response(json!({
+            "files": { "src/main.rs": "fn main() {}\n" },
+            "deleted_files": [],
+            "status": {
+                "is_repo": true,
+                "branch": "main",
+                "files": [{ "path": "src/main.rs", "status": "M", "additions": 1, "deletions": 0 }],
+                "total_additions": 1,
+                "total_deletions": 0
+            },
+            "diffs": {}
+        })));
+    }
+    let status: ComputeStatus = decode(
+        dispatch(&host, "compute_status", json!({ "session_id": "s-prepin" })).expect("status"),
+    )
+    .expect("decode status");
+    assert_eq!(status.state, ComputeState::Awake);
+    let git: GitStatusRes = decode(
+        dispatch(&host, "remote_git_status", json!({ "session_id": "s-prepin" })).expect("git"),
+    )
+    .expect("decode git");
+    assert_eq!(git.files.len(), 1);
+    let urls: Vec<String> = host
+        .http_requests()
+        .into_iter()
+        .filter_map(|req| req["url"].as_str().map(str::to_owned))
+        .collect();
+    assert!(urls.iter().all(|url| !url.contains("/compute/sessions/")));
+    assert!(urls.iter().all(|url| !url.contains("/ensure")));
 }

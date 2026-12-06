@@ -15,6 +15,7 @@ session-log = { path = "../../session-log", features = ["native"] }
 llm = { path = "../../llm", features = ["native"] }
 nacho-accounts = { path = "../../accounts", features = ["native"] }
 nacho-codemode = { path = "../../codemode", features = ["native"] }
+nacho-compute-local = { path = "../../compute-local", features = ["native"] }
 nacho-compute-registry = { path = "../../compute-registry", features = ["native"] }
 nacho-projects = { path = "../../projects", features = ["native"] }
 nacho-tools-core = { path = "../../tools-core", features = ["native"] }

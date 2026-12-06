@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::compute::{ComputeStatus, PullChangesRes, WorkspaceImportReq};
+use nacho_contracts::compute::{ComputeState, ComputeStatus, PullChangesRes, WorkspaceImportReq};
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
-    GetSessionProjectReq, LocalFsListReq, LocalFsListRes, LocalFsReadReq, LocalFsReadRes,
-    LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
+    GetSessionProjectReq, GitDiffRes, GitStatusRes, LocalFsListReq, LocalFsListRes, LocalFsReadReq,
+    LocalFsReadRes, LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
 };
 use nacho_contracts::services;
 use serde::Deserialize;
@@ -32,6 +32,10 @@ pub(crate) struct RemoteChangesPayload {
     pub files: BTreeMap<String, String>,
     #[serde(default)]
     pub deleted_files: Vec<String>,
+    #[serde(default)]
+    pub status: GitStatusRes,
+    #[serde(default)]
+    pub diffs: BTreeMap<String, GitDiffRes>,
 }
 
 pub(crate) async fn sync_project_workspace<H: Host>(
@@ -222,14 +226,24 @@ async fn collect_git_hydration<H: Host>(
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let bundle_base64 = create_git_bundle(host, root, branch.as_deref()).await;
+    let remote_url = run_git(host, root, "git remote get-url origin")
+        .await
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+    let needs_bundle = remote_url.is_none() || has_unpushed_commits(host, root).await;
+    let bundle_base64 = if needs_bundle {
+        create_git_bundle(host, root).await
+    } else {
+        None
+    };
     let patch = run_git(host, root, "git diff HEAD")
         .await
         .ok()
         .filter(|p| !p.is_empty() && p.len() <= MAX_PATCH_BYTES);
     let untracked_files = collect_untracked_files(host, project).await;
     Some(RepoHydration {
-        remote_url: None,
+        remote_url,
         branch,
         commit: Some(commit),
         bundle_base64,
@@ -238,22 +252,16 @@ async fn collect_git_hydration<H: Host>(
     })
 }
 
-async fn create_git_bundle<H: Host>(
-    host: &H,
-    root: &str,
-    branch: Option<&str>,
-) -> Option<String> {
-    let ref_arg = match branch.filter(|b| !b.is_empty() && *b != "HEAD") {
-        Some(name) => {
-            let escaped = name.replace('\'', "'\\''");
-            format!("HEAD 'refs/heads/{escaped}'")
-        }
-        None => "HEAD".to_owned(),
-    };
-    let cmd = format!(
-        "tmp=$(mktemp) && git bundle create \"$tmp\" {ref_arg} >/dev/null 2>&1 && base64 -w0 \"$tmp\"; code=$?; rm -f \"$tmp\"; exit $code"
-    );
-    let encoded = run_git(host, root, &cmd).await.ok()?;
+async fn has_unpushed_commits<H: Host>(host: &H, root: &str) -> bool {
+    match run_git(host, root, "git rev-list --count @{u}..HEAD").await {
+        Ok(text) => text.trim().parse::<u64>().unwrap_or(1) > 0,
+        Err(_) => true,
+    }
+}
+
+async fn create_git_bundle<H: Host>(host: &H, root: &str) -> Option<String> {
+    let cmd = "tmp=$(mktemp) && git bundle create \"$tmp\" HEAD >/dev/null 2>&1 && base64 -w0 \"$tmp\"; code=$?; rm -f \"$tmp\"; exit $code";
+    let encoded = run_git(host, root, cmd).await.ok()?;
     let trimmed = encoded.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_BUNDLE_B64_BYTES {
         None
@@ -436,13 +444,69 @@ pub(crate) fn is_syncable_path(path: &str) -> bool {
     !skip_exts.iter().any(|ext| path.ends_with(ext))
 }
 
+pub(crate) async fn compute_status<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) -> ComputeStatus {
+    let url = worker_endpoint(config, session_id, "compute/status");
+    match get_json::<_, ComputeStatus>(host, config, &url).await {
+        Ok(status) => status,
+        Err(_) => ComputeStatus {
+            session_id: session_id.to_owned(),
+            runtime_id: "cloudflare".to_owned(),
+            state: ComputeState::IsolateOnly,
+            tier: Some("isolate".to_owned()),
+            instance_size: None,
+            detail: None,
+            can_sleep: false,
+            can_pull_changes: false,
+        },
+    }
+}
+
 pub(crate) async fn sleep_compute<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     session_id: &str,
 ) -> Result<ComputeStatus, HostError> {
-    let url = compute_proxy::compute_endpoint(config, session_id, "sleep");
-    post_json(host, config, &url, &json!({ "session_id": session_id })).await
+    let url = worker_endpoint(config, session_id, "compute/sleep");
+    post_json(host, config, &url, &json!({})).await
+}
+
+pub(crate) async fn fetch_remote_changes<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) -> RemoteChangesPayload {
+    let url = worker_endpoint(config, session_id, "changes");
+    get_json::<_, RemoteChangesPayload>(host, config, &url)
+        .await
+        .unwrap_or_default()
+}
+
+pub(crate) async fn remote_git_status<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+) -> GitStatusRes {
+    fetch_remote_changes(host, config, session_id).await.status
+}
+
+pub(crate) async fn remote_git_diff<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+    session_id: &str,
+    path: Option<&str>,
+) -> GitDiffRes {
+    let Some(path) = path else {
+        return GitDiffRes::default();
+    };
+    fetch_remote_changes(host, config, session_id)
+        .await
+        .diffs
+        .remove(path)
+        .unwrap_or_default()
 }
 
 pub(crate) async fn pull_changes_from_session<H: Host>(
@@ -457,21 +521,7 @@ pub(crate) async fn pull_changes_from_session<H: Host>(
         ));
     };
     let url = worker_endpoint(config, session_id, "changes");
-    let http_req = HttpRequest {
-        method: "GET".to_owned(),
-        url: url.clone(),
-        headers: auth_headers(config),
-        body: None,
-    };
-    let resp: HttpResponse = call_json(host, services::HTTP, "request", &http_req).await?;
-    if resp.status >= 400 {
-        return Err(HostError::new(
-            "cloudflare_http",
-            format!("GET {url} returned status {}", resp.status),
-        ));
-    }
-    let payload: RemoteChangesPayload = serde_json::from_str(&resp.body)
-        .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))?;
+    let payload: RemoteChangesPayload = get_json(host, config, &url).await?;
     apply_remote_changes(host, &project, payload).await
 }
 
@@ -547,4 +597,30 @@ fn is_safe_rel(path: &str) -> bool {
         && !path.starts_with('/')
         && !path.starts_with('\\')
         && !path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+async fn get_json<H, Res>(
+    host: &H,
+    config: &CloudflareConfig,
+    url: &str,
+) -> Result<Res, HostError>
+where
+    H: Host,
+    Res: serde::de::DeserializeOwned,
+{
+    let req = HttpRequest {
+        method: "GET".to_owned(),
+        url: url.to_owned(),
+        headers: auth_headers(config),
+        body: None,
+    };
+    let response: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
+    if response.status >= 400 {
+        return Err(HostError::new(
+            "cloudflare_http",
+            format!("GET {url} returned status {}", response.status),
+        ));
+    }
+    serde_json::from_str(&response.body)
+        .map_err(|error| HostError::new("cloudflare_decode", error.to_string()))
 }

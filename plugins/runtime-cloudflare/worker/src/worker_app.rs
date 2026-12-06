@@ -279,6 +279,7 @@ async fn ensure_default_pool_policy(kernel: &Kernel) {
 pub struct NachoSessionDo {
     kernel: RefCell<Option<Kernel>>,
     compute_kernel: RefCell<Option<Kernel>>,
+    exec_router: Arc<CfExecRouterPlugin>,
     hub: StreamHub,
     state: State,
     env: Env,
@@ -291,7 +292,7 @@ impl NachoSessionDo {
         let plugins: Vec<Arc<dyn PluginInstance>> = vec![
             Arc::new(storage),
             Arc::new(CfHttpPlugin::default()),
-            Arc::new(CfExecRouterPlugin::new(self.env.clone(), self.hub.clone())),
+            Arc::clone(&self.exec_router) as Arc<dyn PluginInstance>,
             Arc::new(CodeModeNativePlugin::new()),
             Arc::new(ComputeRegistryNativePlugin::new()),
             Arc::new(ComputeCfPlugin::new(self.env.clone())),
@@ -321,7 +322,7 @@ impl NachoSessionDo {
         let plugins: Vec<Arc<dyn PluginInstance>> = vec![
             Arc::new(storage),
             Arc::new(CfHttpPlugin::default()),
-            Arc::new(CfExecRouterPlugin::new(self.env.clone(), self.hub.clone())),
+            Arc::clone(&self.exec_router) as Arc<dyn PluginInstance>,
             Arc::new(CodeModeNativePlugin::new()),
             Arc::new(ComputeRegistryNativePlugin::new()),
             Arc::new(ComputeCfPlugin::new(self.env.clone())),
@@ -674,10 +675,13 @@ impl NachoSessionDo {
 
 impl DurableObject for NachoSessionDo {
     fn new(state: State, env: Env) -> Self {
+        let hub = StreamHub::default();
+        let exec_router = Arc::new(CfExecRouterPlugin::new(env.clone(), hub.clone()));
         Self {
             kernel: RefCell::new(None),
             compute_kernel: RefCell::new(None),
-            hub: StreamHub::default(),
+            exec_router,
+            hub,
             state,
             env,
         }

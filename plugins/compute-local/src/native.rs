@@ -1,12 +1,24 @@
 use std::sync::Mutex;
 
 use nacho_contracts::topics;
+use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::Value;
 
 use crate::api;
+use crate::execute;
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
+
+pub async fn invoke_builtin_tool(
+    ctx: &Context,
+    request: &InvokeToolReq,
+) -> Result<InvokeToolRes, KernelError> {
+    let host = ContextHost { ctx: ctx.clone() };
+    execute::dispatch_tool(&host, request)
+        .await
+        .map_err(kernel_error)
+}
 
 pub struct ComputeLocalNativePlugin {
     ctx: Mutex<Option<Context>>,

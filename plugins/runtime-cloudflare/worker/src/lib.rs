@@ -1,7 +1,6 @@
 #[cfg(target_arch = "wasm32")]
-mod cf_tools;
-#[cfg(target_arch = "wasm32")]
 mod compute_cf;
+mod compute_ops;
 #[cfg(target_arch = "wasm32")]
 mod container_cf;
 #[cfg(target_arch = "wasm32")]

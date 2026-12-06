@@ -325,3 +325,32 @@ fn no_project_routes_to_workspace_and_codemode() {
     assert!(!host.calls().iter().any(|call| call.starts_with("service.fs_local.")));
     assert!(!host.calls().iter().any(|call| call.starts_with("service.shell_local.")));
 }
+
+#[test]
+fn edit_file_rejects_empty_old_text_and_preserves_bytes() {
+    let host = FakeHost::default();
+    let write = invoke(
+        &host,
+        "write_file",
+        json!({ "path": "guard.txt", "content": "original" }),
+    );
+    assert!(write.ok);
+
+    let req = InvokeToolReq {
+        session_id: "s1".to_owned(),
+        tool_name: "edit_file".to_owned(),
+        arguments: json!({ "path": "guard.txt", "old_text": "", "new_text": "x" }),
+    };
+    let err = run(api::dispatch(
+        &host,
+        SERVICE,
+        "invoke_tool",
+        encode(&req).unwrap(),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "invalid_arguments");
+    assert_eq!(
+        host.workspace.lock().unwrap().get("guard.txt").map(String::as_str),
+        Some("original")
+    );
+}

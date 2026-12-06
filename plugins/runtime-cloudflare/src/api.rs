@@ -3,10 +3,9 @@ use std::collections::BTreeMap;
 use nacho_contracts::accounts::{AccountProvider, AccountStatus, RegisterAccountReq};
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::compute::{
-    ComputeSessionReq, ComputeStatus, RemoteGitDiffReq, SessionComputeReq, SessionComputeRes,
+    ComputeSessionReq, RemoteGitDiffReq, SessionComputeReq, SessionComputeRes,
 };
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
-use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use nacho_contracts::runtime::{
     RegisterRuntimeReq, RuntimeAuthPrompt, RuntimeDeployPlan, RuntimeDeploymentInventory,
     RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, UnregisterRuntimeReq,
@@ -174,25 +173,34 @@ async fn get_session_compute<H: Host>(
 }
 
 async fn compute_status<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
-    post_do_compute::<_, _, ComputeStatus>(host, &req.session_id, "status", &req).await
+    let config = load_config(host).await?;
+    encode(&sync::compute_status(host, &config, &req.session_id).await)
 }
 
 async fn sleep_compute<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
-    post_do_compute::<_, _, ComputeStatus>(host, &req.session_id, "sleep", &req).await
+    let config = load_config(host).await?;
+    let status = sync::sleep_compute(host, &config, &req.session_id).await?;
+    emit_updated(host).await?;
+    encode(&status)
 }
 
 async fn pull_changes<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
     let config = load_config(host).await?;
     let res = sync::pull_changes_from_session(host, &config, &req.session_id).await?;
+    emit_updated(host).await?;
     encode(&res)
 }
 
 async fn remote_git_status<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
-    post_do_compute::<_, _, GitStatusRes>(host, &req.session_id, "git_status", &req).await
+    let config = load_config(host).await?;
+    encode(&sync::remote_git_status(host, &config, &req.session_id).await)
 }
 
 async fn remote_git_diff<H: Host>(host: &H, req: RemoteGitDiffReq) -> Result<Value, HostError> {
-    post_do_compute::<_, _, GitDiffRes>(host, &req.session_id, "git_diff", &req).await
+    let config = load_config(host).await?;
+    encode(
+        &sync::remote_git_diff(host, &config, &req.session_id, req.path.as_deref()).await,
+    )
 }
 
 async fn ui_action<H: Host>(host: &H, request: UiActionReq) -> Result<Value, HostError> {

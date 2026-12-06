@@ -2,6 +2,8 @@
 mod api;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod auth;
+#[cfg(feature = "native")]
+mod cache;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod cancel;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]

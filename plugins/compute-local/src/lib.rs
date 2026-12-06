@@ -16,4 +16,4 @@ mod native;
 mod tests;
 
 #[cfg(feature = "native")]
-pub use native::ComputeLocalNativePlugin;
+pub use native::{ComputeLocalNativePlugin, invoke_builtin_tool};
