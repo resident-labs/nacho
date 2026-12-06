@@ -111,6 +111,7 @@ fn stop_during_a_tool_call_leaves_no_unpaired_call() {
         ResumeReq {
             session_id: "session".to_owned(),
             step_budget: None,
+            expected_runtime_id: None,
         },
     ))
     .expect("resume");

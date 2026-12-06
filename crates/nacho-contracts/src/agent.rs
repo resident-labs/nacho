@@ -66,6 +66,8 @@ pub struct RunTurnReq {
     pub supports_vision: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_runtime_id: Option<String>,
 }
 
 fn default_max_steps() -> u32 {
@@ -136,6 +138,8 @@ pub struct ResumeReq {
     pub session_id: String,
     #[serde(default)]
     pub step_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_runtime_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

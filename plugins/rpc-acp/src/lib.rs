@@ -195,6 +195,7 @@ impl RpcAcpPlugin {
             step_budget: None,
             supports_vision: None,
             context_window: None,
+            expected_runtime_id: None,
         };
         self.call(services::LOOP, "run_turn", json!(turn)).await
     }

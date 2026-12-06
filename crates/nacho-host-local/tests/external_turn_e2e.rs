@@ -292,6 +292,7 @@ fn turn_req(session_id: &str, prompt: &str) -> RunTurnReq {
         step_budget: None,
         supports_vision: None,
         context_window: None,
+        expected_runtime_id: None,
     }
 }
 
@@ -441,6 +442,7 @@ async fn verify_restart_resume_and_recovery(
         &ResumeReq {
             session_id: "ext-crash".into(),
             step_budget: None,
+            expected_runtime_id: None,
         },
     )
     .await?;

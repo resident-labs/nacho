@@ -369,6 +369,7 @@ async fn token_by_token_sse_streaming_emits_live_deltas_and_clears_draft()
         step_budget: None,
         supports_vision: None,
         context_window: None,
+        expected_runtime_id: None,
     };
     let turn: TurnRes = call_json(
         &kernel,

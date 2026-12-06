@@ -596,6 +596,7 @@ async fn execute_turn_with_recovery<H: Host>(
     let resume_req = ResumeReq {
         session_id: request.session_id.clone(),
         step_budget: request.step_budget,
+        expected_runtime_id: None,
     };
     let mut attempt = 0;
     while let Err(ref error) = result {

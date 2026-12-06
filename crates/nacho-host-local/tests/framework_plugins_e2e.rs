@@ -385,6 +385,7 @@ fn test_turn_req(base_url: String) -> RunTurnReq {
         step_budget: None,
         supports_vision: Some(true),
         context_window: None,
+        expected_runtime_id: None,
     }
 }
 
