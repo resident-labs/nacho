@@ -118,6 +118,7 @@ async fn provider<H: Host>(host: &H) -> ComputeProvider {
         priority: 100,
         admission: ProviderAdmission::Open,
         capabilities: capabilities(host).await,
+        container_capabilities: None,
         status_detail: None,
     }
 }

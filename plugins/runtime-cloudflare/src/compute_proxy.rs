@@ -176,12 +176,22 @@ fn cloudflare_provider(config: &CloudflareConfig, container_supported: bool) -> 
         ComputeCapability::Hydrate,
         ComputeCapability::Changes,
     ];
-    let tier = if container_supported {
+    let (tier, container_capabilities) = if container_supported {
         capabilities.push(ComputeCapability::ExecStream);
         capabilities.push(ComputeCapability::Sleep);
-        ComputeTier::Container
+        (
+            ComputeTier::Container,
+            Some(vec![
+                ComputeCapability::WorkspaceFiles,
+                ComputeCapability::Shell,
+                ComputeCapability::Hydrate,
+                ComputeCapability::Changes,
+                ComputeCapability::ExecStream,
+                ComputeCapability::Sleep,
+            ]),
+        )
     } else {
-        ComputeTier::Isolate
+        (ComputeTier::Isolate, None)
     };
     ComputeProvider {
         id: COMPUTE_PROVIDER_ID.to_owned(),
@@ -193,6 +203,7 @@ fn cloudflare_provider(config: &CloudflareConfig, container_supported: bool) -> 
         priority: 60,
         admission: ProviderAdmission::Open,
         capabilities,
+        container_capabilities,
         status_detail: Some(format!("Cloudflare Workers ({})", config.account)),
     }
 }

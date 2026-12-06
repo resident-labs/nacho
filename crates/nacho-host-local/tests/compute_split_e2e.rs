@@ -216,6 +216,7 @@ impl PluginInstance for MockRemoteCompute {
                     priority: 100,
                     admission: ProviderAdmission::Open,
                     capabilities: remote_compute_caps(),
+                    container_capabilities: None,
                     status_detail: None,
                 },
             };

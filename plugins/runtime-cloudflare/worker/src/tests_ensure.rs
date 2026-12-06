@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nacho_compute_registry::ComputeRegistryNativePlugin;
-use nacho_contracts::compute::{ComputeCapability, ComputeEnsureReq, ComputeState, ComputeTier};
+use nacho_contracts::compute::{
+    ComputeCapacityRes, ComputeCapability, ComputeEnsureReq, ComputeProvider, ComputeState,
+    ComputeTier, ProviderAdmission, RegisterComputeProviderReq,
+};
 use nacho_contracts::exec::{
     CodeModeRunReq, CodeModeRunRes, ExecBackendHint, ExecRequest, ExecResult, RepoHydration,
 };
@@ -19,15 +22,19 @@ use nacho_contracts::services;
 use nacho_contracts::storage::{
     KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
 };
+use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_contracts::workspace::{ReadFileReq, ReadFileRes, WriteFileReq};
 use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
+use nacho_tools_core::ToolsCoreNativePlugin;
 use serde_json::{Value, json};
 
 use crate::compute_ops::{
-    CF_COMPUTE_SERVICE, HealthIdentity, PROMOTION_STALE_MS, WorkspaceOwner, clear_session_promoted,
-    ensure_session, is_session_promoted, now_ms, parse_deployment_kind, parse_health_identity,
-    provider_capabilities, provider_tier, requires_container_wake, set_workspace_owner,
-    should_hydrate_on_ensure, sync_workspace_payload, unpin_session, workspace_owner_kernel,
+    CF_COMPUTE_SERVICE, CF_PROVIDER_ID, HealthIdentity, PROMOTION_STALE_MS, WorkspaceOwner,
+    clear_session_promoted, ensure_session, invoke_tool, is_session_promoted, now_ms,
+    parse_deployment_kind, parse_health_identity, provider_capabilities,
+    provider_container_capabilities, provider_tier, requires_container_wake, resolve_ensure_owner,
+    set_workspace_owner, should_hydrate_on_ensure, sync_workspace_payload, unpin_session,
+    workspace_owner_kernel,
 };
 use crate::shell::ShellRunOutcome;
 use crate::workspace_router::{CfSandboxPlugin, SandboxBackend};
@@ -391,6 +398,7 @@ struct FakeSandboxBackend {
     exec_calls: Arc<Mutex<Vec<ExecRequest>>>,
     promote_calls: Arc<AtomicUsize>,
     promote_gate: Arc<Mutex<Option<futures_channel::oneshot::Receiver<()>>>>,
+    promote_error_once: Arc<Mutex<Option<String>>>,
     isolate_js_gate: Arc<Mutex<Option<futures_channel::oneshot::Receiver<()>>>>,
     isolate_js_writes: Arc<Mutex<BTreeMap<String, String>>>,
 }
@@ -466,9 +474,14 @@ impl SandboxBackend for FakeSandboxBackend {
                 let _ = rx.await;
             }
             self.promote_calls.fetch_add(1, Ordering::SeqCst);
-            let mut dst = self.files.lock().unwrap();
-            if dst.is_empty() {
-                *dst = files;
+            {
+                let mut dst = self.files.lock().unwrap();
+                if dst.is_empty() {
+                    *dst = files;
+                }
+            }
+            if let Some(code) = self.promote_error_once.lock().unwrap().take() {
+                return Err(KernelError::plugin(code, "simulated lost hydrate response"));
             }
             Ok(())
         })
@@ -1097,6 +1110,343 @@ fn js_with_container_backend_fails_before_promotion() {
         );
         assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 0);
         assert!(backend.exec_calls.lock().unwrap().is_empty());
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs
+        );
+    });
+}
+
+#[test]
+fn lost_hydrate_response_keeps_vfs_frozen_and_expired_write_file_recovers_to_container() {
+    run(async {
+        let (kernel, storage, backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-lost-hydrate";
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "prep.txt".to_owned(),
+                    content: "seed-v1".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vfs_before = vfs_entries(&storage);
+
+        *backend.promote_error_once.lock().unwrap() = Some("hydrate_response_lost".to_owned());
+        let prom_err = kernel
+            .call_service(
+                services::WORKSPACE,
+                "promote",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(prom_err, KernelError::Plugin { ref code, .. } if code == "hydrate_response_lost")
+        );
+        assert!(matches!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Promoting { .. }
+        ));
+
+        let blocked_write = kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "after.txt".to_owned(),
+                    content: "must-not-write-vfs".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(blocked_write, KernelError::Plugin { ref code, .. } if code == "promotion_in_progress")
+        );
+        assert_eq!(vfs_entries(&storage), vfs_before);
+
+        let stale_since = now_ms().saturating_sub(PROMOTION_STALE_MS + 5_000);
+        storage.entries.lock().unwrap().insert(
+            ("compute_cf_owner".to_owned(), sid.to_owned()),
+            json!({ "state": "promoting", "since": stale_since }),
+        );
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "after.txt".to_owned(),
+                    content: "recovered-in-container".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Container
+        );
+        let container_files = backend.files.lock().unwrap().clone();
+        assert_eq!(
+            container_files.get("prep.txt").map(String::as_str),
+            Some("seed-v1")
+        );
+        assert_eq!(
+            container_files.get("after.txt").map(String::as_str),
+            Some("recovered-in-container")
+        );
+        assert_eq!(vfs_entries(&storage), vfs_before);
+    });
+}
+
+#[test]
+fn stale_promote_attempt_with_mismatched_since_does_not_finalize_newer_takeover() {
+    run(async {
+        let (kernel, storage, backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-mismatched-since";
+        let (prom_tx, prom_rx) = futures_channel::oneshot::channel();
+        *backend.promote_gate.lock().unwrap() = Some(prom_rx);
+
+        let mut stale_fut = Box::pin(kernel.call_service(
+            services::WORKSPACE,
+            "promote",
+            Payload::json(&json!({ "session_id": sid })).unwrap(),
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(stale_fut.as_mut().poll(&mut cx).is_pending());
+        let WorkspaceOwner::Promoting { since: first_since } =
+            workspace_owner_kernel(&kernel, sid).await.unwrap()
+        else {
+            panic!("expected Promoting state");
+        };
+
+        let newer_since = first_since.saturating_add(1_000);
+        storage.entries.lock().unwrap().insert(
+            ("compute_cf_owner".to_owned(), sid.to_owned()),
+            json!({ "state": "promoting", "since": newer_since }),
+        );
+
+        prom_tx.send(()).unwrap();
+        let err = stale_fut.await.unwrap_err();
+        assert!(
+            matches!(err, KernelError::Plugin { ref code, .. } if code == "promotion_in_progress")
+        );
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Promoting { since: newer_since }
+        );
+    });
+}
+
+#[test]
+fn isolate_ensure_timing_out_on_promoting_returns_promotion_in_progress_not_isolate() {
+    run(async {
+        let storage = Arc::new(SharedKvStorage::default());
+        let ctx = boot_ctx_with_storage(Arc::clone(&storage));
+        let sid = "sess-ensure-promoting";
+        set_workspace_owner(&ctx, sid, WorkspaceOwner::Promoting { since: now_ms() })
+            .await
+            .unwrap();
+
+        let err = resolve_ensure_owner(&ctx, sid, false, || async { Ok(()) })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, KernelError::Plugin { ref code, .. } if code == "promotion_in_progress")
+        );
+    });
+}
+
+struct FakeAdmissionCfProvider {
+    ctx: Mutex<Option<Context>>,
+    ensure_calls: Arc<AtomicUsize>,
+}
+
+impl PluginInstance for FakeAdmissionCfProvider {
+    fn describe(&self) -> Manifest {
+        Manifest {
+            id: "test.cf.admission".to_owned(),
+            version: "0.1.0".to_owned(),
+            provides: vec![CF_COMPUTE_SERVICE.to_owned()],
+            requires: vec![
+                services::STORAGE.to_owned(),
+                services::COMPUTE.to_owned(),
+                services::WORKSPACE.to_owned(),
+                services::CODEMODE.to_owned(),
+            ],
+        }
+    }
+
+    fn mount<'a>(
+        &'a self,
+        ctx: Context,
+        _config: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            ctx.provide_service(CF_COMPUTE_SERVICE)?;
+            *self.ctx.lock().unwrap() = Some(ctx.clone());
+            let req = RegisterComputeProviderReq {
+                provider: ComputeProvider {
+                    id: CF_PROVIDER_ID.to_owned(),
+                    plugin_id: "test.cf.admission".to_owned(),
+                    service: CF_COMPUTE_SERVICE.to_owned(),
+                    label: "Cloudflare".to_owned(),
+                    description: "Test CF provider".to_owned(),
+                    tier: provider_tier(true),
+                    priority: 60,
+                    admission: ProviderAdmission::Open,
+                    capabilities: provider_capabilities(true),
+                    container_capabilities: provider_container_capabilities(true),
+                    status_detail: None,
+                },
+            };
+            let _ = ctx
+                .call_service(services::COMPUTE, "register", Payload::json(&req)?)
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn invoke_service<'a>(
+        &'a self,
+        _service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        Box::pin(async move {
+            let ctx = self.ctx.lock().unwrap().clone().unwrap();
+            match method {
+                "capacity" => Payload::json(&ComputeCapacityRes {
+                    admission: ProviderAdmission::Open,
+                    available_slots: None,
+                    active_sessions: 0,
+                }),
+                "ensure" => {
+                    self.ensure_calls.fetch_add(1, Ordering::SeqCst);
+                    let req: ComputeEnsureReq = input.parse_json()?;
+                    let res = ensure_session(req, true, |sid| async move {
+                        let _ = ctx
+                            .call_service(
+                                services::WORKSPACE,
+                                "promote",
+                                Payload::json(&json!({ "session_id": sid }))?,
+                            )
+                            .await?;
+                        Ok(id("gen-1", "ws-1"))
+                    })
+                    .await?;
+                    Payload::json(&res)
+                }
+                "invoke_tool" => {
+                    let req: InvokeToolReq = input.parse_json()?;
+                    let res = invoke_tool(&ctx, &req).await?;
+                    Payload::json(&res)
+                }
+                other => Err(KernelError::plugin("unknown_method", other)),
+            }
+        })
+    }
+}
+
+#[test]
+fn code_exec_js_with_container_backend_refused_at_registry_admission_before_promotion() {
+    run(async {
+        let storage = Arc::new(SharedKvStorage::default());
+        let backend = FakeSandboxBackend::default();
+        let ensure_calls = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(FakeAdmissionCfProvider {
+            ctx: Mutex::new(None),
+            ensure_calls: Arc::clone(&ensure_calls),
+        });
+        let kernel = Kernel::new();
+        kernel
+            .register_plugin(storage, Payload::empty())
+            .await
+            .unwrap();
+        kernel
+            .register_plugin(
+                Arc::new(CfSandboxPlugin::new(backend.clone())),
+                Payload::empty(),
+            )
+            .await
+            .unwrap();
+        kernel
+            .register_plugin(Arc::new(ComputeRegistryNativePlugin::new()), Payload::empty())
+            .await
+            .unwrap();
+        kernel
+            .register_plugin(provider, Payload::empty())
+            .await
+            .unwrap();
+        kernel
+            .register_plugin(Arc::new(ToolsCoreNativePlugin::new()), Payload::empty())
+            .await
+            .unwrap();
+
+        let sid = "sess-tool-admission";
+        let container_res: InvokeToolRes = kernel
+            .call_service(
+                services::TOOLS,
+                "invoke",
+                Payload::json(&InvokeToolReq {
+                    session_id: sid.to_owned(),
+                    tool_name: "code_exec".to_owned(),
+                    arguments: json!({
+                        "code": "return 1;",
+                        "language": "js",
+                        "backend": "container",
+                        "description": "try js in container"
+                    }),
+                    parent_call_id: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert!(!container_res.ok);
+        assert!(container_res.output.contains("compute_unavailable"));
+        assert_eq!(ensure_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs
+        );
+
+        let isolate_res: InvokeToolRes = kernel
+            .call_service(
+                services::TOOLS,
+                "invoke",
+                Payload::json(&InvokeToolReq {
+                    session_id: sid.to_owned(),
+                    tool_name: "code_exec".to_owned(),
+                    arguments: json!({
+                        "code": "return 1;",
+                        "language": "js",
+                        "backend": "isolate",
+                        "description": "run js in isolate"
+                    }),
+                    parent_call_id: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert!(isolate_res.output.contains("isolate-js-ok"));
+        assert_eq!(ensure_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
             WorkspaceOwner::Vfs

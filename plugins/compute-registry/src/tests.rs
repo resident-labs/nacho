@@ -247,6 +247,7 @@ fn make_provider(id: &str, tier: ComputeTier, caps: Vec<ComputeCapability>) -> C
         priority: 10,
         admission: ProviderAdmission::Open,
         capabilities: caps,
+        container_capabilities: None,
         status_detail: None,
     }
 }

@@ -436,6 +436,33 @@ pub fn parse_health_identity(body: &str) -> Result<HealthIdentity, String> {
     })
 }
 
+pub async fn resolve_ensure_owner<F, Fut>(
+    ctx: &Context,
+    session_id: &str,
+    needs_container: bool,
+    recover: F,
+) -> Result<WorkspaceOwner, KernelError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), KernelError>>,
+{
+    let mut owner = workspace_owner(ctx, session_id).await?;
+    if !needs_container && matches!(owner, WorkspaceOwner::Promoting { .. }) {
+        owner = wait_for_promotion_settle(ctx, session_id).await?;
+        match owner {
+            WorkspaceOwner::Promoting { since } if is_promotion_stale(since) => {
+                recover().await?;
+                owner = workspace_owner(ctx, session_id).await?;
+            }
+            WorkspaceOwner::Promoting { .. } => {
+                return Err(promotion_in_progress_err());
+            }
+            WorkspaceOwner::Container | WorkspaceOwner::Vfs => {}
+        }
+    }
+    Ok(owner)
+}
+
 pub fn provider_capabilities(has_container: bool) -> Vec<ComputeCapability> {
     let mut caps = vec![
         ComputeCapability::WorkspaceFiles,
@@ -449,6 +476,21 @@ pub fn provider_capabilities(has_container: bool) -> Vec<ComputeCapability> {
         caps.push(ComputeCapability::Sleep);
     }
     caps
+}
+
+pub fn provider_container_capabilities(has_container: bool) -> Option<Vec<ComputeCapability>> {
+    if has_container {
+        Some(vec![
+            ComputeCapability::WorkspaceFiles,
+            ComputeCapability::Shell,
+            ComputeCapability::Hydrate,
+            ComputeCapability::Changes,
+            ComputeCapability::ExecStream,
+            ComputeCapability::Sleep,
+        ])
+    } else {
+        None
+    }
 }
 
 pub fn provider_tier(has_container: bool) -> ComputeTier {

@@ -228,15 +228,21 @@ impl<B: SandboxBackend> CfSandboxPlugin<B> {
             }
             WorkspaceOwner::Vfs | WorkspaceOwner::Promoting { .. } => {}
         }
+        let claimed_since = compute_ops::now_ms();
         let promoting = WorkspaceOwner::Promoting {
-            since: compute_ops::now_ms(),
+            since: claimed_since,
         };
         compute_ops::set_workspace_owner(ctx, session_id, promoting).await?;
-        if let Err(err) = self.run_promotion_handoff(session_id).await {
-            let _ = compute_ops::set_workspace_owner(ctx, session_id, WorkspaceOwner::Vfs).await;
-            return Err(err);
+        self.run_promotion_handoff(session_id).await?;
+        match compute_ops::workspace_owner(ctx, session_id).await? {
+            WorkspaceOwner::Promoting { since } if since == claimed_since => {
+                compute_ops::set_workspace_owner(ctx, session_id, WorkspaceOwner::Container).await
+            }
+            WorkspaceOwner::Container => Ok(()),
+            WorkspaceOwner::Promoting { .. } | WorkspaceOwner::Vfs => {
+                Err(compute_ops::promotion_in_progress_err())
+            }
         }
-        compute_ops::set_workspace_owner(ctx, session_id, WorkspaceOwner::Container).await
     }
 }
 
@@ -383,16 +389,24 @@ fn effective_isolate_timeout_ms(backend: ExecBackendHint, requested: Option<u64>
     requested.unwrap_or(default_ms).clamp(1_000, MAX_TIMEOUT_MS)
 }
 
-async fn resolve_settled_owner(
+async fn resolve_settled_owner<B: SandboxBackend>(
+    plugin: &CfSandboxPlugin<B>,
     ctx: &Context,
     session_id: &str,
 ) -> Result<WorkspaceOwner, KernelError> {
-    match compute_ops::workspace_owner(ctx, session_id).await? {
+    let owner = match compute_ops::workspace_owner(ctx, session_id).await? {
         WorkspaceOwner::Promoting { .. } => {
-            compute_ops::wait_for_promotion_settle(ctx, session_id).await
+            compute_ops::wait_for_promotion_settle(ctx, session_id).await?
         }
-        other => Ok(other),
+        other => other,
+    };
+    if let WorkspaceOwner::Promoting { since } = owner
+        && compute_ops::is_promotion_stale(since)
+    {
+        plugin.promote(ctx, session_id).await?;
+        return compute_ops::workspace_owner(ctx, session_id).await;
     }
+    Ok(owner)
 }
 
 async fn commit_isolate_changes<B: SandboxBackend>(
@@ -524,7 +538,7 @@ async fn dispatch_codemode_run<B: SandboxBackend>(
     {
         return Err(compute_ops::js_unavailable_after_promotion_err());
     }
-    match resolve_settled_owner(ctx, &req.session_id).await? {
+    match resolve_settled_owner(plugin, ctx, &req.session_id).await? {
         WorkspaceOwner::Container => run_promoted_codemode(plugin, req).await,
         WorkspaceOwner::Promoting { .. } => Err(compute_ops::promotion_in_progress_err()),
         WorkspaceOwner::Vfs => {
@@ -587,7 +601,7 @@ async fn dispatch_exec<B: SandboxBackend>(
     {
         return Err(compute_ops::js_unavailable_after_promotion_err());
     }
-    let result = match resolve_settled_owner(ctx, &req.session_id).await? {
+    let result = match resolve_settled_owner(plugin, ctx, &req.session_id).await? {
         WorkspaceOwner::Container => {
             if compute_ops::is_javascript_language(&req.language) {
                 return Err(compute_ops::js_unavailable_after_promotion_err());
@@ -627,7 +641,7 @@ async fn dispatch_workspace<B: SandboxBackend>(
             .await;
     }
     if let Some(session_id) = extract_session_id(&input) {
-        return match resolve_settled_owner(ctx, &session_id).await? {
+        return match resolve_settled_owner(plugin, ctx, &session_id).await? {
             WorkspaceOwner::Container => dispatch_promoted_workspace(plugin, method, input).await,
             WorkspaceOwner::Promoting { .. } => Err(compute_ops::promotion_in_progress_err()),
             WorkspaceOwner::Vfs => {

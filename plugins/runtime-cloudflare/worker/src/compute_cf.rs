@@ -63,6 +63,7 @@ fn provider_descriptor(has_container: bool) -> ComputeProvider {
         priority: 60,
         admission: ProviderAdmission::Open,
         capabilities: compute_ops::provider_capabilities(has_container),
+        container_capabilities: compute_ops::provider_container_capabilities(has_container),
         status_detail: None,
     }
 }
@@ -97,12 +98,27 @@ async fn handle_ensure(
     req: ComputeEnsureReq,
 ) -> Result<Payload, KernelError> {
     let has_container = container_cf::has_container_binding(env);
-    let mut owner = compute_ops::workspace_owner(ctx, &req.session_id).await?;
-    if matches!(owner, compute_ops::WorkspaceOwner::Promoting { .. })
-        && !compute_ops::requires_container_wake(&req)
-    {
-        owner = compute_ops::wait_for_promotion_settle(ctx, &req.session_id).await?;
-    }
+    let sid = req.session_id.clone();
+    let owner = compute_ops::resolve_ensure_owner(
+        ctx,
+        &sid,
+        compute_ops::requires_container_wake(&req),
+        || {
+            let promote_sid = sid.clone();
+            async move {
+                call_void(
+                    ctx,
+                    services::WORKSPACE,
+                    "promote",
+                    &ComputeSessionReq {
+                        session_id: promote_sid,
+                    },
+                )
+                .await
+            }
+        },
+    )
+    .await?;
     let already_container = owner == compute_ops::WorkspaceOwner::Container;
     let effective_req = if already_container {
         ComputeEnsureReq {
