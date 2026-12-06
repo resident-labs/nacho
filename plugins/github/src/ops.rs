@@ -457,6 +457,8 @@ fn pr_summary(pr: &Value) -> Value {
         "html_url": pr["html_url"],
         "head": pr["head"]["ref"],
         "head_sha": pr["head"]["sha"],
+        "merge_commit_sha": pr["merge_commit_sha"],
+        "updated_at": pr["updated_at"],
         "base": pr["base"]["ref"],
     })
 }
@@ -468,6 +470,7 @@ fn issue_summary(issue: &Value) -> Value {
         "state": issue["state"],
         "author": issue["user"]["login"],
         "labels": label_names(issue),
+        "updated_at": issue["updated_at"],
         "html_url": issue["html_url"],
     })
 }
