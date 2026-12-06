@@ -319,13 +319,14 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let runtime_id = assignments
-            .get(&request.session_id)
-            .cloned()
+        let assigned_runtime_id = assignments.get(&request.session_id).cloned();
+        let runtime_id = assigned_runtime_id
+            .clone()
             .unwrap_or_else(|| "local".to_owned());
         Ok(json!(ThreadRuntimeRes {
             session_id: request.session_id,
-            runtime_id
+            runtime_id,
+            assigned_runtime_id,
         }))
     }
 
