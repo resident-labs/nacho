@@ -59,6 +59,7 @@ async fn dispatch_op<H: Host>(
         "merge_pr" => ops::merge_pr(host, decode(input)?).await,
         "create_issue" => ops::create_issue(host, decode(input)?).await,
         "list_issues" => ops::list_issues(host, decode(input)?).await,
+        "read_issue" => ops::read_issue(host, decode(input)?).await,
         "comment_issue" => ops::comment_issue(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
