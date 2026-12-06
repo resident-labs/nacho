@@ -1,0 +1,319 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+use crate::router;
+use crate::state::AppState;
+
+async fn spawn_test_server() -> (tempfile::TempDir, SocketAddr, String, tokio::task::JoinHandle<()>) {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let ws = dir.path().join("workspace");
+    let cargo = dir.path().join("cargo");
+    let persist = dir.path().join("persist");
+    std::fs::create_dir_all(&ws).unwrap_or_else(|_| unreachable!());
+    std::fs::create_dir_all(&cargo).unwrap_or_else(|_| unreachable!());
+    std::fs::create_dir_all(&persist).unwrap_or_else(|_| unreachable!());
+    let state = AppState::new(ws, cargo, persist);
+    let generation = state.generation.clone();
+    let app = router(state);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let addr = listener.local_addr().unwrap_or_else(|_| unreachable!());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (dir, addr, generation, handle)
+}
+
+fn ws_request(addr: SocketAddr, expected_generation: Option<&str>) -> tokio_tungstenite::tungstenite::http::Request<()> {
+    let mut req = format!("ws://{addr}/exec/ws")
+        .into_client_request()
+        .unwrap_or_else(|_| unreachable!());
+    if let Some(gen_id) = expected_generation {
+        req.headers_mut().insert(
+            "x-nacho-expected-generation",
+            gen_id.parse().unwrap_or_else(|_| unreachable!()),
+        );
+    }
+    req
+}
+
+#[tokio::test]
+async fn ws_exec_rejects_missing_or_stale_generation_without_starting_process() {
+    let (dir, addr, _gen_id, server) = spawn_test_server().await;
+    let marker = dir.path().join("workspace").join("should-not-exist");
+
+    let missing = connect_async(ws_request(addr, None)).await;
+    assert!(missing.is_err());
+
+    let stale = connect_async(ws_request(addr, Some("boot-wrong"))).await;
+    assert!(stale.is_err());
+    assert!(!marker.exists());
+
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_exec_streams_stdout_and_roundtrips_tool_req_res_over_inherited_fd() {
+    let (_dir, addr, gen_id, server) = spawn_test_server().await;
+    let (mut ws, resp) = connect_async(ws_request(addr, Some(&gen_id)))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(
+        resp.headers()
+            .get("x-nacho-sandbox-generation")
+            .and_then(|v| v.to_str().ok()),
+        Some(gen_id.as_str())
+    );
+
+    let script = concat!(
+        "python3 -c 'import os, socket, json; ",
+        "s = socket.fromfd(int(os.environ[\"NACHO_TOOL_FD\"]), socket.AF_UNIX, socket.SOCK_STREAM); ",
+        "s.sendall((json.dumps({\"id\":\"t1\",\"method\":\"echo\",\"params\":{\"x\":1}}) + \"\\n\").encode()); ",
+        "data = s.recv(4096).decode().strip(); ",
+        "print(\"REPLY:\" + data, flush=True)'"
+    );
+    ws.send(Message::Text(
+        json!({ "command": script, "cwd": "." }).to_string().into(),
+    ))
+    .await
+    .unwrap_or_else(|_| unreachable!());
+
+    let mut stdout = String::new();
+    let mut exit_code = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        let Some(Ok(Message::Text(text))) = ws.next().await else {
+            break;
+        };
+        let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+        match val["type"].as_str() {
+            Some("stdout") => stdout.push_str(val["chunk"].as_str().unwrap_or_default()),
+            Some("tool_req") => {
+                assert_eq!(val["id"], json!("t1"));
+                assert_eq!(val["method"], json!("echo"));
+                ws.send(Message::Text(
+                    json!({
+                        "type": "tool_res",
+                        "id": "t1",
+                        "result": { "ok": true, "n": 42 }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap_or_else(|_| unreachable!());
+            }
+            Some("exit") => {
+                exit_code = val["code"].as_i64();
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(exit_code, Some(0));
+    assert!(stdout.contains("\"n\":42"), "stdout was: {stdout}");
+    server.abort();
+}
+
+#[cfg(unix)]
+async fn wait_for_tool_req(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    expected_id: &str,
+) {
+    loop {
+        let Some(Ok(Message::Text(text))) = ws.next().await else {
+            unreachable!();
+        };
+        let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+        if val["type"] == "tool_req" {
+            assert_eq!(val["id"], json!(expected_id));
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn collect_stdout_until_exit(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) -> String {
+    let mut out = String::new();
+    while let Some(Ok(Message::Text(text))) = ws.next().await {
+        let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+        match val["type"].as_str() {
+            Some("stdout") => out.push_str(val["chunk"].as_str().unwrap_or_default()),
+            Some("exit") => break,
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_exec_isolates_concurrent_runs_with_overlapping_request_ids() {
+    let (_dir, addr, gen_id, server) = spawn_test_server().await;
+    let (mut ws_a, _) = connect_async(ws_request(addr, Some(&gen_id)))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let (mut ws_b, _) = connect_async(ws_request(addr, Some(&gen_id)))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    let script = concat!(
+        "python3 -c 'import os, socket, json; ",
+        "s = socket.fromfd(int(os.environ[\"NACHO_TOOL_FD\"]), socket.AF_UNIX, socket.SOCK_STREAM); ",
+        "s.sendall((json.dumps({\"id\":\"req-1\",\"method\":\"policy_check\",\"params\":{}}) + \"\\n\").encode()); ",
+        "data = s.recv(4096).decode().strip(); ",
+        "print(data, flush=True)'"
+    );
+    ws_a.send(Message::Text(json!({ "command": script }).to_string().into()))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    ws_b.send(Message::Text(json!({ "command": script }).to_string().into()))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    tokio::time::timeout(Duration::from_secs(5), wait_for_tool_req(&mut ws_a, "req-1"))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    tokio::time::timeout(Duration::from_secs(5), wait_for_tool_req(&mut ws_b, "req-1"))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    ws_a.send(Message::Text(
+        json!({ "type": "tool_res", "id": "req-1", "result": { "owner": "run-A" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap_or_else(|_| unreachable!());
+    ws_b.send(Message::Text(
+        json!({ "type": "tool_res", "id": "req-1", "result": { "owner": "run-B" } })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap_or_else(|_| unreachable!());
+
+    let out_a = tokio::time::timeout(Duration::from_secs(5), collect_stdout_until_exit(&mut ws_a))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let out_b = tokio::time::timeout(Duration::from_secs(5), collect_stdout_until_exit(&mut ws_b))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    assert!(out_a.contains("run-A") && !out_a.contains("run-B"), "out_a={out_a}");
+    assert!(out_b.contains("run-B") && !out_b.contains("run-A"), "out_b={out_b}");
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_exec_cancel_terminates_process_group() {
+    let (dir, addr, gen_id, server) = spawn_test_server().await;
+    let pid_file = dir.path().join("workspace").join("child.pid");
+    let (mut ws, _) = connect_async(ws_request(addr, Some(&gen_id)))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    let cmd = format!(
+        "sleep 30 & echo $! > {}; echo READY; wait",
+        pid_file.display()
+    );
+    ws.send(Message::Text(json!({ "command": cmd }).to_string().into()))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    let mut ready = false;
+    while let Some(Ok(Message::Text(text))) = ws.next().await {
+        let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+        if val["type"] == "stdout"
+            && val["chunk"].as_str().is_some_and(|c| c.contains("READY"))
+        {
+            ready = true;
+            break;
+        }
+    }
+    assert!(ready);
+
+    ws.send(Message::Text(json!({ "type": "cancel" }).to_string().into()))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    let mut exit_code = None;
+    let wait_exit = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+            if val["type"] == "exit" {
+                exit_code = val["code"].as_i64();
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(wait_exit.is_ok());
+    assert_eq!(exit_code, Some(130));
+
+    let pid_str = std::fs::read_to_string(&pid_file).unwrap_or_default();
+    let child_pid: i32 = pid_str.trim().parse().unwrap_or(0);
+    assert!(child_pid > 0);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let alive = unsafe { libc::kill(child_pid, 0) } == 0;
+    assert!(!alive, "grandchild sleep process {child_pid} should be terminated");
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_exec_eof_tears_down_child_process() {
+    let (dir, addr, gen_id, server) = spawn_test_server().await;
+    let pid_file = dir.path().join("workspace").join("eof.pid");
+    let (mut ws, _) = connect_async(ws_request(addr, Some(&gen_id)))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    let cmd = format!(
+        "sleep 30 & echo $! > {}; echo READY; wait",
+        pid_file.display()
+    );
+    ws.send(Message::Text(json!({ "command": cmd }).to_string().into()))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    while let Some(Ok(Message::Text(text))) = ws.next().await {
+        let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+        if val["type"] == "stdout"
+            && val["chunk"].as_str().is_some_and(|c| c.contains("READY"))
+        {
+            break;
+        }
+    }
+    drop(ws);
+
+    let pid_str = std::fs::read_to_string(&pid_file).unwrap_or_default();
+    let child_pid: i32 = pid_str.trim().parse().unwrap_or(0);
+    assert!(child_pid > 0);
+    let mut terminated = false;
+    for _ in 0..30 {
+        if unsafe { libc::kill(child_pid, 0) } != 0 {
+            terminated = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(terminated, "child {child_pid} should terminate after ws EOF");
+    server.abort();
+}

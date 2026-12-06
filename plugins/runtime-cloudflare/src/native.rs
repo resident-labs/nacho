@@ -10,6 +10,10 @@ use crate::cache::RemoteCache;
 use crate::host::{Host, HostError, HostFuture};
 use crate::login_proc::LoginManager;
 use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::stream_exec::{
+    self, ExportFileReq, ExportFileRes, SandboxExecStream, SandboxIdentity, StreamExecOpenReq,
+};
 
 pub struct RuntimeCloudflareNativePlugin {
     ctx: Mutex<Option<Context>>,
@@ -34,6 +38,44 @@ impl RuntimeCloudflareNativePlugin {
             .ok_or_else(|| {
                 KernelError::plugin("not_mounted", "runtime-cloudflare plugin is not mounted")
             })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn session_identity(&self, session_id: &str) -> Result<SandboxIdentity, KernelError> {
+        let ctx = self.context()?;
+        let host = ContextHost::new(ctx);
+        let config = api::load_config(&host).await.map_err(kernel_error)?;
+        stream_exec::session_identity_via_host(&host, &config, session_id)
+            .await
+            .map_err(|err| KernelError::plugin(err.code, err.message))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn open_exec_stream(
+        &self,
+        req: StreamExecOpenReq,
+    ) -> Result<SandboxExecStream, KernelError> {
+        let ctx = self.context()?;
+        let host = ContextHost::new(ctx);
+        let config = api::load_config(&host).await.map_err(kernel_error)?;
+        let ws_url = stream_exec::ws_exec_url(&config.worker_url, &req.session_id)
+            .map_err(|err| KernelError::plugin(err.code, err.message))?;
+        stream_exec::open_stream_direct(&ws_url, config.api_token.as_deref(), req)
+            .await
+            .map_err(|err| KernelError::plugin(err.code, err.message))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn export_workspace_file(
+        &self,
+        req: &ExportFileReq,
+    ) -> Result<ExportFileRes, KernelError> {
+        let ctx = self.context()?;
+        let host = ContextHost::new(ctx);
+        let config = api::load_config(&host).await.map_err(kernel_error)?;
+        stream_exec::export_file_via_host(&host, &config, req)
+            .await
+            .map_err(|err| KernelError::plugin(err.code, err.message))
     }
 }
 

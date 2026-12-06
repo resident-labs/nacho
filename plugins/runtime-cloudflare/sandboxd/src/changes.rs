@@ -54,6 +54,7 @@ pub struct ChangesPayload {
 }
 
 pub async fn get_changes(State(state): State<AppState>) -> Json<ChangesPayload> {
+    let _ws_guard = state.workspace_lock.read().await;
     Json(collect_changes(&state).await)
 }
 

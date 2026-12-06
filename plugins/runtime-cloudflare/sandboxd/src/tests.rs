@@ -202,3 +202,9 @@ async fn health_returns_unique_per_boot_generation() {
     assert!(!gen2.is_empty());
     assert_ne!(gen1, gen2);
 }
+
+#[path = "tests_export.rs"]
+mod tests_export;
+
+#[path = "tests_ws_exec.rs"]
+mod tests_ws_exec;

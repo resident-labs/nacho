@@ -165,11 +165,11 @@ fn split_service_path(path: &str) -> Option<(&str, &str)> {
 
 fn split_compute_path(path: &str) -> Option<(&str, &str)> {
     let rest = path.strip_prefix("/compute/sessions/")?;
-    let (session, method) = rest.split_once('/')?;
-    if session.is_empty() || method.is_empty() || method.contains('/') {
+    let (session, tail) = rest.split_once('/')?;
+    if session.is_empty() || tail.is_empty() {
         return None;
     }
-    Some((session, method))
+    Some((session, tail))
 }
 
 fn is_ui_path(path: &str) -> bool {
@@ -615,6 +615,84 @@ impl NachoSessionDo {
         }
     }
 
+    async fn compute_export_file(
+        &self,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        let payload: Value = read_json(req).await?;
+        let expected_gen = payload
+            .get("expected_generation")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected_ws = payload
+            .get("expected_workspace_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (Some(expected_gen), Some(expected_ws)) = (expected_gen, expected_ws) else {
+            return json_response(
+                &json!({
+                    "error": "invalid_input",
+                    "message": "expected_generation and expected_workspace_id are required"
+                }),
+                400,
+            );
+        };
+        let export_body = json!({
+            "path": payload.get("path").cloned().unwrap_or(Value::Null),
+            "max_bytes": payload.get("max_bytes").cloned().unwrap_or(Value::Null),
+            "expected_generation": expected_gen,
+            "expected_workspace_id": expected_ws,
+        });
+        let raw = serde_json::to_string(&export_body).map_err(json_failure)?;
+        match container_cf::export_file(&self.env, session_id, raw, expected_gen, expected_ws).await
+        {
+            Ok(resp) => Ok(resp),
+            Err(_) => json_response(
+                &json!({
+                    "error": "sandbox_unavailable",
+                    "message": "Sandbox container binding is unavailable"
+                }),
+                409,
+            ),
+        }
+    }
+
+    async fn compute_exec_ws(
+        &self,
+        session_id: &str,
+        req: &Request,
+    ) -> Result<Response, KernelError> {
+        let expected_gen = req
+            .headers()
+            .get("x-nacho-expected-generation")
+            .ok()
+            .flatten()
+            .map(|v| v.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let Some(expected_gen) = expected_gen else {
+            return json_response(
+                &json!({
+                    "error": "invalid_input",
+                    "message": "x-nacho-expected-generation header is required"
+                }),
+                400,
+            );
+        };
+        match container_cf::proxy_exec_ws(&self.env, session_id, req, &expected_gen).await {
+            Ok(resp) => Ok(resp),
+            Err(err) => json_response(
+                &json!({
+                    "error": "sandbox_unavailable",
+                    "message": err
+                }),
+                503,
+            ),
+        }
+    }
+
     async fn dispatch_compute(
         &self,
         session_id: &str,
@@ -631,8 +709,16 @@ impl NachoSessionDo {
 
     async fn dispatch(&self, req: &mut Request) -> Result<Response, KernelError> {
         let path = req.path();
-        if let Some((session_id, method)) = split_compute_path(&path) {
-            return self.dispatch_compute(session_id, method, req).await;
+        if let Some((session_id, tail)) = split_compute_path(&path) {
+            match (req.method().as_ref(), tail) {
+                ("GET", "exec/ws") => return self.compute_exec_ws(session_id, req).await,
+                ("POST", "export") => return self.compute_export_file(session_id, req).await,
+                _ => {}
+            }
+            if tail.contains('/') {
+                return json_response(&json!({ "error": NOT_FOUND }), 404);
+            }
+            return self.dispatch_compute(session_id, tail, req).await;
         }
         if is_ui_path(&path) {
             return self.dispatch_ui(&path, req).await;
