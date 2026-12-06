@@ -119,6 +119,7 @@ function createFakeContainer() {
     workspaceId: null,
     hydrated: false,
     onExecWs: null,
+    onFileExport: null,
     workspacePayload: new TextEncoder().encode("initial-empty"),
     workspaceMeta: { version: 1, hydrated: true, baseline_hashes: {} },
     metaExportOverride: null,
@@ -193,6 +194,9 @@ function createFakeContainer() {
             return Response.json({ ok: true, hydrated: true, workspace_id: state.workspaceId });
           }
           if (url.pathname === "/files/export") {
+            if (state.onFileExport) {
+              return state.onFileExport(req, state);
+            }
             return Response.json({
               bytes_base64: "b2s=",
               size_bytes: 2,
@@ -315,6 +319,7 @@ function createHarness({ sql, kv, r2, container, envExtra } = {}) {
   const fakeContainer = container || createFakeContainer();
   let alarmAt = null;
   let readyPromise = Promise.resolve();
+  const waitUntilPromises = [];
   const ctx = {
     container: fakeContainer,
     storage: {
@@ -340,7 +345,9 @@ function createHarness({ sql, kv, r2, container, envExtra } = {}) {
       return readyPromise;
     },
     waitUntil(p) {
-      return Promise.resolve(p);
+      const wrapped = Promise.resolve(p);
+      waitUntilPromises.push(wrapped);
+      return wrapped;
     },
   };
   const env = {
@@ -356,6 +363,11 @@ function createHarness({ sql, kv, r2, container, envExtra } = {}) {
     container: fakeContainer,
     getAlarm: () => alarmAt,
     waitReady: () => readyPromise,
+    async flushPending() {
+      while (waitUntilPromises.length > 0) {
+        await Promise.all(waitUntilPromises.splice(0));
+      }
+    },
     async fireAlarm() {
       alarmAt = null;
       await doInstance.alarm();
@@ -905,6 +917,8 @@ test("handleExecWs and handleFileExport enforce admission, inFlight, and lifecyc
 
   const okExport = await h.doInstance.fetch(makeExportReq("boot-gen-1", "ws-1"));
   assert.equal(okExport.status, 200);
+  assert.equal((await okExport.json()).size_bytes, 2);
+  await h.flushPending();
 
   const origWebSocketPair = globalThis.WebSocketPair;
   const origResponse = globalThis.Response;
@@ -992,4 +1006,119 @@ test("handleExecWs and handleFileExport enforce admission, inFlight, and lifecyc
   const lostWs = await h.doInstance.fetch(makeWsReq("boot-gen-1"));
   assert.equal(lostWs.status, 503);
   assert.equal((await lostWs.json()).error, "workspace_lost_unexpectedly");
+});
+
+test("direct file export and WS exec durably adopt rowless pre-upgrade container so later stop fails closed", async () => {
+  const legacyKv = new Map([["session_id", "legacy-direct"]]);
+  const container = createFakeContainer();
+  await container.start();
+  container.state.hydrated = true;
+  container.state.workspaceId = "ws-legacy";
+
+  const h = createHarness({ kv: legacyKv, container });
+  const preStatus = await (await h.doInstance.fetch(makeReq("/__sandbox/status", { sessionId: "legacy-direct" }))).json();
+  assert.equal(preStatus.state, "awake");
+  assert.equal(h.sqlStorage.exec("SELECT * FROM workspace_lifecycle").toArray().length, 0);
+
+  const exportResp = await h.doInstance.fetch(new Request("https://sandbox.internal/__sandbox/files/export", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-nacho-session-id": "legacy-direct",
+      "x-nacho-expected-generation": container.state.generation,
+      "x-nacho-expected-workspace-id": "ws-legacy",
+    },
+    body: JSON.stringify({
+      path: "a.txt",
+      max_bytes: 1024,
+      expected_generation: container.state.generation,
+      expected_workspace_id: "ws-legacy",
+    }),
+  }));
+  assert.equal(exportResp.status, 200);
+  await exportResp.text();
+  await h.flushPending();
+
+  const adoptedRows = h.sqlStorage.exec("SELECT last_admitted_generation FROM workspace_lifecycle WHERE id = 1").toArray();
+  assert.equal(adoptedRows.length, 1);
+  assert.equal(adoptedRows[0].last_admitted_generation, container.state.generation);
+
+  container.state.running = false;
+  container.state.generation = null;
+  const startsBeforeRestart = container.state.startCount;
+  const restarted = h.restart();
+  await restarted.waitReady();
+
+  const lostExec = await restarted.doInstance.fetch(makeReq("/exec", {
+    method: "POST",
+    sessionId: "legacy-direct",
+    body: { command: "echo nope" },
+  }));
+  assert.equal(lostExec.status, 503);
+  assert.equal((await lostExec.json()).code, "workspace_lost_unexpectedly");
+  assert.equal(container.state.startCount, startsBeforeRestart);
+});
+
+test("handleFileExport holds inFlight across response body streaming and cancellation", async () => {
+  const h = createHarness();
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+
+  let finishChunk;
+  let startedBody;
+  const bodyStarted = new Promise((resolve) => { startedBody = resolve; });
+  h.container.state.onFileExport = () => {
+    let sent = false;
+    const stream = new ReadableStream({
+      async pull(controller) {
+        if (!sent) {
+          sent = true;
+          controller.enqueue(new TextEncoder().encode("{\"bytes_base64\":\"b2s=\","));
+          startedBody();
+          await new Promise((resolve) => { finishChunk = resolve; });
+          controller.enqueue(new TextEncoder().encode("\"size_bytes\":2}"));
+          controller.close();
+        }
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const makeExportReq = () => new Request("https://sandbox.internal/__sandbox/files/export", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-nacho-session-id": "sess-1",
+      "x-nacho-expected-generation": "boot-gen-1",
+      "x-nacho-expected-workspace-id": "ws-1",
+    },
+    body: JSON.stringify({
+      path: "big.bin",
+      max_bytes: 1024,
+      expected_generation: "boot-gen-1",
+      expected_workspace_id: "ws-1",
+    }),
+  });
+
+  const exportResp = await h.doInstance.fetch(makeExportReq());
+  assert.equal(exportResp.status, 200);
+  const reader = exportResp.body.getReader();
+  const first = await reader.read();
+  assert.equal(first.done, false);
+  await bodyStarted;
+  assert.equal(h.doInstance.inFlight, 1);
+
+  const busySleep = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(busySleep.status, 409);
+  assert.equal((await busySleep.json()).code, "container_busy");
+
+  finishChunk();
+  while (!(await reader.read()).done) {}
+  await h.flushPending();
+  assert.equal(h.doInstance.inFlight, 0);
+
+  const okSleep = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(okSleep.status, 200);
 });

@@ -988,7 +988,7 @@ export function createSandboxContainer(BaseClass) {
       if (!container) {
         throw new LifecycleError(409, "sandbox_unavailable", "Sandbox container is not awake");
       }
-      const decision = await this.verifyAdmittedState(container, { adoptPreUpgrade: false });
+      const decision = await this.verifyAdmittedState(container, { adoptPreUpgrade: true });
       if (decision.kind === "interrupted_restore") {
         throw new LifecycleError(
           409,
@@ -1020,6 +1020,8 @@ export function createSandboxContainer(BaseClass) {
         );
       }
       this.inFlight += 1;
+      let ticker = null;
+      let handedToStream = false;
       try {
         const container = await this.verifyAwakeAdmittedForDirectOp();
         const port = container.getTcpPort(SANDBOX_PORT);
@@ -1029,7 +1031,29 @@ export function createSandboxContainer(BaseClass) {
           headers: { "content-type": "application/json" },
           body,
         });
+        ticker = setInterval(() => {
+          void this.renewTimeout(container);
+        }, RENEW_INTERVAL_MS);
         const resp = await port.fetch(proxied);
+        if (resp.body) {
+          const { readable, writable } = new TransformStream();
+          const activeTicker = ticker;
+          handedToStream = true;
+          const done = resp.body
+            .pipeTo(writable)
+            .catch(() => {})
+            .finally(() => {
+              clearInterval(activeTicker);
+              this.inFlight = Math.max(0, this.inFlight - 1);
+              void this.renewTimeout(container);
+            });
+          this.ctx.waitUntil(done);
+          return new Response(readable, {
+            status: resp.status,
+            statusText: resp.statusText,
+            headers: resp.headers,
+          });
+        }
         await this.renewTimeout(container);
         return resp;
       } catch (err) {
@@ -1038,7 +1062,12 @@ export function createSandboxContainer(BaseClass) {
         }
         throw err;
       } finally {
-        this.inFlight = Math.max(0, this.inFlight - 1);
+        if (!handedToStream) {
+          if (ticker !== null) {
+            clearInterval(ticker);
+          }
+          this.inFlight = Math.max(0, this.inFlight - 1);
+        }
       }
     }
 
