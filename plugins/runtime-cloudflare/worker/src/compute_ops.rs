@@ -1,9 +1,13 @@
+use std::collections::BTreeMap;
+
 use nacho_contracts::compute::{ComputeState, UnpinSessionReq};
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_contracts::workspace::{DeleteFileReq, SnapshotReq, SnapshotRes};
 use nacho_kernel::{Context, Kernel, KernelError, Payload};
 use serde_json::Value;
+
+const WORKSPACE_ROOT: &str = "/workspace";
 
 pub fn should_full_hydrate(state: ComputeState, hydrated: bool, snapshot_kind: &str) -> bool {
     if matches!(snapshot_kind, "present" | "empty") {
@@ -62,6 +66,77 @@ pub async fn unpin_session(kernel: &Kernel, session_id: &str) -> Result<Payload,
         .await
 }
 
+pub fn normalize_workspace_cwd(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Ok(String::new());
+    }
+    if raw.contains('\\') {
+        return Err(format!("invalid_cwd: unsupported path separator in {raw}"));
+    }
+    let rel_raw = if raw.starts_with('/') {
+        let root_trimmed = raw.trim_end_matches('/');
+        if root_trimmed == WORKSPACE_ROOT {
+            ""
+        } else if let Some(rest) = raw.strip_prefix("/workspace/") {
+            rest
+        } else {
+            return Err(format!("invalid_cwd: working directory escapes workspace: {raw}"));
+        }
+    } else {
+        raw
+    };
+    let mut segments = Vec::new();
+    for seg in rel_raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!("invalid_cwd: working directory escapes workspace: {raw}"));
+        }
+        segments.push(seg);
+    }
+    Ok(segments.join("/"))
+}
+
+pub fn resolve_container_cwd(
+    session_cwd: &str,
+    requested_cwd: Option<&str>,
+) -> Result<String, String> {
+    match requested_cwd.filter(|path| !path.trim().is_empty()) {
+        Some(raw) => normalize_workspace_cwd(raw),
+        None => Ok(session_cwd.to_owned()),
+    }
+}
+
+pub fn resolve_isolate_cwd(
+    session_cwd: &str,
+    requested_cwd: Option<&str>,
+    files: &BTreeMap<String, String>,
+) -> Result<String, String> {
+    let Some(raw) = requested_cwd.filter(|path| !path.trim().is_empty()) else {
+        return Ok(session_cwd.to_owned());
+    };
+    let rel = normalize_workspace_cwd(raw)?;
+    if !rel.is_empty() && !crate::shell::dir_exists(files, &rel) {
+        return Err(format!(
+            "invalid_cwd: working directory does not exist: {raw}"
+        ));
+    }
+    Ok(rel)
+}
+
+pub fn next_session_cwd(
+    previous_cwd: &str,
+    requested_cwd: Option<&str>,
+    outcome_cwd: &str,
+) -> String {
+    if requested_cwd.is_some_and(|path| !path.trim().is_empty()) {
+        previous_cwd.to_owned()
+    } else {
+        outcome_cwd.to_owned()
+    }
+}
+
 pub async fn invoke_tool(
     ctx: &Context,
     request: &InvokeToolReq,
@@ -102,6 +177,9 @@ mod tests {
     use std::future::Future;
     use std::sync::{Arc, Mutex};
 
+    use nacho_codemode::CodeModeNativePlugin;
+    use nacho_contracts::exec::{ExecBackendHint, ExecRequest, ExecResult};
+    use nacho_contracts::storage::{KvGetRes, KvListRes};
     use nacho_contracts::workspace::{ReadFileReq, ReadFileRes, WriteFileReq};
     use nacho_kernel::{BoxFuture, Kernel, Manifest, PluginInstance};
     use serde_json::{Value, json};
@@ -285,5 +363,254 @@ mod tests {
         assert_eq!(st3, 503);
         assert_eq!(code3, "sleep_failed");
         assert_eq!(msg3, "raw outage");
+    }
+
+    #[derive(Default)]
+    struct FakeStorage;
+
+    impl PluginInstance for FakeStorage {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: "test.storage".to_owned(),
+                version: "0.1.0".to_owned(),
+                provides: vec![services::STORAGE.to_owned()],
+                requires: Vec::new(),
+            }
+        }
+
+        fn mount<'a>(
+            &'a self,
+            ctx: Context,
+            _config: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                let _ = ctx.provide_service(services::STORAGE)?;
+                Ok(())
+            })
+        }
+
+        fn invoke_service<'a>(
+            &'a self,
+            _service: &'a str,
+            method: &'a str,
+            _input: Payload,
+        ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+            Box::pin(async move {
+                match method {
+                    "kv_get" => Payload::json(&KvGetRes { value: None }),
+                    "kv_list" => Payload::json(&KvListRes {
+                        entries: Vec::new(),
+                    }),
+                    "kv_put" | "kv_delete" => Payload::json(&Value::Null),
+                    other => Err(KernelError::plugin("unknown_method", other)),
+                }
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeExec {
+        last_req: Mutex<Option<ExecRequest>>,
+    }
+
+    impl PluginInstance for FakeExec {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: "test.exec".to_owned(),
+                version: "0.1.0".to_owned(),
+                provides: vec![services::EXEC.to_owned()],
+                requires: Vec::new(),
+            }
+        }
+
+        fn mount<'a>(
+            &'a self,
+            ctx: Context,
+            _config: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                let _ = ctx.provide_service(services::EXEC)?;
+                Ok(())
+            })
+        }
+
+        fn invoke_service<'a>(
+            &'a self,
+            _service: &'a str,
+            method: &'a str,
+            input: Payload,
+        ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+            Box::pin(async move {
+                if method != "exec" {
+                    return Err(KernelError::plugin("unknown_method", method));
+                }
+                let req: ExecRequest = input.parse_json()?;
+                *self.last_req.lock().unwrap() = Some(req);
+                Payload::json(&ExecResult {
+                    stdout: "ok".to_owned(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                    file_changes: BTreeMap::new(),
+                    deleted_files: Vec::new(),
+                    backend_used: "cf-container".to_owned(),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn normalize_workspace_cwd_handles_roots_relatives_whitespace_and_rejects_escapes() {
+        for root in ["", "   ", ".", "./", "/workspace", "/workspace/", "/workspace/."] {
+            assert_eq!(normalize_workspace_cwd(root).unwrap(), "");
+        }
+        for sub in ["sub", "./sub", "sub/", "/workspace/sub", "/workspace/./sub/"] {
+            assert_eq!(normalize_workspace_cwd(sub).unwrap(), "sub");
+        }
+        assert_eq!(normalize_workspace_cwd(" spaced ").unwrap(), " spaced ");
+        assert_eq!(
+            normalize_workspace_cwd("/workspace/ spaced ").unwrap(),
+            " spaced "
+        );
+        for bad in ["../etc", "sub/../etc", "/workspace/../etc", "/etc", "a\\b"] {
+            assert!(normalize_workspace_cwd(bad).is_err());
+        }
+        assert_eq!(
+            resolve_container_cwd("old", Some("/workspace/sub")).unwrap(),
+            "sub"
+        );
+        assert_eq!(resolve_container_cwd("old", None).unwrap(), "old");
+        assert_eq!(
+            next_session_cwd("old", Some("/workspace/sub"), "sub"),
+            "old"
+        );
+        assert_eq!(next_session_cwd("old", Some("  "), "new"), "new");
+        assert_eq!(next_session_cwd("old", None, "new"), "new");
+    }
+
+    fn run_isolate_shell(
+        files: &BTreeMap<String, String>,
+        session_cwd: &str,
+        req_cwd: Option<&str>,
+        code: &str,
+    ) -> Result<(String, String), String> {
+        let resolved = resolve_isolate_cwd(session_cwd, req_cwd, files)?;
+        let req = ExecRequest {
+            session_id: "s1".to_owned(),
+            code: code.to_owned(),
+            language: "shell".to_owned(),
+            workspace_files: files.clone(),
+            backend: ExecBackendHint::Isolate,
+            timeout_ms: 15_000,
+            cwd: req_cwd.map(str::to_owned),
+            hydration: None,
+        };
+        let outcome = run(crate::shell::run_stateful(
+            &req,
+            resolved,
+            BTreeMap::new(),
+            false,
+        ));
+        let next = next_session_cwd(session_cwd, req_cwd, &outcome.cwd);
+        Ok((outcome.result.stdout, next))
+    }
+
+    #[test]
+    fn isolate_cwd_runs_real_shell_pwd_and_reads_relative_file_without_persisting() {
+        let mut files = BTreeMap::new();
+        files.insert("root.txt".to_owned(), "from-root".to_owned());
+        files.insert("sub/data.txt".to_owned(), "from-sub".to_owned());
+
+        for spec in ["sub", "./sub", "/workspace/sub"] {
+            let (out, next) = run_isolate_shell(&files, "", Some(spec), "pwd && cat data.txt")
+                .expect("sub cwd");
+            assert_eq!(out, "/workspace/sub\nfrom-sub");
+            assert_eq!(next, "");
+        }
+
+        for root in ["./", "/workspace/."] {
+            let (out, next) = run_isolate_shell(&files, "sub", Some(root), "pwd && cat root.txt")
+                .expect("root cwd");
+            assert_eq!(out, "/workspace\nfrom-root");
+            assert_eq!(next, "sub");
+        }
+
+        for missing in ["missing", "/workspace/missing", "../outside", "/etc"] {
+            let err = run_isolate_shell(&files, "", Some(missing), "pwd").unwrap_err();
+            assert!(err.starts_with("invalid_cwd:"));
+        }
+
+        let (follow_out, _) =
+            run_isolate_shell(&files, "", None, "pwd && cat root.txt").expect("omitted cwd");
+        assert_eq!(follow_out, "/workspace\nfrom-root");
+    }
+
+    #[test]
+    fn isolate_write_and_remove_under_leading_space_dir_keeps_sibling_untouched() {
+        let mut files = BTreeMap::new();
+        files.insert(" docs/old.txt".to_owned(), "spaced-old".to_owned());
+        files.insert("docs/old.txt".to_owned(), "plain-old".to_owned());
+
+        let resolved = resolve_isolate_cwd("", Some(" docs"), &files).expect("spaced cwd");
+        assert_eq!(resolved, " docs");
+        let req = ExecRequest {
+            session_id: "s1".to_owned(),
+            code: "echo fresh > new.txt && rm old.txt".to_owned(),
+            language: "shell".to_owned(),
+            workspace_files: files,
+            backend: ExecBackendHint::Isolate,
+            timeout_ms: 15_000,
+            cwd: Some(" docs".to_owned()),
+            hydration: None,
+        };
+        let outcome = run(crate::shell::run_stateful(
+            &req,
+            resolved,
+            BTreeMap::new(),
+            false,
+        ));
+        assert_eq!(outcome.result.exit_code, 0);
+        assert_eq!(
+            outcome
+                .result
+                .file_changes
+                .get(" docs/new.txt")
+                .map(String::as_str),
+            Some("fresh")
+        );
+        assert!(!outcome.result.file_changes.contains_key("docs/new.txt"));
+        assert_eq!(outcome.result.deleted_files, vec![" docs/old.txt".to_owned()]);
+    }
+
+    #[test]
+    fn invoke_tool_run_command_preserves_cwd_and_container_backend() {
+        let kernel = Kernel::new();
+        let exec = Arc::new(FakeExec::default());
+        let cap = Arc::new(CaptureCtx {
+            ctx: Mutex::new(None),
+        });
+        run(kernel.register_plugin(Arc::new(FakeStorage), Payload::empty())).unwrap();
+        run(kernel.register_plugin(exec.clone(), Payload::empty())).unwrap();
+        run(kernel.register_plugin(Arc::new(CodeModeNativePlugin::new()), Payload::empty()))
+            .unwrap();
+        run(kernel.register_plugin(cap.clone(), Payload::empty())).unwrap();
+        let ctx = cap.ctx.lock().unwrap().clone().unwrap();
+
+        let req = InvokeToolReq {
+            session_id: "s1".to_owned(),
+            tool_name: "run_command".to_owned(),
+            arguments: json!({
+                "command": "pwd",
+                "cwd": "packages/app",
+                "backend": "container"
+            }),
+            parent_call_id: None,
+        };
+        let res = run(invoke_tool(&ctx, &req)).unwrap();
+        assert!(res.ok);
+        assert_eq!(res.backend_used.as_deref(), Some("cf-container"));
+        let sent = exec.last_req.lock().unwrap().clone().unwrap();
+        assert_eq!(sent.language, "shell");
+        assert_eq!(sent.cwd.as_deref(), Some("packages/app"));
+        assert_eq!(sent.backend, ExecBackendHint::Container);
     }
 }

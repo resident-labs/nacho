@@ -22,6 +22,16 @@ impl LocalWasmExecPlugin {
 
     fn execute(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: ExecRequest = input.parse_json()?;
+        if request
+            .cwd
+            .as_deref()
+            .is_some_and(|path| !path.trim().is_empty())
+        {
+            return Err(KernelError::plugin(
+                "invalid_cwd",
+                "local wasm exec does not support explicit cwd",
+            ));
+        }
         let result = match request.language.as_str() {
             "wat" | "wasm" => run_wasm(&request.code)?,
             "nacho-script" | "js" | "shell" => run_script(&request),
@@ -288,6 +298,7 @@ mod tests {
             workspace_files: BTreeMap::new(),
             backend: ExecBackendHint::LocalWasm,
             timeout_ms: 1_000,
+            cwd: None,
             hydration: None,
         }
     }
@@ -375,5 +386,18 @@ mod tests {
             result.file_changes.get("input.txt").map(String::as_str),
             Some("body!")
         );
+    }
+
+    #[test]
+    fn execute_rejects_explicit_cwd_with_invalid_cwd() {
+        let plugin = LocalWasmExecPlugin::new();
+        let mut req = request("shell", "echo hi");
+        req.cwd = Some("sub/dir".to_owned());
+        let payload = Payload::json(&req).unwrap();
+        let err = plugin.execute(payload).unwrap_err();
+        assert!(matches!(
+            err,
+            KernelError::Plugin { ref code, .. } if code == "invalid_cwd"
+        ));
     }
 }

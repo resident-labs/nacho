@@ -52,6 +52,8 @@ pub(crate) struct RunArgs {
     #[serde(default)]
     pub timeout_ms: Option<u64>,
     #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
     pub backend: Option<String>,
 }
 
@@ -67,6 +69,12 @@ pub(crate) struct CodeArgs {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub backend: Option<String>,
+}
+
+pub(crate) fn normalized_cwd(value: Option<&str>) -> Option<String> {
+    value
+        .filter(|path| !path.trim().is_empty())
+        .map(str::to_owned)
 }
 
 pub(crate) fn parse_backend(value: Option<&str>) -> ExecBackendHint {
