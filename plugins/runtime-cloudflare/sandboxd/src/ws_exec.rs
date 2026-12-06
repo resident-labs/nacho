@@ -9,12 +9,12 @@ use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::state::AppState;
@@ -36,7 +36,7 @@ const STREAM_READ_BUF: usize = 4096;
 const TOOL_IPC_FD: i32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RunTerminal {
+pub(crate) enum RunTerminal {
     Exit(i32),
     Cancelled,
     Failed { code: String, message: String },
@@ -69,7 +69,7 @@ enum WsHostMsg {
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum WsOutMsg {
+pub(crate) enum WsOutMsg {
     Stdout {
         chunk: String,
     },
@@ -192,27 +192,39 @@ pub async fn exec_ws(
     resp
 }
 
-async fn write_ws_msg_bounded(
-    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
-    msg: &WsOutMsg,
-    timeout: Duration,
-) -> bool {
-    let Ok(text) = serde_json::to_string(msg) else {
-        return true;
-    };
-    if text.len() > MAX_WS_FRAME_BYTES {
-        return false;
-    }
-    matches!(
-        tokio::time::timeout(timeout, ws_tx.send(Message::Text(text.into()))).await,
-        Ok(Ok(()))
-    )
+enum WriteOutcome {
+    Sent,
+    TimedOut,
+    Broken,
 }
 
-struct WriterQueues {
-    out_rx: mpsc::Receiver<WsOutMsg>,
-    ctrl_rx: mpsc::Receiver<WsOutMsg>,
-    ctrl_stop_rx: watch::Receiver<bool>,
+async fn write_ws_msg_timed<S, E>(ws_tx: &mut S, msg: &WsOutMsg, timeout: Duration) -> WriteOutcome
+where
+    S: Sink<Message, Error = E> + Unpin,
+{
+    let Ok(text) = serde_json::to_string(msg) else {
+        return WriteOutcome::Sent;
+    };
+    if text.len() > MAX_WS_FRAME_BYTES {
+        return WriteOutcome::Broken;
+    }
+    match tokio::time::timeout(timeout, ws_tx.send(Message::Text(text.into()))).await {
+        Ok(Ok(())) => WriteOutcome::Sent,
+        Ok(Err(_)) => WriteOutcome::Broken,
+        Err(_) => WriteOutcome::TimedOut,
+    }
+}
+
+pub(crate) struct WriterQueues {
+    pub(crate) out_rx: mpsc::Receiver<WsOutMsg>,
+    pub(crate) ctrl_rx: mpsc::Receiver<WsOutMsg>,
+    pub(crate) ctrl_stop_rx: watch::Receiver<bool>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct WriterBudgets {
+    pub(crate) write_timeout: Duration,
+    pub(crate) exit_flush: Duration,
 }
 
 async fn wait_ctrl_stop(rx: &mut watch::Receiver<bool>) -> bool {
@@ -225,82 +237,87 @@ enum FlushOutcome {
     Broken,
 }
 
-async fn flush_output_bounded(
-    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+async fn flush_output_bounded<S, E>(
+    ws_tx: &mut S,
     out_rx: &mut mpsc::Receiver<WsOutMsg>,
     budget: Duration,
-) -> FlushOutcome {
+) -> FlushOutcome
+where
+    S: Sink<Message, Error = E> + Unpin,
+{
     let deadline = tokio::time::Instant::now() + budget;
     loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return FlushOutcome::Truncated;
-        }
-        let rem = deadline - now;
-        match tokio::time::timeout(rem, out_rx.recv()).await {
-            Ok(Some(msg)) => {
-                let write_rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if write_rem.is_zero() {
+        match out_rx.try_recv() {
+            Ok(msg) => {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
                     return FlushOutcome::Truncated;
                 }
-                let Ok(text) = serde_json::to_string(&msg) else {
-                    continue;
-                };
-                if text.len() > MAX_WS_FRAME_BYTES {
-                    return FlushOutcome::Truncated;
-                }
-                match tokio::time::timeout(write_rem, ws_tx.send(Message::Text(text.into()))).await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) => return FlushOutcome::Broken,
-                    Err(_) => return FlushOutcome::Truncated,
+                match write_ws_msg_timed(ws_tx, &msg, rem).await {
+                    WriteOutcome::Sent => {}
+                    WriteOutcome::TimedOut => return FlushOutcome::Truncated,
+                    WriteOutcome::Broken => return FlushOutcome::Broken,
                 }
             }
-            Ok(None) => return FlushOutcome::Complete,
-            Err(_) => return FlushOutcome::Truncated,
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                return FlushOutcome::Complete;
+            }
         }
     }
 }
 
-async fn finish_ws_writer(
-    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+async fn finish_ws_writer<S, E>(
+    ws_tx: &mut S,
     mut out_rx: mpsc::Receiver<WsOutMsg>,
     terminal: RunTerminal,
-    exit_flush_budget: Duration,
-) {
+    budgets: WriterBudgets,
+    prior_truncated: bool,
+) where
+    S: Sink<Message, Error = E> + Unpin,
+{
     let wire_terminal = match terminal {
-        RunTerminal::Exit(code) => match flush_output_bounded(ws_tx, &mut out_rx, exit_flush_budget)
-            .await
-        {
-            FlushOutcome::Complete => Some(WsOutMsg::Exit {
-                code,
-                output_truncated: false,
-            }),
-            FlushOutcome::Truncated => Some(WsOutMsg::Exit {
-                code,
-                output_truncated: true,
-            }),
-            FlushOutcome::Broken => None,
-        },
+        RunTerminal::Exit(code) => {
+            if prior_truncated {
+                Some(WsOutMsg::Exit {
+                    code,
+                    output_truncated: true,
+                })
+            } else {
+                match flush_output_bounded(ws_tx, &mut out_rx, budgets.exit_flush).await {
+                    FlushOutcome::Complete => Some(WsOutMsg::Exit {
+                        code,
+                        output_truncated: false,
+                    }),
+                    FlushOutcome::Truncated => Some(WsOutMsg::Exit {
+                        code,
+                        output_truncated: true,
+                    }),
+                    FlushOutcome::Broken => None,
+                }
+            }
+        }
         RunTerminal::Cancelled => Some(WsOutMsg::Cancelled),
         RunTerminal::Failed { code, message } => Some(WsOutMsg::Failed { code, message }),
         RunTerminal::Disconnected => None,
     };
     drop(out_rx);
     if let Some(msg) = wire_terminal {
-        let _ = write_ws_msg_bounded(ws_tx, &msg, WS_WRITE_TIMEOUT).await;
+        let _ = write_ws_msg_timed(ws_tx, &msg, budgets.write_timeout).await;
     }
-    let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.close()).await;
+    let _ = tokio::time::timeout(budgets.write_timeout, ws_tx.close()).await;
 }
 
-async fn run_ws_writer(
-    mut ws_tx: futures_util::stream::SplitSink<WebSocket, Message>,
+pub(crate) async fn run_ws_writer<S, E>(
+    mut ws_tx: S,
     mut queues: WriterQueues,
     mut terminal_rx: watch::Receiver<Option<RunTerminal>>,
     terminal_tx: watch::Sender<Option<RunTerminal>>,
-    exit_flush_budget: Duration,
-) {
+    budgets: WriterBudgets,
+) where
+    S: Sink<Message, Error = E> + Unpin,
+{
     let mut ctrl_open = !*queues.ctrl_stop_rx.borrow();
+    let mut prior_truncated = false;
     let terminal = loop {
         let next_msg = tokio::select! {
             biased;
@@ -322,24 +339,34 @@ async fn run_ws_writer(
             }
             Some(msg) = queues.out_rx.recv() => msg,
         };
-        if !write_ws_msg_bounded(&mut ws_tx, &next_msg, WS_WRITE_TIMEOUT).await {
-            set_terminal_once(&terminal_tx, RunTerminal::Disconnected);
-            return;
+        match write_ws_msg_timed(&mut ws_tx, &next_msg, budgets.write_timeout).await {
+            WriteOutcome::Sent => {}
+            WriteOutcome::Broken => {
+                set_terminal_once(&terminal_tx, RunTerminal::Disconnected);
+                return;
+            }
+            WriteOutcome::TimedOut => {
+                if let Some(term) = terminal_rx.borrow().clone() {
+                    prior_truncated = true;
+                    break term;
+                }
+                set_terminal_once(&terminal_tx, RunTerminal::Disconnected);
+                return;
+            }
         }
     };
     drop(queues.ctrl_rx);
-    finish_ws_writer(&mut ws_tx, queues.out_rx, terminal, exit_flush_budget).await;
+    finish_ws_writer(
+        &mut ws_tx,
+        queues.out_rx,
+        terminal,
+        budgets,
+        prior_truncated,
+    )
+    .await;
 }
 
 async fn handle_ws_connection(socket: WebSocket, state: AppState) {
-    handle_ws_connection_with_flush(socket, state, EXIT_FLUSH_TIMEOUT).await;
-}
-
-pub(crate) async fn handle_ws_connection_with_flush(
-    socket: WebSocket,
-    state: AppState,
-    exit_flush_budget: Duration,
-) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let Some(start) = read_start_frame(&mut ws_rx).await else {
         let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.close()).await;
@@ -354,12 +381,16 @@ pub(crate) async fn handle_ws_connection_with_flush(
         ctrl_rx,
         ctrl_stop_rx,
     };
+    let budgets = WriterBudgets {
+        write_timeout: WS_WRITE_TIMEOUT,
+        exit_flush: EXIT_FLUSH_TIMEOUT,
+    };
     let mut writer_task = tokio::spawn(run_ws_writer(
         ws_tx,
         queues,
         terminal_rx.clone(),
         terminal_tx.clone(),
-        exit_flush_budget,
+        budgets,
     ));
     let io = RunIo {
         pending: Arc::new(Mutex::new(HashSet::new())),
@@ -370,7 +401,7 @@ pub(crate) async fn handle_ws_connection_with_flush(
         terminal_rx,
     };
     run_ws_command(&state, start, ws_rx, io).await;
-    let join_budget = exit_flush_budget + WS_WRITE_TIMEOUT + Duration::from_secs(1);
+    let join_budget = WS_WRITE_TIMEOUT + EXIT_FLUSH_TIMEOUT + WS_WRITE_TIMEOUT + Duration::from_secs(1);
     if tokio::time::timeout(join_budget, &mut writer_task)
         .await
         .is_err()

@@ -445,64 +445,6 @@ async fn ws_exec_short_output_before_exit_is_complete_and_not_truncated() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn ws_exec_exceeding_flush_bound_still_delivers_exit_with_output_truncated() {
-    use axum::extract::{State, ws::WebSocketUpgrade};
-    use axum::routing::get;
-    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
-    let ws_dir = dir.path().join("workspace");
-    let cargo = dir.path().join("cargo");
-    let persist = dir.path().join("persist");
-    std::fs::create_dir_all(&ws_dir).unwrap_or_else(|_| unreachable!());
-    std::fs::create_dir_all(&cargo).unwrap_or_else(|_| unreachable!());
-    std::fs::create_dir_all(&persist).unwrap_or_else(|_| unreachable!());
-    let state = AppState::new(ws_dir, cargo, persist);
-    let app = axum::Router::new()
-        .route(
-            "/exec/ws",
-            get(|ws: WebSocketUpgrade, State(st): State<AppState>| async move {
-                ws.on_upgrade(move |socket| {
-                    crate::ws_exec::handle_ws_connection_with_flush(socket, st, Duration::ZERO)
-                })
-            }),
-        )
-        .with_state(state);
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap_or_else(|_| unreachable!());
-    let addr = listener.local_addr().unwrap_or_else(|_| unreachable!());
-    let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let (mut ws, _) = connect_async(ws_request(addr, None))
-        .await
-        .unwrap_or_else(|_| unreachable!());
-    let script = "python3 -c 'import sys; [sys.stdout.write(\"A\"*4096 + \"\\n\") for _ in range(150)]; sys.stdout.flush()'";
-    ws.send(Message::Text(json!({ "command": script }).to_string().into()))
-        .await
-        .unwrap_or_else(|_| unreachable!());
-
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    let mut exit_val = None;
-    let drained = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(Message::Text(text))) = ws.next().await {
-            let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
-            if val["type"] == "exit" {
-                exit_val = Some(val);
-                break;
-            }
-        }
-    })
-    .await;
-    assert!(drained.is_ok(), "Exit must arrive even when flush bound expires");
-    let exit_frame = exit_val.unwrap_or_else(|| unreachable!());
-    assert_eq!(exit_frame["code"], json!(0));
-    assert_eq!(exit_frame["output_truncated"], json!(true));
-    server.abort();
-}
-
-#[cfg(unix)]
-#[tokio::test]
 async fn ws_exec_ordinary_exit_130_is_distinct_from_cancelled() {
     let (_dir, addr, gen_id, server) = spawn_test_server().await;
     let (mut ws, _) = connect_async(ws_request(addr, Some(&gen_id)))
@@ -575,6 +517,184 @@ async fn ws_exec_oversized_ipc_failure_terminates_immediately() {
     assert_eq!(failed_code.as_deref(), Some("ipc_read_failed"));
     assert!(!saw_exit, "IPC failure must not emit synthetic Exit");
     server.abort();
+}
+
+struct RecordingSink {
+    sent: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    stall_first: bool,
+    stalled_once: bool,
+    delay: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl RecordingSink {
+    fn new(stall_first: bool) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Self {
+                sent: std::sync::Arc::clone(&sent),
+                stall_first,
+                stalled_once: false,
+                delay: None,
+            },
+            sent,
+        )
+    }
+}
+
+impl futures_util::Sink<axum::extract::ws::Message> for RecordingSink {
+    type Error = ();
+
+    fn poll_ready(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn start_send(
+        mut self: std::pin::Pin<&mut Self>,
+        item: axum::extract::ws::Message,
+    ) -> Result<(), Self::Error> {
+        if self.stall_first && !self.stalled_once {
+            self.stalled_once = true;
+            self.delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(200))));
+            return Ok(());
+        }
+        if let axum::extract::ws::Message::Text(text) = item
+            && let Ok(val) = serde_json::from_str::<Value>(text.as_str())
+        {
+            self.sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(val);
+        }
+        Ok(())
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        if let Some(delay) = self.delay.as_mut() {
+            if delay.as_mut().poll(cx).is_pending() {
+                return std::task::Poll::Pending;
+            }
+            self.delay = None;
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn ws_writer_empty_and_prefilled_queues_set_output_truncated_accurately() {
+    use crate::ws_exec::{RunTerminal, WriterBudgets, WriterQueues, WsOutMsg, run_ws_writer};
+    use tokio::sync::{mpsc, watch};
+
+    let (sink1, sent1) = RecordingSink::new(false);
+    let (_out_tx1, out_rx1) = mpsc::channel::<WsOutMsg>(8);
+    let (_ctrl_tx1, ctrl_rx1) = mpsc::channel::<WsOutMsg>(8);
+    let (_stop_tx1, stop_rx1) = watch::channel(true);
+    let (term_tx1, term_rx1) = watch::channel(Some(RunTerminal::Exit(0)));
+    run_ws_writer(
+        sink1,
+        WriterQueues {
+            out_rx: out_rx1,
+            ctrl_rx: ctrl_rx1,
+            ctrl_stop_rx: stop_rx1,
+        },
+        term_rx1,
+        term_tx1,
+        WriterBudgets {
+            write_timeout: Duration::from_secs(1),
+            exit_flush: Duration::ZERO,
+        },
+    )
+    .await;
+    let frames1 = sent1.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(frames1, vec![json!({ "type": "exit", "code": 0 })]);
+
+    let (sink2, sent2) = RecordingSink::new(false);
+    let (out_tx2, out_rx2) = mpsc::channel::<WsOutMsg>(8);
+    out_tx2
+        .try_send(WsOutMsg::Stdout {
+            chunk: "dropped-bytes".to_owned(),
+        })
+        .unwrap_or_else(|_| unreachable!());
+    let (_ctrl_tx2, ctrl_rx2) = mpsc::channel::<WsOutMsg>(8);
+    let (_stop_tx2, stop_rx2) = watch::channel(true);
+    let (term_tx2, term_rx2) = watch::channel(Some(RunTerminal::Exit(0)));
+    run_ws_writer(
+        sink2,
+        WriterQueues {
+            out_rx: out_rx2,
+            ctrl_rx: ctrl_rx2,
+            ctrl_stop_rx: stop_rx2,
+        },
+        term_rx2,
+        term_tx2,
+        WriterBudgets {
+            write_timeout: Duration::from_secs(1),
+            exit_flush: Duration::ZERO,
+        },
+    )
+    .await;
+    let frames2 = sent2.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(
+        frames2,
+        vec![json!({ "type": "exit", "code": 0, "output_truncated": true })]
+    );
+}
+
+#[tokio::test]
+async fn ws_writer_pre_terminal_write_timeout_still_emits_retained_exit() {
+    use crate::ws_exec::{RunTerminal, WriterBudgets, WriterQueues, WsOutMsg, run_ws_writer};
+    use tokio::sync::{mpsc, watch};
+
+    let (sink, sent) = RecordingSink::new(true);
+    let (out_tx, out_rx) = mpsc::channel::<WsOutMsg>(8);
+    let (_ctrl_tx, ctrl_rx) = mpsc::channel::<WsOutMsg>(8);
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let (term_tx, term_rx) = watch::channel(None);
+    out_tx
+        .try_send(WsOutMsg::Stdout {
+            chunk: "slow-pre-terminal".to_owned(),
+        })
+        .unwrap_or_else(|_| unreachable!());
+
+    let writer = tokio::spawn(run_ws_writer(
+        sink,
+        WriterQueues {
+            out_rx,
+            ctrl_rx,
+            ctrl_stop_rx: stop_rx,
+        },
+        term_rx,
+        term_tx.clone(),
+        WriterBudgets {
+            write_timeout: Duration::from_millis(60),
+            exit_flush: Duration::from_millis(100),
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let _ = term_tx.send(Some(RunTerminal::Exit(0)));
+    drop(out_tx);
+    tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .unwrap_or_else(|_| unreachable!())
+        .unwrap_or_else(|_| unreachable!());
+
+    let frames = sent.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(
+        frames,
+        vec![json!({ "type": "exit", "code": 0, "output_truncated": true })]
+    );
 }
 
 #[cfg(unix)]
