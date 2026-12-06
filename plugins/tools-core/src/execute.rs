@@ -1,10 +1,11 @@
 use nacho_contracts::compute::{ComputeInvokeReq, ComputeTier};
 use nacho_contracts::services;
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
+use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, PreInvokePayload};
+use nacho_contracts::topics;
 use serde_json::{Value, json};
 
 use crate::builtin;
-use crate::host::{Host, HostError, call_json};
+use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::store;
 
 pub(crate) async fn dispatch_tool<H: Host>(
@@ -22,6 +23,9 @@ pub(crate) async fn dispatch_tool<H: Host>(
             ),
         ));
     }
+    if let Some(result) = run_pre_invoke(host, request).await? {
+        return Ok(result);
+    }
     if is_replaced_builtin(host, &request.tool_name).await {
         return external_tool(host, request).await;
     }
@@ -29,6 +33,35 @@ pub(crate) async fn dispatch_tool<H: Host>(
         return compute_tool(host, request).await;
     }
     external_tool(host, request).await
+}
+
+async fn run_pre_invoke<H: Host>(
+    host: &H,
+    request: &InvokeToolReq,
+) -> Result<Option<InvokeToolRes>, HostError> {
+    let initial = PreInvokePayload {
+        session_id: request.session_id.clone(),
+        tool_name: request.tool_name.clone(),
+        arguments: request.arguments.clone(),
+        result: None,
+    };
+    let value = host
+        .emit(topics::TOOLS_PRE_INVOKE, encode(&initial)?)
+        .await?;
+    let resolved: PreInvokePayload = decode(value)?;
+    if let Some(result) = resolved.result {
+        return Ok(Some(result));
+    }
+    if resolved.session_id != request.session_id
+        || resolved.tool_name != request.tool_name
+        || resolved.arguments != request.arguments
+    {
+        return Err(HostError::new(
+            "invalid_pre_invoke_payload",
+            "tools.pre_invoke interceptor must not mutate the invocation tuple",
+        ));
+    }
+    Ok(None)
 }
 
 async fn is_replaced_builtin<H: Host>(host: &H, tool_name: &str) -> bool {

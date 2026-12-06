@@ -88,6 +88,15 @@ pub struct InvokeToolRes {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreInvokePayload {
+    pub session_id: String,
+    pub tool_name: String,
+    pub arguments: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<InvokeToolRes>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelTurnReq {
     pub session_id: String,
 }

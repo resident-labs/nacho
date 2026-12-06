@@ -30,10 +30,13 @@ enum ComputeMode {
     MissingService,
 }
 
+type EmitHook = Box<dyn Fn(&str, Value) -> Result<Value, HostError> + Send + Sync>;
+
 struct FakeHost {
     storage: Mutex<BTreeMap<(String, String), Value>>,
     emitted: Mutex<Vec<String>>,
     calls: Mutex<Vec<String>>,
+    on_emit: Option<EmitHook>,
     default_capabilities: Mutex<Vec<ComputeCapability>>,
     session_capabilities: Mutex<BTreeMap<String, Vec<ComputeCapability>>>,
     last_invoke: Mutex<Option<ComputeInvokeReq>>,
@@ -46,6 +49,7 @@ impl FakeHost {
             storage: Mutex::new(BTreeMap::new()),
             emitted: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
+            on_emit: None,
             default_capabilities: Mutex::new(vec![
                 ComputeCapability::WorkspaceFiles,
                 ComputeCapability::Shell,
@@ -55,6 +59,14 @@ impl FakeHost {
             last_invoke: Mutex::new(None),
             compute_mode: ComputeMode::Ready,
         }
+    }
+
+    fn with_emit_hook(
+        hook: impl Fn(&str, Value) -> Result<Value, HostError> + Send + Sync + 'static,
+    ) -> Self {
+        let mut host = Self::new();
+        host.on_emit = Some(Box::new(hook));
+        host
     }
 
     fn with_compute_mode(mode: ComputeMode) -> Self {
@@ -252,12 +264,16 @@ impl Host for FakeHost {
         Box::pin(async move { result })
     }
 
-    fn emit<'a>(&'a self, topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<Value, HostError>> {
         self.emitted
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(topic.to_owned());
-        Box::pin(async { Ok(()) })
+        let result = match &self.on_emit {
+            Some(hook) => hook(topic, data),
+            None => Ok(data),
+        };
+        Box::pin(async move { result })
     }
 }
 
@@ -282,6 +298,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 mod disabled;
+mod pre_invoke;
 mod tool_mode;
 
 fn call(host: &FakeHost, method: &str, input: Value) -> Result<Value, HostError> {
