@@ -397,6 +397,8 @@ struct FakeSandboxBackend {
     files: Arc<Mutex<BTreeMap<String, String>>>,
     exec_calls: Arc<Mutex<Vec<ExecRequest>>>,
     promote_calls: Arc<AtomicUsize>,
+    file_sizes_calls: Arc<AtomicUsize>,
+    snapshot_calls: Arc<AtomicUsize>,
     promote_gate: Arc<Mutex<Option<futures_channel::oneshot::Receiver<()>>>>,
     promote_error_once: Arc<Mutex<Option<String>>>,
     isolate_js_gate: Arc<Mutex<Option<futures_channel::oneshot::Receiver<()>>>>,
@@ -456,11 +458,30 @@ impl SandboxBackend for FakeSandboxBackend {
         })
     }
 
+    fn file_sizes<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, usize>, KernelError>> {
+        Box::pin(async move {
+            self.file_sizes_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.len()))
+                .collect())
+        })
+    }
+
     fn snapshot<'a>(
         &'a self,
         _session_id: &'a str,
     ) -> BoxFuture<'a, Result<BTreeMap<String, String>, KernelError>> {
-        Box::pin(async move { Ok(self.files.lock().unwrap().clone()) })
+        Box::pin(async move {
+            self.snapshot_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.files.lock().unwrap().clone())
+        })
     }
 
     fn promote_checkout<'a>(
@@ -1550,5 +1571,49 @@ fn isolate_only_backend_refuses_container_promotion_without_freezing_vfs() {
             .parse_json()
             .unwrap();
         assert_eq!(read_res.content.as_deref(), Some("still-readable"));
+    });
+}
+
+#[test]
+fn promoted_file_sizes_uses_metadata_endpoint_and_never_calls_snapshot() {
+    run(async {
+        let (kernel, _storage, backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-file-sizes";
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "src/main.rs".to_owned(),
+                    content: "fn main() {}".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "promote",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let sizes_val: Value = kernel
+            .call_service(
+                services::WORKSPACE,
+                "file_sizes",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert_eq!(sizes_val["files"]["src/main.rs"], json!(12));
+        assert_eq!(backend.file_sizes_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.snapshot_calls.load(Ordering::SeqCst), 0);
     });
 }

@@ -3,6 +3,7 @@ mod compute_cf;
 mod compute_ops;
 #[cfg(target_arch = "wasm32")]
 mod container_cf;
+mod daemon_files;
 #[cfg(target_arch = "wasm32")]
 mod exec_cf;
 #[cfg(target_arch = "wasm32")]
