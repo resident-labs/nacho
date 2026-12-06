@@ -5,9 +5,15 @@ use crate::{anthropic, gemini, openai};
 
 const PNG_1X1_B64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
-const JPEG_1X1_B64: &str = "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
+const JPEG_1X1_B64: &str = "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q==";
 
-fn sample_request(provider: &str, model: &str, mime_type: &str, data_base64: &str) -> CompleteReq {
+fn sample_request(
+    provider: &str,
+    model: &str,
+    mime_type: &str,
+    size_bytes: u64,
+    data_base64: &str,
+) -> CompleteReq {
     CompleteReq {
         config: ModelConfig {
             provider: provider.to_owned(),
@@ -44,7 +50,7 @@ fn sample_request(provider: &str, model: &str, mime_type: &str, data_base64: &st
                     id: "img_1".to_owned(),
                     name: "shot.img".to_owned(),
                     mime_type: mime_type.to_owned(),
-                    size_bytes: 68,
+                    size_bytes,
                     data_base64: data_base64.to_owned(),
                 }],
                 tool_calls: Vec::new(),
@@ -63,7 +69,7 @@ fn parsed_body(raw: Option<&str>) -> Value {
 
 #[test]
 fn anthropic_emits_nested_tool_result_image_blocks_and_normalizes_jpg() {
-    let req = sample_request("anthropic", "claude-sonnet-4-5", "image/jpg", JPEG_1X1_B64);
+    let req = sample_request("anthropic", "claude-sonnet-4-5", "image/jpg", 160, JPEG_1X1_B64);
     let built = anthropic::build_request(&req);
     let body = parsed_body(built.body.as_deref());
     let tool_block = &body["messages"][2]["content"][0];
@@ -81,7 +87,7 @@ fn anthropic_emits_nested_tool_result_image_blocks_and_normalizes_jpg() {
 
 #[test]
 fn openai_keeps_tool_role_text_only_with_omission_note_and_zero_image_url() {
-    let req = sample_request("openai", "gpt-4o", "image/png", PNG_1X1_B64);
+    let req = sample_request("openai", "gpt-4o", "image/png", 68, PNG_1X1_B64);
     let built = openai::build_request(&req);
     let raw = built.body.as_deref().unwrap_or_default();
     assert!(!raw.contains("image_url"));
@@ -96,7 +102,7 @@ fn openai_keeps_tool_role_text_only_with_omission_note_and_zero_image_url() {
 
 #[test]
 fn gemini_keeps_function_response_text_only_with_omission_note() {
-    let req = sample_request("gemini", "gemini-2.5-pro", "image/png", PNG_1X1_B64);
+    let req = sample_request("gemini", "gemini-2.5-pro", "image/png", 68, PNG_1X1_B64);
     let built = gemini::build_request(&req);
     let raw = built.body.as_deref().unwrap_or_default();
     assert!(!raw.contains("inlineData"));
