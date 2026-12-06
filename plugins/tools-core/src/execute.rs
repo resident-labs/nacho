@@ -1,13 +1,13 @@
 use nacho_contracts::compute::{ComputeInvokeReq, ComputeTier};
 use nacho_contracts::services;
-use nacho_contracts::tool_images::validate_tool_images;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, PreInvokePayload};
 use nacho_contracts::topics;
 use serde_json::{Value, json};
 
 use crate::builtin;
-use crate::host::{Host, HostError, call_json, decode, encode};
+use crate::host::{Host, HostError, encode};
 use crate::store;
+use crate::tool_images::validate_tool_images;
 
 pub(crate) fn normalized_parent_call_id(parent_call_id: Option<&str>) -> Option<&str> {
     parent_call_id.map(str::trim).filter(|id| !id.is_empty())
@@ -64,7 +64,12 @@ async fn run_pre_invoke<H: Host>(
     let value = host
         .emit(topics::TOOLS_PRE_INVOKE, encode(&initial)?)
         .await?;
-    let resolved: PreInvokePayload = decode(value)?;
+    let resolved: PreInvokePayload = serde_json::from_value(value).map_err(|_| {
+        HostError::new(
+            "invalid_tool_images",
+            "invalid_tool_images: invalid tools.pre_invoke response payload",
+        )
+    })?;
     if resolved.session_id != request.session_id
         || resolved.tool_name != request.tool_name
         || resolved.arguments != request.arguments
@@ -101,11 +106,20 @@ async fn compute_tool<H: Host>(
             &request.arguments,
         ),
     };
-    match call_json(host, services::COMPUTE, "invoke_tool", &invoke_req).await {
-        Ok(response) => Ok(response),
-        Err(error) if is_compute_unavailable(&error) => Err(compute_unavailable(error)),
-        Err(error) => Err(error),
-    }
+    let value = match host
+        .call(services::COMPUTE, "invoke_tool", encode(&invoke_req)?)
+        .await
+    {
+        Ok(value) => value,
+        Err(error) if is_compute_unavailable(&error) => return Err(compute_unavailable(error)),
+        Err(error) => return Err(error),
+    };
+    serde_json::from_value(value).map_err(|_| {
+        HostError::new(
+            "invalid_tool_images",
+            "invalid_tool_images: tool returned a malformed response payload",
+        )
+    })
 }
 
 fn requested_min_tier(arguments: &Value) -> Option<ComputeTier> {

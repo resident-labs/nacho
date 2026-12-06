@@ -6,7 +6,6 @@ use nacho_contracts::http::{
 use nacho_contracts::llm::{
     ChatMessage, CompleteReq, CompleteRes, ReasoningEffort, TokenUsage, ToolCall, ToolDef,
 };
-use nacho_contracts::tool_images::canonical_image_mime;
 use serde_json::{Map, Value, json};
 
 use crate::anthropic_cache;
@@ -219,7 +218,7 @@ fn tool_blocks(message: &ChatMessage) -> Vec<Value> {
     let mut content = Vec::with_capacity(message.images.len() + 1);
     content.push(json!({ "type": "text", "text": message.content }));
     for img in &message.images {
-        let media_type = canonical_image_mime(&img.mime_type).unwrap_or(img.mime_type.as_str());
+        let media_type = multimodal::normalize_image_mime(&img.mime_type);
         content.push(json!({
             "type": "image",
             "source": {

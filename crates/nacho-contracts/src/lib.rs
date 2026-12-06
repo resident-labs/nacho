@@ -76,7 +76,6 @@ pub mod providers;
 pub mod model_catalog;
 pub mod projects;
 pub mod tools;
-pub mod tool_images;
 pub mod commands;
 pub mod orchestration;
 pub mod swarm;

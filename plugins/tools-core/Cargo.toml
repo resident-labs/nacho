@@ -9,6 +9,7 @@ description = "Built-in coding agent tools for Nacho with local filesystem and w
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+base64 = "0.22"
 nacho-contracts = { path = "../../crates/nacho-contracts" }
 nacho-sdk = { path = "../../crates/nacho-sdk" }
 nacho-kernel = { path = "../../crates/nacho-kernel", optional = true }

@@ -6,13 +6,16 @@ use crate::driver;
 
 use super::{FakeHost, block_on, request, response, tool_call};
 
+const PNG_1X1_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
 fn sample_image() -> ImageAttachment {
     ImageAttachment {
         id: "img_1".to_owned(),
-        name: "preview.jpg".to_owned(),
-        mime_type: "image/jpg".to_owned(),
-        size_bytes: 9999,
-        data_base64: "aGVsbG8=".to_owned(),
+        name: "preview.png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        size_bytes: 68,
+        data_base64: PNG_1X1_B64.to_owned(),
     }
 }
 
@@ -53,12 +56,12 @@ fn tool_images_attach_to_message_and_event_without_base64_in_text_content() {
         .iter()
         .find(|msg| msg.role == "tool")
         .expect("tool message");
-    assert!(!tool_msg.content.contains("aGVsbG8="));
+    assert!(!tool_msg.content.contains(PNG_1X1_B64));
     assert!(!tool_msg.content.contains("\"images\""));
     assert_eq!(tool_msg.images.len(), 1);
-    assert_eq!(tool_msg.images[0].mime_type, "image/jpeg");
-    assert_eq!(tool_msg.images[0].size_bytes, 5);
-    assert_eq!(tool_msg.images[0].data_base64, "aGVsbG8=");
+    assert_eq!(tool_msg.images[0].mime_type, "image/png");
+    assert_eq!(tool_msg.images[0].size_bytes, 68);
+    assert_eq!(tool_msg.images[0].data_base64, PNG_1X1_B64);
 
     let results: Vec<Value> = host
         .events
@@ -69,9 +72,9 @@ fn tool_images_attach_to_message_and_event_without_base64_in_text_content() {
         .map(|(_, payload)| payload.clone())
         .collect();
     assert_eq!(results.len(), 1);
-    assert_eq!(results[0]["result"]["images"][0]["mime_type"], json!("image/jpeg"));
-    assert_eq!(results[0]["result"]["images"][0]["size_bytes"], json!(5));
-    assert_eq!(results[0]["result"]["images"][0]["data_base64"], json!("aGVsbG8="));
+    assert_eq!(results[0]["result"]["images"][0]["mime_type"], json!("image/png"));
+    assert_eq!(results[0]["result"]["images"][0]["size_bytes"], json!(68));
+    assert_eq!(results[0]["result"]["images"][0]["data_base64"], json!(PNG_1X1_B64));
 }
 
 #[test]
@@ -115,7 +118,7 @@ fn non_vision_model_strips_tool_images_via_messages_for_model() {
         .expect("tool message");
     assert!(tool_msg.images.is_empty());
     assert!(tool_msg.content.contains("[image omitted]"));
-    assert!(!tool_msg.content.contains("aGVsbG8="));
+    assert!(!tool_msg.content.contains(PNG_1X1_B64));
 
     let results: Vec<Value> = host
         .events

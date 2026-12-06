@@ -2,7 +2,6 @@ use nacho_contracts::agent::{
     LoopCheckpoint, LoopPhase, PromptUsage, ResumeReq, RunTurnReq, TurnRes,
 };
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ImageAttachment, ToolDef};
-use nacho_contracts::tool_images::validate_tool_images;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsReq, ListToolsRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
@@ -11,7 +10,7 @@ use crate::attachments;
 use crate::compact;
 use crate::external;
 use crate::hooks::{self, TurnAdmission};
-use crate::host::{Host, HostError, call_json};
+use crate::host::{Host, HostError, call_json, encode};
 use crate::machine::{self, Advance, ExecCall};
 use crate::store;
 
@@ -499,7 +498,7 @@ async fn exec_step<H: Host>(
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
     }
-    let (result, images, ok) = match execute_call(host, checkpoint, &call, exposed).await {
+    let (mut result, images, ok) = match execute_call(host, checkpoint, &call, exposed).await {
         Ok((value, images)) => {
             let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
             (value, images, ok)
@@ -509,7 +508,8 @@ async fn exec_step<H: Host>(
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
     }
-    let serialized = serialize_tool_result_text(&result);
+    let serialized = serde_json::to_string(&result).unwrap_or_default();
+    attach_event_images(&mut result, &images);
     let next_phase = machine::accept_tool_result(checkpoint, &call.call_id, &serialized, images);
     store::save(host, checkpoint).await?;
     let payload = json!({"call_id": call.call_id, "ok": ok, "result": result});
@@ -525,15 +525,15 @@ async fn exec_step<H: Host>(
     Ok(())
 }
 
-fn serialize_tool_result_text(result: &Value) -> String {
-    if result.as_object().is_some_and(|obj| obj.contains_key("images")) {
-        let mut stripped = result.clone();
-        if let Some(obj) = stripped.as_object_mut() {
-            obj.remove("images");
-        }
-        return serde_json::to_string(&stripped).unwrap_or_default();
+fn attach_event_images(result: &mut Value, images: &[ImageAttachment]) {
+    if images.is_empty() {
+        return;
     }
-    serde_json::to_string(result).unwrap_or_default()
+    if let Ok(encoded_images) = serde_json::to_value(images)
+        && let Some(obj) = result.as_object_mut()
+    {
+        obj.insert("images".to_owned(), encoded_images);
+    }
 }
 
 fn failure_value(code: &str, message: &str) -> Value {
@@ -577,10 +577,16 @@ async fn invoke_tool<H: Host>(
         arguments: call.arguments.clone(),
         parent_call_id: None,
     };
-    let mut response: InvokeToolRes = call_json(host, services::TOOLS, "invoke", &request).await?;
-    validate_tool_images(&mut response.images)
-        .map_err(|reason| HostError::new("invalid_tool_images", reason))?;
-    let images = response.images.clone();
+    let raw = host
+        .call(services::TOOLS, "invoke", encode(&request)?)
+        .await?;
+    let mut response: InvokeToolRes = serde_json::from_value(raw).map_err(|_| {
+        HostError::new(
+            "invalid_tool_images",
+            "invalid_tool_images: tool returned a malformed response payload",
+        )
+    })?;
+    let images = std::mem::take(&mut response.images);
     let value = serde_json::to_value(&response)
         .map_err(|error| HostError::new("tool_encode", error.to_string()))?;
     Ok((value, images))

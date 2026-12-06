@@ -42,6 +42,7 @@ struct FakeHost {
     last_invoke: Mutex<Option<ComputeInvokeReq>>,
     compute_mode: ComputeMode,
     custom_responses: Mutex<BTreeMap<String, Value>>,
+    compute_raw_response: Mutex<Option<Value>>,
 }
 
 impl FakeHost {
@@ -60,6 +61,7 @@ impl FakeHost {
             last_invoke: Mutex::new(None),
             compute_mode: ComputeMode::Ready,
             custom_responses: Mutex::new(BTreeMap::new()),
+            compute_raw_response: Mutex::new(None),
         }
     }
 
@@ -68,6 +70,13 @@ impl FakeHost {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(service.to_owned(), value);
+    }
+
+    fn set_compute_raw_response(&self, value: Value) {
+        *self
+            .compute_raw_response
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(value);
     }
 
     fn with_emit_hook(
@@ -178,6 +187,14 @@ impl FakeHost {
                 ));
             }
             ComputeMode::Ready => {}
+        }
+        if let Some(raw) = self
+            .compute_raw_response
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        {
+            return Ok(raw);
         }
         let envelope: ComputeInvokeReq = decode(input)?;
         *self

@@ -70,15 +70,24 @@ fn push_text<'a>(out: &mut Vec<MessagePart<'a>>, slice: &'a str) {
     }
 }
 
+pub fn normalize_image_mime(mime: &str) -> &str {
+    let base = mime.split(';').next().unwrap_or(mime).trim();
+    if base.eq_ignore_ascii_case("image/jpg") {
+        "image/jpeg"
+    } else {
+        base
+    }
+}
+
 pub fn tool_text_omitting_images(message: &ChatMessage) -> String {
     if message.images.is_empty() {
         return message.content.clone();
     }
     let note = if message.images.len() == 1 {
-        "[1 tool image omitted: provider does not support images in tool results]".to_owned()
+        "[1 tool image omitted: this adapter does not support images in tool results]".to_owned()
     } else {
         format!(
-            "[{} tool images omitted: provider does not support images in tool results]",
+            "[{} tool images omitted: this adapter does not support images in tool results]",
             message.images.len()
         )
     };
