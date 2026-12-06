@@ -14,18 +14,18 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::tools;
 
 #[derive(Default)]
-struct ListFakeHost {
+pub(super) struct ListFakeHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
     http_calls: Mutex<Vec<(String, String)>>,
     responses: Mutex<VecDeque<(u16, Value)>>,
 }
 
 impl ListFakeHost {
-    fn enqueue(&self, status: u16, body: Value) {
+    pub(super) fn enqueue(&self, status: u16, body: Value) {
         self.responses.lock().unwrap().push_back((status, body));
     }
 
-    fn take_urls(&self) -> Vec<String> {
+    pub(super) fn take_urls(&self) -> Vec<String> {
         self.http_calls
             .lock()
             .unwrap()
@@ -103,7 +103,7 @@ impl Host for ListFakeHost {
     }
 }
 
-fn run<F: std::future::Future>(future: F) -> F::Output {
+pub(super) fn run<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -111,7 +111,7 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
-fn configured_host() -> ListFakeHost {
+pub(super) fn configured_host() -> ListFakeHost {
     let host = ListFakeHost::default();
     let cfg = GithubConfigureReq {
         token: "ghp_test".to_owned(),

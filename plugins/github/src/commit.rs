@@ -134,8 +134,9 @@ fn validate_args(args: &CommitFilesArgs) -> Result<(), HostError> {
     validate_deleted_paths(&args.deleted_paths, &mut seen)
 }
 
-fn validate_repo_segment(label: &str, raw: &str) -> Result<(), HostError> {
+pub(crate) fn validate_repo_segment(label: &str, raw: &str) -> Result<(), HostError> {
     let invalid = raw.is_empty()
+        || raw == "."
         || raw.contains('/')
         || raw.contains("..")
         || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace());
@@ -277,7 +278,7 @@ fn file_too_large(path: &str) -> HostError {
     )
 }
 
-fn percent_encode_segment(segment: &str) -> String {
+pub(crate) fn percent_encode_segment(segment: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(segment.len());
     for byte in segment.bytes() {

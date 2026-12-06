@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::client;
+use crate::commit;
 use crate::host::{Host, HostError};
 
 #[derive(Debug, Deserialize)]
@@ -74,7 +75,7 @@ pub(crate) struct ListPrsArgs {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct ReadPrArgs {
+pub(crate) struct RepoNumberArgs {
     pub owner: String,
     pub repo: String,
     pub number: u64,
@@ -281,7 +282,7 @@ pub(crate) async fn list_prs<H: Host>(host: &H, args: ListPrsArgs) -> Result<Val
     }))
 }
 
-pub(crate) async fn read_pr<H: Host>(host: &H, args: ReadPrArgs) -> Result<Value, HostError> {
+pub(crate) async fn read_pr<H: Host>(host: &H, args: RepoNumberArgs) -> Result<Value, HostError> {
     let cfg = client::require_config(host).await?;
     let path = format!("/repos/{}/{}/pulls/{}", args.owner, args.repo, args.number);
     let pr = client::request_json(host, &cfg, "GET", &path, None).await?;
@@ -364,6 +365,34 @@ pub(crate) async fn list_issues<H: Host>(
         "per_page": per_page,
         "has_more": raw_count >= per_page as usize,
     }))
+}
+
+pub(crate) async fn read_issue<H: Host>(
+    host: &H,
+    args: RepoNumberArgs,
+) -> Result<Value, HostError> {
+    commit::validate_repo_segment("owner", &args.owner)?;
+    commit::validate_repo_segment("repo", &args.repo)?;
+    if args.number == 0 {
+        return Err(HostError::new("invalid_argument", "number must be >= 1"));
+    }
+    let cfg = client::require_config(host).await?;
+    let path = format!(
+        "/repos/{}/{}/issues/{}",
+        commit::percent_encode_segment(&args.owner),
+        commit::percent_encode_segment(&args.repo),
+        args.number,
+    );
+    let issue = client::request_json(host, &cfg, "GET", &path, None).await?;
+    if issue.get("pull_request").is_some() {
+        return Err(HostError::new(
+            "not_an_issue",
+            "number refers to a pull request; use read_pr / github_read_pr instead",
+        ));
+    }
+    let mut summary = issue_summary(&issue);
+    summary["body"] = issue["body"].clone();
+    Ok(summary)
 }
 
 pub(crate) async fn comment_issue<H: Host>(
