@@ -56,12 +56,12 @@ impl Host for ContextHost {
         })
     }
 
-    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
+    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<Value, HostError>> {
         let ctx = self.ctx.clone();
         Box::pin(async move {
             let payload = Payload::json(&data).map_err(host_error)?;
-            let _ = ctx.emit(topic, payload).await.map_err(host_error)?;
-            Ok(())
+            let out = ctx.emit(topic, payload).await.map_err(emit_error)?;
+            response_json(&out)
         })
     }
 }
@@ -129,6 +129,13 @@ fn response_json(payload: &Payload) -> Result<Value, HostError> {
 
 fn host_error(error: KernelError) -> HostError {
     HostError::new("kernel", error.to_string())
+}
+
+fn emit_error(error: KernelError) -> HostError {
+    match error {
+        KernelError::Plugin { code, message } => HostError::new(code, message),
+        other => host_error(other),
+    }
 }
 
 fn kernel_error(error: HostError) -> KernelError {
