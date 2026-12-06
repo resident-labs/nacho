@@ -91,7 +91,7 @@ fn read_issue_rejects_zero_number_and_malformed_repo_segments() {
         json!({ "owner": "a/b", "repo": "demo", "number": 1 }),
         json!({ "owner": "octocat", "repo": "", "number": 1 }),
         json!({ "owner": "octocat", "repo": ".", "number": 1 }),
-        json!({ "owner": "octocat", "repo": "a..b", "number": 1 }),
+        json!({ "owner": "octocat", "repo": "..", "number": 1 }),
         json!({ "owner": "octocat", "repo": "a/b", "number": 1 }),
         json!({ "owner": "octocat", "repo": "bad repo", "number": 1 }),
         json!({ "owner": "octo\ncat", "repo": "demo", "number": 1 }),
