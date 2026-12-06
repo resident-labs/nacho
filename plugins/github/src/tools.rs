@@ -3,6 +3,7 @@ use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, RegisterToolReq};
 use serde_json::{Value, json};
 
+use crate::commit;
 use crate::host::{Host, HostError, call_void, decode};
 use crate::manifest::ID;
 use crate::ops;
@@ -38,7 +39,11 @@ pub(crate) async fn invoke_tool<H: Host>(
             let who = status.account.as_deref().unwrap_or("connected");
             Ok(ok_json(format!("GitHub authenticated as {who}"), &status))
         }
-        "github_create_repo" | "github_create_branch" | "github_get_file" | "github_put_file" => {
+        "github_create_repo"
+        | "github_create_branch"
+        | "github_get_file"
+        | "github_put_file"
+        | "github_commit_files" => {
             invoke_repo_tool(host, &request.tool_name, request.arguments).await
         }
         "github_create_pr" | "github_list_prs" | "github_read_pr" | "github_merge_pr" => {
@@ -74,6 +79,16 @@ async fn invoke_repo_tool<H: Host>(
             let res = ops::get_file(host, decode(args)?).await?;
             let path = res["path"].as_str().unwrap_or("file");
             Ok(ok_json(format!("Read {path} from GitHub"), &res))
+        }
+        "github_commit_files" => {
+            let res = commit::commit_files(host, decode(args)?).await?;
+            let branch = res["branch"].as_str().unwrap_or("branch");
+            let committed = res["files_committed"].as_u64().unwrap_or(0);
+            let deleted = res["files_deleted"].as_u64().unwrap_or(0);
+            Ok(ok_json(
+                format!("Committed {committed} file(s), deleted {deleted} file(s) on {branch}"),
+                &res,
+            ))
         }
         _ => {
             let res = ops::put_file(host, decode(args)?).await?;
@@ -200,7 +215,41 @@ fn repo_defs() -> Vec<ToolDef> {
             },
             "required": ["owner", "repo", "path", "content", "message"]
         })),
+        commit_files_def(),
     ]
+}
+
+fn commit_files_def() -> ToolDef {
+    def(
+        "github_commit_files",
+        "Commit file additions, updates, or deletions atomically on top of parent_sha via the Git Data API. Omitting mode writes 100644 even over an executable or symlink; pass the desired mode explicitly. Caps apply to decoded content (10 MiB per file, 16 MiB batch, 200 entries).",
+        json!({
+            "type": "object",
+            "properties": {
+                "owner": {"type": "string"},
+                "repo": {"type": "string"},
+                "branch": {"type": "string"},
+                "parent_sha": {"type": "string"},
+                "message": {"type": "string"},
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                            "encoding": {"type": "string", "enum": ["utf-8", "base64"]},
+                            "mode": {"type": "string", "enum": ["100644", "100755", "120000"]}
+                        },
+                        "required": ["path", "content"]
+                    }
+                },
+                "deleted_paths": {"type": "array", "items": {"type": "string"}},
+                "create_branch": {"type": "boolean"}
+            },
+            "required": ["owner", "repo", "branch", "parent_sha", "message"]
+        }),
+    )
 }
 
 fn pr_defs() -> Vec<ToolDef> {
