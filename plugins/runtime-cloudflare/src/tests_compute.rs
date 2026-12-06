@@ -1,6 +1,6 @@
 use nacho_contracts::compute::{
     ComputeCapability, ComputeCapacityRes, ComputePin, ComputeState, ComputeStatus, ComputeTier,
-    PinState, ProviderAdmission, RegisterComputeProviderReq, SessionComputeRes,
+    ProviderAdmission, RegisterComputeProviderReq, SessionComputeRes,
 };
 use nacho_contracts::projects::{GitDiffRes, GitStatusRes, ProjectInfo};
 use serde_json::{Value, json};
@@ -10,9 +10,7 @@ use super::{
     worker_url,
 };
 use crate::api;
-use crate::manifest::{
-    CONTAINER_PROVIDER_ID, CONTAINER_SERVICE, ISOLATE_PROVIDER_ID, ISOLATE_SERVICE,
-};
+use crate::manifest::{COMPUTE_PROVIDER_ID, COMPUTE_SERVICE};
 
 fn dispatch_compute(
     host: &FakeHost,
@@ -26,19 +24,16 @@ fn dispatch_compute(
 fn active_pin(session_id: &str, provider_id: &str) -> Value {
     serde_json::to_value(ComputePin {
         session_id: session_id.to_owned(),
-        state: PinState::Active {
-            provider_id: provider_id.to_owned(),
-            service: format!("service.compute.{provider_id}"),
-            tier: ComputeTier::Container,
-            generation: Some("gen-1".to_owned()),
-        },
-        retired_source: None,
+        provider_id: provider_id.to_owned(),
+        service: format!("service.compute.{provider_id}"),
+        tier: ComputeTier::Container,
+        generation: Some("gen-1".to_owned()),
     })
     .expect("pin json")
 }
 
 #[test]
-fn mount_registers_and_sign_out_unregisters_cf_compute_providers() {
+fn mount_registers_and_sign_out_unregisters_cf_compute_provider() {
     let host = with_config();
     block_on(api::mount(&host)).expect("mount");
     let regs: Vec<RegisterComputeProviderReq> = host
@@ -49,21 +44,13 @@ fn mount_registers_and_sign_out_unregisters_cf_compute_providers() {
         .cloned()
         .map(|val| decode(val).expect("register req"))
         .collect();
-    assert_eq!(regs.len(), 2);
-    assert_eq!(regs[0].provider.id, ISOLATE_PROVIDER_ID);
-    assert_eq!(regs[0].provider.service, ISOLATE_SERVICE);
-    assert_eq!(regs[0].provider.tier, ComputeTier::Isolate);
+    assert_eq!(regs.len(), 1);
+    assert_eq!(regs[0].provider.id, COMPUTE_PROVIDER_ID);
+    assert_eq!(regs[0].provider.service, COMPUTE_SERVICE);
+    assert_eq!(regs[0].provider.tier, ComputeTier::Container);
     assert_eq!(regs[0].provider.priority, 60);
-    assert_eq!(
-        regs[0].provider.compatible_targets,
-        vec![CONTAINER_PROVIDER_ID.to_owned()]
-    );
-    assert_eq!(regs[1].provider.id, CONTAINER_PROVIDER_ID);
-    assert_eq!(regs[1].provider.service, CONTAINER_SERVICE);
-    assert_eq!(regs[1].provider.tier, ComputeTier::Container);
-    assert_eq!(regs[1].provider.priority, 50);
     assert!(
-        !regs[1]
+        !regs[0]
             .provider
             .capabilities
             .contains(&ComputeCapability::ExecStream)
@@ -76,46 +63,33 @@ fn mount_registers_and_sign_out_unregisters_cf_compute_providers() {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    assert_eq!(
-        unregs,
-        vec![
-            ISOLATE_PROVIDER_ID.to_owned(),
-            CONTAINER_PROVIDER_ID.to_owned()
-        ]
-    );
+    assert_eq!(unregs, vec![COMPUTE_PROVIDER_ID.to_owned()]);
 }
 
 #[test]
-fn isolate_and_container_proxies_route_to_compute_only_endpoints() {
+fn compute_proxy_routes_to_compute_only_endpoints() {
     let host = with_http(json!({ "ok": true }));
     let _ = dispatch_compute(
         &host,
-        ISOLATE_SERVICE,
+        COMPUTE_SERVICE,
         "ensure",
-        json!({ "session_id": "s-iso" }),
+        json!({ "session_id": "s-cf" }),
     )
-    .expect("isolate ensure");
+    .expect("ensure");
     let _ = dispatch_compute(
         &host,
-        ISOLATE_SERVICE,
-        "export_workspace",
-        json!({ "session_id": "s-iso" }),
-    )
-    .expect("isolate export");
-    let _ = dispatch_compute(
-        &host,
-        CONTAINER_SERVICE,
+        COMPUTE_SERVICE,
         "import_workspace",
-        json!({ "session_id": "s-ctr", "files": {}, "deleted_files": [] }),
+        json!({ "session_id": "s-cf", "files": {}, "deleted_files": [] }),
     )
-    .expect("container import");
+    .expect("import");
     let _ = dispatch_compute(
         &host,
-        CONTAINER_SERVICE,
+        COMPUTE_SERVICE,
         "sleep",
-        json!({ "session_id": "s-ctr" }),
+        json!({ "session_id": "s-cf" }),
     )
-    .expect("container sleep");
+    .expect("sleep");
     let urls: Vec<String> = host
         .http_requests()
         .into_iter()
@@ -124,50 +98,17 @@ fn isolate_and_container_proxies_route_to_compute_only_endpoints() {
     assert_eq!(
         urls,
         vec![
-            format!("{}/compute/sessions/s-iso/isolate/ensure", worker_url()),
-            format!(
-                "{}/compute/sessions/s-iso/isolate/export_workspace",
-                worker_url()
-            ),
-            format!(
-                "{}/compute/sessions/s-ctr/container/import_workspace",
-                worker_url()
-            ),
-            format!("{}/compute/sessions/s-ctr/container/sleep", worker_url()),
+            format!("{}/compute/sessions/s-cf/ensure", worker_url()),
+            format!("{}/compute/sessions/s-cf/import_workspace", worker_url()),
+            format!("{}/compute/sessions/s-cf/sleep", worker_url()),
         ]
     );
 }
 
 #[test]
-fn isolate_proxy_preserves_needs_container_error_code() {
-    let host = with_config();
-    *host.http.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
-        "status": 500,
-        "headers": {},
-        "body": json!({
-            "code": "needs_container",
-            "error": "command 'cargo' requires full Linux container compute"
-        }).to_string()
-    }));
-    let err = dispatch_compute(
-        &host,
-        ISOLATE_SERVICE,
-        "invoke_tool",
-        json!({
-            "session_id": "s-iso",
-            "tool_name": "run_command",
-            "arguments": { "command": "cargo test" }
-        }),
-    )
-    .expect_err("expected needs_container");
-    assert_eq!(err.code, "needs_container");
-    assert!(err.message.contains("cargo"));
-}
-
-#[test]
 fn capacity_fails_closed_when_unconfigured_and_do_authority_methods_require_config() {
     let host = FakeHost::default();
-    let val = dispatch_compute(&host, CONTAINER_SERVICE, "capacity", Value::Null)
+    let val = dispatch_compute(&host, COMPUTE_SERVICE, "capacity", Value::Null)
         .expect("capacity");
     let cap: ComputeCapacityRes = decode(val).expect("capacity res");
     assert_eq!(cap.admission, ProviderAdmission::Unavailable);
@@ -398,12 +339,12 @@ fn seed_global_project(host: &FakeHost) {
         .insert("README.md".to_owned(), "hello cloud".to_owned());
 }
 
-fn isolate_ensure_response(session_id: &str) -> Value {
+fn cf_ensure_response(session_id: &str) -> Value {
     ok_json_response(json!({
         "session_id": session_id,
-        "provider_id": ISOLATE_PROVIDER_ID,
-        "service": ISOLATE_SERVICE,
-        "tier": "isolate",
+        "provider_id": COMPUTE_PROVIDER_ID,
+        "service": COMPUTE_SERVICE,
+        "tier": "container",
         "generation": "gen-1",
         "capabilities": ["workspace_files", "shell", "code_exec"]
     }))
@@ -418,14 +359,14 @@ fn compute_hydration_skips_unbound_sessions_and_uses_compute_import_for_bound_se
             .http_responses
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        responses.push_back(isolate_ensure_response("s-unbound"));
+        responses.push_back(cf_ensure_response("s-unbound"));
         responses.push_back(ok_json_response(json!({ "ok": true })));
-        responses.push_back(isolate_ensure_response("s-bound"));
+        responses.push_back(cf_ensure_response("s-bound"));
     }
 
     dispatch_compute(
         &host,
-        ISOLATE_SERVICE,
+        COMPUTE_SERVICE,
         "ensure",
         json!({ "session_id": "s-unbound", "required_capabilities": [] }),
     )
@@ -438,7 +379,7 @@ fn compute_hydration_skips_unbound_sessions_and_uses_compute_import_for_bound_se
 
     dispatch_compute(
         &host,
-        ISOLATE_SERVICE,
+        COMPUTE_SERVICE,
         "ensure",
         json!({ "session_id": "s-bound", "required_capabilities": [] }),
     )
@@ -452,12 +393,9 @@ fn compute_hydration_skips_unbound_sessions_and_uses_compute_import_for_bound_se
     assert_eq!(
         urls,
         vec![
-            format!("{}/compute/sessions/s-unbound/isolate/ensure", worker_url()),
-            format!(
-                "{}/compute/sessions/s-bound/isolate/import_workspace",
-                worker_url()
-            ),
-            format!("{}/compute/sessions/s-bound/isolate/ensure", worker_url()),
+            format!("{}/compute/sessions/s-unbound/ensure", worker_url()),
+            format!("{}/compute/sessions/s-bound/import_workspace", worker_url()),
+            format!("{}/compute/sessions/s-bound/ensure", worker_url()),
         ]
     );
     assert!(!urls.iter().any(|url| url.contains("/hydrate")));

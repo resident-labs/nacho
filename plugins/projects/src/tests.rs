@@ -291,6 +291,7 @@ fn bind_session_and_resolve_project() {
             "get_session_project",
             encode(&GetSessionProjectReq {
                 session_id: "s1".to_owned(),
+                explicit_only: false,
             })
             .unwrap(),
         )
@@ -336,6 +337,7 @@ fn get_session_project_falls_back_to_active() {
             "get_session_project",
             encode(&GetSessionProjectReq {
                 session_id: "unknown".to_owned(),
+                explicit_only: false,
             })
             .unwrap(),
         )
@@ -343,6 +345,66 @@ fn get_session_project_falls_back_to_active() {
     )
     .unwrap();
     assert_eq!(response.project.unwrap().root_path, "/work/nacho");
+}
+
+fn explicit_session_project(host: &FakeHost, session_id: &str) -> SessionProjectRes {
+    decode(
+        call(
+            host,
+            "get_session_project",
+            encode(&GetSessionProjectReq {
+                session_id: session_id.to_owned(),
+                explicit_only: true,
+            })
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn explicit_only_returns_bound_or_worktree_and_skips_unrelated_active() {
+    let host = FakeHost::new();
+    let proj_a = add(&host, "/work/alpha", Some("Alpha"));
+    let proj_b = add(&host, "/work/beta", Some("Beta"));
+    let id_a = proj_a["id"].as_str().unwrap().to_owned();
+    let id_b = proj_b["id"].as_str().unwrap().to_owned();
+    call(
+        &host,
+        "select",
+        encode(&SelectProjectReq { project_id: id_a }).unwrap(),
+    )
+    .unwrap();
+    call(
+        &host,
+        "bind_session",
+        encode(&ProjectSessionReq {
+            session_id: "s-bound".to_owned(),
+            project_id: id_b.clone(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    call(
+        &host,
+        "set_session_root",
+        json!({ "session_id": "s-wt", "root_path": "/work/wt-only" }),
+    )
+    .unwrap();
+
+    assert!(explicit_session_project(&host, "s-unbound").project.is_none());
+    assert_eq!(
+        explicit_session_project(&host, "s-bound").project.unwrap().id,
+        id_b
+    );
+    assert_eq!(
+        explicit_session_project(&host, "s-wt")
+            .project
+            .unwrap()
+            .root_path,
+        "/work/wt-only"
+    );
 }
 
 #[test]

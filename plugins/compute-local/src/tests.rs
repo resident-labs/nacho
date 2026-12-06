@@ -247,7 +247,7 @@ fn lifecycle_methods_report_open_container() {
         run(api::dispatch(&host, SERVICE, "status", session_req.clone())).unwrap(),
     )
     .unwrap();
-    assert_eq!(status.state, ComputeState::Awake);
+    assert_eq!(status.state, ComputeState::None);
     run(api::dispatch(&host, SERVICE, "clear", session_req)).unwrap();
 }
 

@@ -4,9 +4,8 @@ use nacho_contracts::compute::{ComputeStatus, PullChangesRes, WorkspaceImportReq
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
-    GetSessionProjectReq, ListProjectsRes, ListSessionProjectsRes, LocalFsListReq, LocalFsListRes,
-    LocalFsReadReq, LocalFsReadRes, LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq,
-    ShellRunRes,
+    GetSessionProjectReq, LocalFsListReq, LocalFsListRes, LocalFsReadReq, LocalFsReadRes,
+    LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
 };
 use nacho_contracts::services;
 use serde::Deserialize;
@@ -40,7 +39,7 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     config: &CloudflareConfig,
     session_id: &str,
 ) {
-    let Some(project) = active_project(host, session_id).await else {
+    let Some(project) = bound_session_project(host, session_id).await else {
         return;
     };
     sync_project(host, config, session_id, &project).await;
@@ -50,22 +49,20 @@ pub(crate) async fn sync_bound_session_project<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     session_id: &str,
-    kind: &str,
 ) {
     let Some(project) = bound_session_project(host, session_id).await else {
         return;
     };
-    sync_project_compute(host, config, session_id, kind, &project).await;
+    sync_project_compute(host, config, session_id, &project).await;
 }
 
 async fn sync_project_compute<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     session_id: &str,
-    kind: &str,
     project: &ProjectInfo,
 ) {
-    let fp_key = format!("sync_fp:{kind}:{session_id}");
+    let fp_key = format!("sync_fp:compute:{session_id}");
     let current_fp = compute_repo_fingerprint(host, project).await;
     if fingerprint_matches(host, &fp_key, current_fp.as_deref()).await {
         return;
@@ -81,7 +78,7 @@ async fn sync_project_compute<H: Host>(
         env: BTreeMap::new(),
         hydration,
     };
-    let url = compute_proxy::compute_endpoint(config, session_id, kind, "import_workspace");
+    let url = compute_proxy::compute_endpoint(config, session_id, "import_workspace");
     if post_json::<_, _, Value>(host, config, &url, &req).await.is_ok() {
         save_fingerprint(host, &fp_key, current_fp.as_deref()).await;
     }
@@ -414,40 +411,14 @@ pub(crate) async fn bound_session_project<H: Host>(
     host: &H,
     session_id: &str,
 ) -> Option<ProjectInfo> {
-    let listed: ListSessionProjectsRes =
-        call_json(host, services::PROJECTS, "list_session_projects", &Value::Null)
-            .await
-            .ok()?;
-    let assigned_id = listed.assignments.get(session_id)?;
     let req = GetSessionProjectReq {
         session_id: session_id.to_owned(),
+        explicit_only: true,
     };
-    let project = call_json::<_, _, SessionProjectRes>(
-        host,
-        services::PROJECTS,
-        "get_session_project",
-        &req,
-    )
-    .await
-    .ok()
-    .and_then(|res| res.project)?;
-    if &project.id == assigned_id {
-        Some(project)
-    } else {
-        None
-    }
-}
-
-pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
-    if let Some(project) = bound_session_project(host, session_id).await {
-        return Some(project);
-    }
-    let list: ListProjectsRes =
-        call_json(host, services::PROJECTS, "list", &Value::Null)
-            .await
-            .ok()?;
-    let active_id = list.active_project_id.as_deref()?;
-    list.projects.into_iter().find(|p| p.id == active_id)
+    call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &req)
+        .await
+        .ok()
+        .and_then(|res| res.project)
 }
 
 pub(crate) fn is_syncable_path(path: &str) -> bool {
@@ -470,7 +441,7 @@ pub(crate) async fn sleep_compute<H: Host>(
     config: &CloudflareConfig,
     session_id: &str,
 ) -> Result<ComputeStatus, HostError> {
-    let url = compute_proxy::compute_endpoint(config, session_id, "container", "sleep");
+    let url = compute_proxy::compute_endpoint(config, session_id, "sleep");
     post_json(host, config, &url, &json!({ "session_id": session_id })).await
 }
 
@@ -479,7 +450,7 @@ pub(crate) async fn pull_changes_from_session<H: Host>(
     config: &CloudflareConfig,
     session_id: &str,
 ) -> Result<PullChangesRes, HostError> {
-    let Some(project) = active_project(host, session_id).await else {
+    let Some(project) = bound_session_project(host, session_id).await else {
         return Err(HostError::new(
             "no_project",
             "No active local project to pull cloud changes into",
@@ -510,7 +481,7 @@ pub(crate) async fn pull_changes_from_url<H: Host>(
     session_id: &str,
     url: &str,
 ) -> Result<PullChangesRes, HostError> {
-    let Some(project) = active_project(host, session_id).await else {
+    let Some(project) = bound_session_project(host, session_id).await else {
         return Err(HostError::new(
             "no_project",
             "No active local project to pull cloud changes into",

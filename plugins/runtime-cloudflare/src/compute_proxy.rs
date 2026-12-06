@@ -8,9 +8,7 @@ use serde_json::{Value, json};
 
 use crate::api::{self, CloudflareConfig, auth_headers};
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
-use crate::manifest::{
-    CONTAINER_PROVIDER_ID, CONTAINER_SERVICE, ID, ISOLATE_PROVIDER_ID, ISOLATE_SERVICE,
-};
+use crate::manifest::{COMPUTE_PROVIDER_ID, COMPUTE_SERVICE, ID};
 use crate::sync;
 
 const POOL_SESSION: &str = "_pool";
@@ -19,31 +17,26 @@ pub(crate) async fn register_providers<H: Host>(
     host: &H,
     config: &CloudflareConfig,
 ) -> Result<(), HostError> {
-    let isolate_req = RegisterComputeProviderReq {
-        provider: isolate_provider(config),
+    let req = RegisterComputeProviderReq {
+        provider: cloudflare_provider(config),
     };
-    call_void(host, services::COMPUTE, "register", &isolate_req).await?;
-    let container_req = RegisterComputeProviderReq {
-        provider: container_provider(config),
-    };
-    call_void(host, services::COMPUTE, "register", &container_req).await
+    call_void(host, services::COMPUTE, "register", &req).await
 }
 
 pub(crate) async fn unregister_providers<H: Host>(host: &H) {
-    for id in [ISOLATE_PROVIDER_ID, CONTAINER_PROVIDER_ID] {
-        let req = UnregisterComputeProviderReq { id: id.to_owned() };
-        let _ = call_void(host, services::COMPUTE, "unregister", &req).await;
-    }
+    let req = UnregisterComputeProviderReq {
+        id: COMPUTE_PROVIDER_ID.to_owned(),
+    };
+    let _ = call_void(host, services::COMPUTE, "unregister", &req).await;
 }
 
 pub(crate) fn compute_endpoint(
     config: &CloudflareConfig,
     session_id: &str,
-    kind: &str,
     method: &str,
 ) -> String {
     format!(
-        "{}/compute/sessions/{session_id}/{kind}/{method}",
+        "{}/compute/sessions/{session_id}/{method}",
         config.worker_url.trim_end_matches('/')
     )
 }
@@ -54,64 +47,44 @@ pub(crate) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
-    let kind = match service {
-        ISOLATE_SERVICE => "isolate",
-        CONTAINER_SERVICE => "container",
-        _ => return Err(unknown(service, method)),
-    };
-    if !method_allowed(kind, method) {
+    if service != COMPUTE_SERVICE || !method_allowed(method) {
         return Err(unknown(service, method));
     }
     if method == "capacity" {
-        return forward_capacity(host, kind).await;
+        return forward_capacity(host).await;
     }
     let config = api::load_config(host).await?;
     if method == "pull_changes" {
         let req: ComputeSessionReq = decode(input)?;
-        let url = compute_endpoint(&config, &req.session_id, kind, "changes");
+        let url = compute_endpoint(&config, &req.session_id, "changes");
         let res = sync::pull_changes_from_url(host, &config, &req.session_id, &url).await?;
         return encode(&res);
     }
     let session_id = extract_session_id(&input)?;
     if matches!(method, "ensure" | "invoke_tool") {
-        sync::sync_bound_session_project(host, &config, &session_id, kind).await;
+        sync::sync_bound_session_project(host, &config, &session_id).await;
     }
-    let url = compute_endpoint(&config, &session_id, kind, method);
+    let url = compute_endpoint(&config, &session_id, method);
     post_compute_json(host, &config, &url, &input).await
 }
 
-fn method_allowed(kind: &str, method: &str) -> bool {
-    match kind {
-        "isolate" => matches!(
-            method,
-            "ensure"
-                | "invoke_tool"
-                | "capacity"
-                | "status"
-                | "clear"
-                | "export_workspace"
-                | "pull_changes"
-                | "git_status"
-                | "git_diff"
-        ),
-        "container" => matches!(
-            method,
-            "ensure"
-                | "invoke_tool"
-                | "capacity"
-                | "status"
-                | "sleep"
-                | "clear"
-                | "import_workspace"
-                | "pull_changes"
-                | "git_status"
-                | "git_diff"
-        ),
-        _ => false,
-    }
+fn method_allowed(method: &str) -> bool {
+    matches!(
+        method,
+        "ensure"
+            | "invoke_tool"
+            | "capacity"
+            | "status"
+            | "sleep"
+            | "clear"
+            | "import_workspace"
+            | "pull_changes"
+            | "git_status"
+            | "git_diff"
+    )
 }
 
-async fn forward_capacity<H: Host>(host: &H, kind: &str) -> Result<Value, HostError> {
+async fn forward_capacity<H: Host>(host: &H) -> Result<Value, HostError> {
     let Ok(config) = api::load_config(host).await else {
         return encode(&ComputeCapacityRes {
             admission: ProviderAdmission::Unavailable,
@@ -119,7 +92,7 @@ async fn forward_capacity<H: Host>(host: &H, kind: &str) -> Result<Value, HostEr
             active_sessions: 0,
         });
     };
-    let url = compute_endpoint(&config, POOL_SESSION, kind, "capacity");
+    let url = compute_endpoint(&config, POOL_SESSION, "capacity");
     post_compute_json(host, &config, &url, &json!({})).await
 }
 
@@ -178,37 +151,15 @@ fn parse_compute_error(url: &str, status: u16, body: &str) -> HostError {
     HostError::new("cloudflare_http", msg)
 }
 
-fn isolate_provider(config: &CloudflareConfig) -> ComputeProvider {
+fn cloudflare_provider(config: &CloudflareConfig) -> ComputeProvider {
     ComputeProvider {
-        id: ISOLATE_PROVIDER_ID.to_owned(),
+        id: COMPUTE_PROVIDER_ID.to_owned(),
         plugin_id: ID.to_owned(),
-        service: ISOLATE_SERVICE.to_owned(),
-        label: "Cloudflare Isolate".to_owned(),
-        description: "Fast V8 isolate with workspace VFS, POSIX shell, and JavaScript execution"
-            .to_owned(),
-        tier: ComputeTier::Isolate,
-        priority: 60,
-        admission: ProviderAdmission::Open,
-        capabilities: vec![
-            ComputeCapability::WorkspaceFiles,
-            ComputeCapability::Shell,
-            ComputeCapability::CodeExec,
-            ComputeCapability::Changes,
-        ],
-        compatible_targets: vec![CONTAINER_PROVIDER_ID.to_owned()],
-        status_detail: Some(format!("Cloudflare Workers ({})", config.account)),
-    }
-}
-
-fn container_provider(config: &CloudflareConfig) -> ComputeProvider {
-    ComputeProvider {
-        id: CONTAINER_PROVIDER_ID.to_owned(),
-        plugin_id: ID.to_owned(),
-        service: CONTAINER_SERVICE.to_owned(),
-        label: "Cloudflare Container".to_owned(),
-        description: "Full Linux container on Cloudflare SandboxContainer".to_owned(),
+        service: COMPUTE_SERVICE.to_owned(),
+        label: "Cloudflare".to_owned(),
+        description: "Cloudflare Workers isolate and on-demand Linux container".to_owned(),
         tier: ComputeTier::Container,
-        priority: 50,
+        priority: 60,
         admission: ProviderAdmission::Open,
         capabilities: vec![
             ComputeCapability::WorkspaceFiles,
@@ -218,8 +169,7 @@ fn container_provider(config: &CloudflareConfig) -> ComputeProvider {
             ComputeCapability::Changes,
             ComputeCapability::Sleep,
         ],
-        compatible_targets: Vec::new(),
-        status_detail: Some(format!("Cloudflare SandboxContainer ({})", config.account)),
+        status_detail: Some(format!("Cloudflare Workers ({})", config.account)),
     }
 }
 

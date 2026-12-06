@@ -220,7 +220,11 @@ async fn get_session_project<H: Host>(
     host: &H,
     request: GetSessionProjectReq,
 ) -> Result<Value, HostError> {
-    let mut project = resolve_project(host, None, Some(&request.session_id)).await?;
+    let mut project = if request.explicit_only {
+        resolve_bound_project(host, &request.session_id).await?
+    } else {
+        resolve_project(host, None, Some(&request.session_id)).await?
+    };
     if let Some(root_override) = store::session_root(host, &request.session_id).await? {
         if let Some(ref mut item) = project {
             item.root_path = root_override;
@@ -467,6 +471,17 @@ async fn enrich<H: Host>(host: &H, project: &StoredProject) -> ProjectInfo {
         git_branch,
         changed_count,
     }
+}
+
+async fn resolve_bound_project<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Option<StoredProject>, HostError> {
+    let projects = store::load_projects(host).await?;
+    let Some(bound) = store::session_binding(host, session_id).await? else {
+        return Ok(None);
+    };
+    Ok(find_project(&projects, &bound))
 }
 
 async fn resolve_project<H: Host>(

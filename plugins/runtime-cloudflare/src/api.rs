@@ -3,8 +3,7 @@ use std::collections::BTreeMap;
 use nacho_contracts::accounts::{AccountProvider, AccountStatus, RegisterAccountReq};
 use nacho_contracts::agent::{ResumeReq, RunTurnReq, TurnRes};
 use nacho_contracts::compute::{
-    ComputeSessionReq, ComputeStatus, PinState, RemoteGitDiffReq, SessionComputeReq,
-    SessionComputeRes,
+    ComputeSessionReq, ComputeStatus, RemoteGitDiffReq, SessionComputeReq, SessionComputeRes,
 };
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
@@ -27,8 +26,7 @@ use crate::compute_proxy;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::inventory;
 use crate::manifest::{
-    CONFIG_KEY, CONTAINER_SERVICE, ID, INVENTORY_KEY, ISOLATE_SERVICE, LOCAL, NAMESPACE,
-    RUNTIME_ID, SERVICE,
+    COMPUTE_SERVICE, CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE,
 };
 use crate::provision;
 use crate::store;
@@ -93,7 +91,7 @@ pub(crate) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
-    if service == ISOLATE_SERVICE || service == CONTAINER_SERVICE {
+    if service == COMPUTE_SERVICE {
         return compute_proxy::dispatch(host, service, method, input).await;
     }
     if service != SERVICE {
@@ -518,22 +516,11 @@ async fn ensure_compatible_compute_pin<H: Host>(
             "incompatible_compute_pin",
             format!(
                 "session {session_id} holds a live native compute pin ({}); clear or unpin compute before running turns on Cloudflare",
-                pin_provider_label(&pin.state)
+                pin.provider_id
             ),
         ));
     }
     Ok(())
-}
-
-fn pin_provider_label(state: &PinState) -> String {
-    match state {
-        PinState::Active { provider_id, .. } => provider_id.clone(),
-        PinState::Promoting {
-            source_provider_id,
-            dest_provider_id,
-            ..
-        } => format!("{source_provider_id}->{dest_provider_id}"),
-    }
 }
 
 async fn run_turn<H: Host>(host: &H, request: RunTurnReq) -> Result<Value, HostError> {

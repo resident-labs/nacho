@@ -11,8 +11,6 @@ mod native;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod placement;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
-mod promote;
-#[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod store;
 #[cfg(all(test, feature = "native"))]
 mod tests;

@@ -52,6 +52,7 @@ fn decode_args<T: DeserializeOwned>(arguments: &Value) -> Result<T, HostError> {
 async fn project_info<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
     let request = GetSessionProjectReq {
         session_id: session_id.to_owned(),
+        explicit_only: true,
     };
     let response: SessionProjectRes =
         call_json(host, services::PROJECTS, "get_session_project", &request)

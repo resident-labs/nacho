@@ -31,28 +31,10 @@ fn register_pair(host: &FakeHost) {
 fn pin_json(session_id: &str, provider_id: &str) -> Value {
     json!({
         "session_id": session_id,
-        "state": {
-            "kind": "active",
-            "provider_id": provider_id,
-            "service": format!("service.compute.{provider_id}"),
-            "tier": "container",
-            "generation": "gen-1"
-        }
-    })
-}
-
-fn promoting_pin_json(session_id: &str) -> Value {
-    json!({
-        "session_id": session_id,
-        "state": {
-            "kind": "promoting",
-            "source_provider_id": "cf-isolate",
-            "source_service": "service.compute.cf-isolate",
-            "source_generation": "iso-1",
-            "dest_provider_id": "cf-container",
-            "dest_service": "service.compute.cf-container",
-            "dest_generation": "ctr-1"
-        }
+        "provider_id": provider_id,
+        "service": format!("service.compute.{provider_id}"),
+        "tier": "container",
+        "generation": "gen-1"
     })
 }
 
@@ -75,33 +57,31 @@ fn rejects_switch_from_local_to_remote_when_local_compute_pin_exists() {
 }
 
 #[test]
-fn rejects_switch_from_remote_to_local_when_remote_pin_is_active_promoting_or_sleeping() {
-    for pin in [pin_json("s1", "cf-container"), promoting_pin_json("s1")] {
-        let host = FakeHost::default();
-        register_pair(&host);
-        ok(
-            &host,
-            "set_thread_runtime",
-            json!({ "session_id": "s1", "runtime_id": "remote" }),
-        );
-        host.remote_compute.lock().unwrap().insert(
-            "service.runtime.remote".to_owned(),
-            Ok(json!({
-                "session_id": "s1",
-                "override_provider_id": null,
-                "pin": pin
-            })),
-        );
-        let err = call(
-            &host,
-            "set_thread_runtime",
-            json!({ "session_id": "s1", "runtime_id": "local" }),
-        )
-        .expect_err("must reject live remote compute pin");
-        assert_eq!(err.code, "incompatible_compute_pin");
-        assert_eq!(host.stored("runtime_threads", "s1"), Some(json!("remote")));
-        assert!(!host.calls().iter().any(|entry| entry.ends_with(".ensure")));
-    }
+fn rejects_switch_from_remote_to_local_when_remote_pin_is_active() {
+    let host = FakeHost::default();
+    register_pair(&host);
+    ok(
+        &host,
+        "set_thread_runtime",
+        json!({ "session_id": "s1", "runtime_id": "remote" }),
+    );
+    host.remote_compute.lock().unwrap().insert(
+        "service.runtime.remote".to_owned(),
+        Ok(json!({
+            "session_id": "s1",
+            "override_provider_id": null,
+            "pin": pin_json("s1", "remote-container")
+        })),
+    );
+    let err = call(
+        &host,
+        "set_thread_runtime",
+        json!({ "session_id": "s1", "runtime_id": "local" }),
+    )
+    .expect_err("must reject live remote compute pin");
+    assert_eq!(err.code, "incompatible_compute_pin");
+    assert_eq!(host.stored("runtime_threads", "s1"), Some(json!("remote")));
+    assert!(!host.calls().iter().any(|entry| entry.ends_with(".ensure")));
 }
 
 #[test]

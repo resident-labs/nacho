@@ -1,6 +1,6 @@
 use nacho_contracts::compute::{
-    ComputeCapability, ComputeEnsureReq, ComputeInvokeReq, ComputePoolPolicy, ComputeSessionReq,
-    ComputeState, ComputeStatus, ComputeTier, ListComputeProvidersRes, PinState, PullChangesRes,
+    ComputeEnsureReq, ComputeInvokeReq, ComputePoolPolicy, ComputeSessionReq, ComputeState,
+    ComputeStatus, ComputeTier, ListComputeProvidersRes, PullChangesRes,
     RegisterComputeProviderReq, RemoteGitDiffReq, SessionCapabilitiesRes, SessionComputeReq,
     SessionComputeRes, SetSessionComputeReq, UnpinSessionReq, UnregisterComputeProviderReq,
 };
@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use crate::host::{Host, HostError, decode, encode};
 use crate::manifest::ID;
 use crate::placement;
-use crate::promote;
 use crate::store;
 
 pub(crate) async fn dispatch<H: Host>(
@@ -193,22 +192,7 @@ async fn clear_session_pin<H: Host>(host: &H, session_id: &str) -> Result<Value,
     let clear_req = ComputeSessionReq {
         session_id: session_id.to_owned(),
     };
-    match &pin.state {
-        PinState::Active { service, .. } => {
-            forward(host, service, "clear", &clear_req).await?;
-        }
-        PinState::Promoting {
-            source_service,
-            dest_service,
-            ..
-        } => {
-            forward(host, dest_service, "clear", &clear_req).await?;
-            forward(host, source_service, "clear", &clear_req).await?;
-        }
-    }
-    if let Some(retired) = &pin.retired_source {
-        forward(host, &retired.service, "clear", &clear_req).await?;
-    }
+    forward(host, &pin.service, "clear", &clear_req).await?;
     store::delete_pin(host, session_id).await?;
     emit_updated(host).await?;
     Ok(Value::Null)
@@ -225,17 +209,9 @@ async fn invoke_tool<H: Host>(host: &H, invoke: ComputeInvokeReq) -> Result<Valu
         min_tier: invoke.min_tier,
         required_capabilities: invoke.required_capabilities.clone(),
     };
-    let ensured = placement::ensure_for_session(host, ensure_req).await?;
+    let _ = placement::ensure_for_session(host, ensure_req).await?;
     let service = pinned_active_service(host, &invoke.request.session_id).await?;
-    match forward(host, &service, "invoke_tool", &invoke.request).await {
-        Ok(value) => Ok(value),
-        Err(error)
-            if error.code == "needs_container" && ensured.tier == ComputeTier::Isolate =>
-        {
-            promote_and_invoke(host, &invoke.request, &invoke.required_capabilities).await
-        }
-        Err(error) => Err(error),
-    }
+    forward(host, &service, "invoke_tool", &invoke.request).await
 }
 
 async fn pinned_active_service<H: Host>(host: &H, session_id: &str) -> Result<String, HostError> {
@@ -247,40 +223,6 @@ async fn pinned_active_service<H: Host>(host: &H, session_id: &str) -> Result<St
     })
 }
 
-async fn promote_and_invoke<H: Host>(
-    host: &H,
-    request: &InvokeToolReq,
-    required_capabilities: &[ComputeCapability],
-) -> Result<Value, HostError> {
-    let Some(pin) = store::get_pin(host, &request.session_id).await? else {
-        return Err(HostError::new(
-            "compute_unavailable",
-            "session pin vanished before promotion",
-        ));
-    };
-    let providers = placement::active_providers(host).await?;
-    let source_id = match &pin.state {
-        PinState::Active { provider_id, .. } => provider_id.clone(),
-        PinState::Promoting {
-            source_provider_id, ..
-        } => source_provider_id.clone(),
-    };
-    let Some(source) = providers.get(&source_id) else {
-        return Err(HostError::new(
-            "promotion_incomplete",
-            format!("source provider {source_id} is unavailable"),
-        ));
-    };
-    let promote_req = ComputeEnsureReq {
-        session_id: request.session_id.clone(),
-        min_tier: Some(ComputeTier::Container),
-        required_capabilities: required_capabilities.to_vec(),
-    };
-    let _ = promote::promote_session(host, &pin, source, &promote_req).await?;
-    let service = pinned_active_service(host, &request.session_id).await?;
-    forward(host, &service, "invoke_tool", request).await
-}
-
 async fn status<H: Host>(host: &H, request: ComputeSessionReq) -> Result<Value, HostError> {
     let Some(pin) = store::get_pin(host, &request.session_id).await? else {
         return encode(&ComputeStatus {
@@ -289,32 +231,13 @@ async fn status<H: Host>(host: &H, request: ComputeSessionReq) -> Result<Value, 
             ..ComputeStatus::default()
         });
     };
-    match pin.state {
-        PinState::Active {
-            provider_id,
-            service,
-            tier,
-            ..
-        } => match forward(host, &service, "status", &request).await {
-            Ok(value) => Ok(value),
-            Err(_) => encode(&ComputeStatus {
-                session_id: request.session_id,
-                runtime_id: provider_id,
-                state: ComputeState::None,
-                tier: Some(tier_label(tier).to_owned()),
-                ..ComputeStatus::default()
-            }),
-        },
-        PinState::Promoting {
-            source_provider_id,
-            dest_provider_id,
-            ..
-        } => encode(&ComputeStatus {
+    match forward(host, &pin.service, "status", &request).await {
+        Ok(value) => Ok(value),
+        Err(_) => encode(&ComputeStatus {
             session_id: request.session_id,
-            runtime_id: dest_provider_id,
-            state: ComputeState::Waking,
-            tier: Some("container".to_owned()),
-            detail: Some(format!("promoting from {source_provider_id}")),
+            runtime_id: pin.provider_id,
+            state: ComputeState::None,
+            tier: Some(tier_label(pin.tier).to_owned()),
             ..ComputeStatus::default()
         }),
     }
@@ -327,13 +250,7 @@ async fn sleep<H: Host>(host: &H, request: ComputeSessionReq) -> Result<Value, H
             format!("session {} has no pinned compute", request.session_id),
         ));
     };
-    match pin.state {
-        PinState::Active { service, .. } => forward(host, &service, "sleep", &request).await,
-        PinState::Promoting { .. } => Err(HostError::new(
-            "promotion_incomplete",
-            "cannot sleep session while promotion is in progress",
-        )),
-    }
+    forward(host, &pin.service, "sleep", &request).await
 }
 
 async fn pull_changes<H: Host>(host: &H, request: ComputeSessionReq) -> Result<Value, HostError> {
@@ -371,13 +288,7 @@ async fn active_pin_service<H: Host>(
     host: &H,
     session_id: &str,
 ) -> Result<Option<String>, HostError> {
-    let Some(pin) = store::get_pin(host, session_id).await? else {
-        return Ok(None);
-    };
-    Ok(match pin.state {
-        PinState::Active { service, .. } => Some(service),
-        PinState::Promoting { .. } => None,
-    })
+    Ok(store::get_pin(host, session_id).await?.map(|pin| pin.service))
 }
 
 fn tier_label(tier: ComputeTier) -> &'static str {

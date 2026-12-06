@@ -42,6 +42,8 @@ pub struct ProjectSessionReq {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetSessionProjectReq {
     pub session_id: String,
+    #[serde(default)]
+    pub explicit_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

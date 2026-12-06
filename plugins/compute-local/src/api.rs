@@ -89,8 +89,8 @@ fn status(request: ComputeSessionReq) -> Result<Value, HostError> {
     encode(&ComputeStatus {
         session_id: request.session_id,
         runtime_id: PROVIDER_ID.to_owned(),
-        state: ComputeState::Awake,
-        tier: Some("container".to_owned()),
+        state: ComputeState::None,
+        tier: None,
         instance_size: None,
         detail: None,
         can_sleep: false,
@@ -117,7 +117,6 @@ async fn provider<H: Host>(host: &H) -> ComputeProvider {
         priority: 100,
         admission: ProviderAdmission::Open,
         capabilities: capabilities(host).await,
-        compatible_targets: Vec::new(),
         status_detail: None,
     }
 }

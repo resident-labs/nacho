@@ -214,7 +214,6 @@ impl PluginInstance for MockRemoteCompute {
                     priority: 100,
                     admission: ProviderAdmission::Open,
                     capabilities: remote_compute_caps(),
-                    compatible_targets: Vec::new(),
                     status_detail: None,
                 },
             };

@@ -48,8 +48,6 @@ pub struct ComputeProvider {
     pub admission: ProviderAdmission,
     #[serde(default)]
     pub capabilities: Vec<ComputeCapability>,
-    #[serde(default)]
-    pub compatible_targets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_detail: Option<String>,
 }
@@ -124,39 +122,13 @@ pub struct ComputeEnsureRes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PinState {
-    Active {
-        provider_id: String,
-        service: String,
-        tier: ComputeTier,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        generation: Option<String>,
-    },
-    Promoting {
-        source_provider_id: String,
-        source_service: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        source_generation: Option<String>,
-        dest_provider_id: String,
-        dest_service: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        dest_generation: Option<String>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RetiredComputeSource {
-    pub provider_id: String,
-    pub service: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComputePin {
     pub session_id: String,
-    pub state: PinState,
+    pub provider_id: String,
+    pub service: String,
+    pub tier: ComputeTier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retired_source: Option<RetiredComputeSource>,
+    pub generation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,22 +171,6 @@ pub struct SetSessionComputeReq {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnpinSessionReq {
     pub session_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct WorkspaceExportRes {
-    #[serde(default)]
-    pub files: BTreeMap<String, String>,
-    #[serde(default)]
-    pub deleted_files: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub env: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hydration: Option<crate::exec::RepoHydration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

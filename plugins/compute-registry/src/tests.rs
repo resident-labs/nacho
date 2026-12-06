@@ -7,9 +7,9 @@ use std::sync::Mutex;
 use nacho_contracts::compute::{
     ComputeCapability, ComputeEnsureReq, ComputeEnsureRes, ComputeInvokeReq, ComputePin,
     ComputePoolPolicy, ComputePoolTier, ComputeProvider, ComputeSessionReq, ComputeState,
-    ComputeStatus, ComputeTier, ListComputeProvidersRes, PinState, ProviderAdmission,
+    ComputeStatus, ComputeTier, ListComputeProvidersRes, ProviderAdmission,
     RegisterComputeProviderReq, SessionCapabilitiesRes, SessionComputeReq, SessionComputeRes,
-    SetSessionComputeReq, UnpinSessionReq, WorkspaceExportRes, WorkspaceImportReq,
+    SetSessionComputeReq, UnpinSessionReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvListReq, KvPutReq};
@@ -20,16 +20,12 @@ use serde_json::{Value, json};
 use crate::api;
 use crate::host::{Host, HostError, HostFuture, encode};
 
-mod promotion;
-
 #[derive(Default, PartialEq, Eq)]
 enum FailMode {
     #[default]
     None,
     Ensure,
     Clear,
-    Import,
-    NeedsContainer,
 }
 
 struct FakeProviderBehavior {
@@ -38,8 +34,6 @@ struct FakeProviderBehavior {
     fail_mode: FailMode,
     generation: Option<String>,
     ensure_service_override: Option<String>,
-    exported: WorkspaceExportRes,
-    imported: Option<WorkspaceImportReq>,
 }
 
 impl Default for FakeProviderBehavior {
@@ -50,8 +44,6 @@ impl Default for FakeProviderBehavior {
             fail_mode: FailMode::None,
             generation: None,
             ensure_service_override: None,
-            exported: WorkspaceExportRes::default(),
-            imported: None,
         }
     }
 }
@@ -93,8 +85,8 @@ impl FakeHost {
         method: &str,
         input: Value,
     ) -> Result<Value, HostError> {
-        let mut providers = self.providers.lock().unwrap();
-        let Some(behavior) = providers.get_mut(service) else {
+        let providers = self.providers.lock().unwrap();
+        let Some(behavior) = providers.get(service) else {
             return Err(HostError::new("service_not_found", format!("{service} missing")));
         };
         match method {
@@ -103,9 +95,7 @@ impl FakeHost {
                 .clone()
                 .unwrap_or_else(|| json!({ "admission": "open", "active_sessions": 0 }))),
             "ensure" => provider_ensure(service, behavior, input),
-            "invoke_tool" => provider_invoke(service, behavior),
-            "export_workspace" => encode(&behavior.exported),
-            "import_workspace" => provider_import(behavior, input),
+            "invoke_tool" => provider_invoke(service),
             "sleep" => Ok(Value::Null),
             "clear" => {
                 if behavior.fail_mode == FailMode::Clear {
@@ -203,24 +193,12 @@ fn provider_ensure(
     })
 }
 
-fn provider_invoke(service: &str, behavior: &FakeProviderBehavior) -> Result<Value, HostError> {
-    if behavior.fail_mode == FailMode::NeedsContainer {
-        return Err(HostError::new("needs_container", "command requires container"));
-    }
+fn provider_invoke(service: &str) -> Result<Value, HostError> {
     Ok(json!({
         "ok": true,
         "summary": format!("ran on {service}"),
         "output": service
     }))
-}
-
-fn provider_import(behavior: &mut FakeProviderBehavior, input: Value) -> Result<Value, HostError> {
-    if behavior.fail_mode == FailMode::Import {
-        return Err(HostError::new("import_failed", "network drop during import"));
-    }
-    let req: WorkspaceImportReq = decode_test(input)?;
-    behavior.imported = Some(req);
-    Ok(Value::Null)
 }
 
 impl Host for FakeHost {
@@ -268,7 +246,6 @@ fn make_provider(id: &str, tier: ComputeTier, caps: Vec<ComputeCapability>) -> C
         priority: 10,
         admission: ProviderAdmission::Open,
         capabilities: caps,
-        compatible_targets: Vec::new(),
         status_detail: None,
     }
 }
@@ -355,10 +332,7 @@ fn write_ahead_pin_retained_on_ensure_error_without_retry() {
     let state = session_compute(&host, "s1");
     assert!(matches!(
         state.pin,
-        Some(ComputePin {
-            state: PinState::Active { ref provider_id, .. },
-            ..
-        }) if provider_id == "alpha"
+        Some(ComputePin { ref provider_id, .. }) if provider_id == "alpha"
     ));
     assert!(!host.calls().iter().any(|call| call == "service.compute.beta.ensure"));
 }

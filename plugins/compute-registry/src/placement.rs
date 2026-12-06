@@ -3,14 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::compute::{
     ComputeCapacityRes, ComputeCapability, ComputeEnsureReq, ComputeEnsureRes, ComputePin,
-    ComputePoolPolicy, ComputePoolTier, ComputeProvider, ComputeTier, PinState, ProviderAdmission,
+    ComputePoolPolicy, ComputePoolTier, ComputeProvider, ComputeTier, ProviderAdmission,
 };
 use nacho_contracts::services;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::host::{Host, HostError, call_json};
-use crate::promote;
 use crate::store;
 
 #[derive(Deserialize)]
@@ -29,7 +28,6 @@ pub(crate) struct CandidateFilter<'a> {
     pub(crate) pins: &'a BTreeMap<String, ComputePin>,
     pub(crate) req: &'a ComputeEnsureReq,
     pub(crate) override_id: Option<&'a str>,
-    pub(crate) allowed_ids: Option<&'a [String]>,
 }
 
 pub(crate) async fn active_providers<H: Host>(
@@ -114,16 +112,7 @@ pub(crate) fn has_capabilities(
 
 pub(crate) fn count_active_pins(pins: &BTreeMap<String, ComputePin>, provider_id: &str) -> u32 {
     pins.values()
-        .filter(|pin| match &pin.state {
-            PinState::Active {
-                provider_id: id, ..
-            } => id == provider_id,
-            PinState::Promoting {
-                source_provider_id,
-                dest_provider_id,
-                ..
-            } => source_provider_id == provider_id || dest_provider_id == provider_id,
-        })
+        .filter(|pin| pin.provider_id == provider_id)
         .count() as u32
 }
 
@@ -155,11 +144,6 @@ fn is_eligible_static(
 ) -> bool {
     if let Some(override_id) = filter.override_id
         && provider.id != override_id
-    {
-        return false;
-    }
-    if let Some(allowed) = filter.allowed_ids
-        && !allowed.iter().any(|id| id == &provider.id)
     {
         return false;
     }
@@ -228,7 +212,6 @@ pub(crate) async fn session_capabilities<H: Host>(
         pins: &pins,
         req: &req,
         override_id: override_id.as_deref(),
-        allowed_ids: None,
     };
     Ok(select_candidate(host, &providers, &filter)
         .await
@@ -239,28 +222,10 @@ fn pinned_capabilities(
     providers: &BTreeMap<String, ComputeProvider>,
     pin: &ComputePin,
 ) -> Vec<ComputeCapability> {
-    match &pin.state {
-        PinState::Active { provider_id, .. } => providers
-            .get(provider_id)
-            .filter(|provider| provider.admission != ProviderAdmission::Unavailable)
-            .map_or_else(Vec::new, |provider| provider.capabilities.clone()),
-        PinState::Promoting {
-            source_provider_id,
-            dest_provider_id,
-            ..
-        } => {
-            let source_ok = providers
-                .get(source_provider_id)
-                .is_some_and(|provider| provider.admission != ProviderAdmission::Unavailable);
-            if !source_ok {
-                return Vec::new();
-            }
-            providers
-                .get(dest_provider_id)
-                .filter(|provider| provider.admission != ProviderAdmission::Unavailable)
-                .map_or_else(Vec::new, |provider| provider.capabilities.clone())
-        }
-    }
+    providers
+        .get(&pin.provider_id)
+        .filter(|provider| provider.admission != ProviderAdmission::Unavailable)
+        .map_or_else(Vec::new, |provider| provider.capabilities.clone())
 }
 
 pub(crate) async fn ensure_for_session<H: Host>(
@@ -278,47 +243,29 @@ async fn ensure_pinned<H: Host>(
     pin: ComputePin,
     req: &ComputeEnsureReq,
 ) -> Result<ComputeEnsureRes, HostError> {
-    match &pin.state {
-        PinState::Active {
-            provider_id,
-            service,
-            tier,
-            generation,
-        } => {
-            let providers = active_providers(host).await?;
-            let Some(provider) = providers.get(provider_id) else {
-                return Err(unavailable(provider_id));
-            };
-            if provider.admission == ProviderAdmission::Unavailable {
-                return Err(unavailable(provider_id));
-            }
-            let needs_tier = req.min_tier.is_some_and(|min| *tier < min);
-            let missing_cap = !has_capabilities(&provider.capabilities, &req.required_capabilities);
-            if *tier == ComputeTier::Isolate && (needs_tier || missing_cap) {
-                return promote::promote_session(host, &pin, provider, req).await;
-            }
-            if missing_cap {
-                return Err(HostError::new(
-                    "compute_unavailable",
-                    format!("pinned provider {provider_id} lacks required capabilities"),
-                ));
-            }
-            call_provider_ensure(host, &pin, service, generation.as_deref(), req).await
-        }
-        PinState::Promoting { .. } => {
-            let ensured = promote::resume_promotion(host, &pin).await?;
-            if !has_capabilities(&ensured.capabilities, &req.required_capabilities) {
-                return Err(HostError::new(
-                    "compute_unavailable",
-                    format!(
-                        "promoted provider {} lacks required capabilities",
-                        ensured.provider_id
-                    ),
-                ));
-            }
-            Ok(ensured)
-        }
+    let providers = active_providers(host).await?;
+    let Some(provider) = providers.get(&pin.provider_id) else {
+        return Err(unavailable(&pin.provider_id));
+    };
+    if provider.admission == ProviderAdmission::Unavailable {
+        return Err(unavailable(&pin.provider_id));
     }
+    if req.min_tier.is_some_and(|min| pin.tier < min) {
+        return Err(HostError::new(
+            "compute_unavailable",
+            format!("pinned provider {} is below required tier", pin.provider_id),
+        ));
+    }
+    if !has_capabilities(&provider.capabilities, &req.required_capabilities) {
+        return Err(HostError::new(
+            "compute_unavailable",
+            format!(
+                "pinned provider {} lacks required capabilities",
+                pin.provider_id
+            ),
+        ));
+    }
+    call_provider_ensure(host, &pin, req).await
 }
 
 async fn ensure_new_pin<H: Host>(
@@ -339,82 +286,39 @@ async fn ensure_new_pin<H: Host>(
             pins: &pins,
             req,
             override_id: override_id.as_deref(),
-            allowed_ids: None,
         };
         let candidate = select_candidate(host, &providers, &filter).await?;
         let pin = ComputePin {
             session_id: req.session_id.clone(),
-            state: PinState::Active {
-                provider_id: candidate.id,
-                service: candidate.service,
-                tier: candidate.tier,
-                generation: None,
-            },
-            retired_source: None,
+            provider_id: candidate.id,
+            service: candidate.service,
+            tier: candidate.tier,
+            generation: None,
         };
         store::put_pin(host, &pin).await?;
         pin
     };
-    let service = match &pin.state {
-        PinState::Active { service, .. } => service.clone(),
-        PinState::Promoting { dest_service, .. } => dest_service.clone(),
-    };
-    call_provider_ensure(host, &pin, &service, None, req).await
+    call_provider_ensure(host, &pin, req).await
 }
 
 async fn call_provider_ensure<H: Host>(
     host: &H,
     pin: &ComputePin,
-    service: &str,
-    previous_generation: Option<&str>,
     req: &ComputeEnsureReq,
 ) -> Result<ComputeEnsureRes, HostError> {
-    let response: ComputeEnsureRes = call_json(host, service, "ensure", req).await?;
-    if response.generation.is_some() && response.generation.as_deref() != previous_generation {
-        let updated = with_generation(pin, response.generation.clone());
+    let response: ComputeEnsureRes = call_json(host, &pin.service, "ensure", req).await?;
+    if response.generation.is_some() && response.generation != pin.generation {
+        let mut updated = pin.clone();
+        updated.generation = response.generation.clone();
         store::put_pin(host, &updated).await?;
     }
-    Ok(bind_pin_identity(pin, response))
-}
-
-fn bind_pin_identity(pin: &ComputePin, response: ComputeEnsureRes) -> ComputeEnsureRes {
-    match &pin.state {
-        PinState::Active {
-            provider_id,
-            service,
-            tier,
-            ..
-        } => ComputeEnsureRes {
-            session_id: pin.session_id.clone(),
-            provider_id: provider_id.clone(),
-            service: service.clone(),
-            tier: *tier,
-            ..response
-        },
-        PinState::Promoting {
-            dest_provider_id,
-            dest_service,
-            ..
-        } => ComputeEnsureRes {
-            session_id: pin.session_id.clone(),
-            provider_id: dest_provider_id.clone(),
-            service: dest_service.clone(),
-            tier: ComputeTier::Container,
-            ..response
-        },
-    }
-}
-
-fn with_generation(pin: &ComputePin, generation: Option<String>) -> ComputePin {
-    let mut updated = pin.clone();
-    if let PinState::Active {
-        generation: ref mut current,
-        ..
-    } = updated.state
-    {
-        *current = generation;
-    }
-    updated
+    Ok(ComputeEnsureRes {
+        session_id: pin.session_id.clone(),
+        provider_id: pin.provider_id.clone(),
+        service: pin.service.clone(),
+        tier: pin.tier,
+        ..response
+    })
 }
 
 fn unavailable(provider_id: &str) -> HostError {

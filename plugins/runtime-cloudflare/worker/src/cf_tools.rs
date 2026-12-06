@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::exec::{ExecBackendHint, ExecResult};
+use nacho_contracts::exec::ExecBackendHint;
 use nacho_contracts::projects::SearchHit;
 use nacho_contracts::tools::InvokeToolRes;
 use nacho_kernel::KernelError;
@@ -88,20 +88,6 @@ pub fn parse_backend(value: Option<&str>) -> ExecBackendHint {
         Some("local_wasm") => ExecBackendHint::LocalWasm,
         _ => ExecBackendHint::Auto,
     }
-}
-
-pub fn is_shell_lang(language: &str) -> bool {
-    matches!(
-        language.trim().to_ascii_lowercase().as_str(),
-        "shell" | "sh" | "bash" | "zsh"
-    )
-}
-
-pub fn is_js_lang(language: &str) -> bool {
-    matches!(
-        language.trim().to_ascii_lowercase().as_str(),
-        "" | "js" | "javascript" | "ts" | "typescript" | "nacho-script"
-    )
 }
 
 pub fn normalize_prefix(raw: &str) -> String {
@@ -244,30 +230,6 @@ pub fn search_result(query: &str, hits: &[SearchHit]) -> InvokeToolRes {
         deletions: 0,
         backend_used: None,
         exit_code: None,
-    }
-}
-
-pub fn exec_tool_result(
-    res: &ExecResult,
-    description: Option<&str>,
-    label: &str,
-) -> InvokeToolRes {
-    let summary = description
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map_or_else(
-            || format!("{label} exited with code {}", res.exit_code),
-            str::to_owned,
-        );
-    InvokeToolRes {
-        ok: res.exit_code == 0,
-        summary,
-        output: combine_output(&res.stdout, &res.stderr),
-        file_path: None,
-        additions: 0,
-        deletions: 0,
-        backend_used: (!res.backend_used.is_empty()).then(|| res.backend_used.clone()),
-        exit_code: Some(res.exit_code),
     }
 }
 

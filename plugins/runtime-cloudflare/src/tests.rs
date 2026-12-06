@@ -18,9 +18,7 @@ use serde_json::{Value, json};
 
 use crate::api::{self, CloudflareConfig};
 use crate::host::{Host, HostError, HostFuture};
-use crate::manifest::{
-    CONTAINER_SERVICE, ID, ISOLATE_SERVICE, RUNTIME_ID, SERVICE,
-};
+use crate::manifest::{COMPUTE_SERVICE, ID, RUNTIME_ID, SERVICE};
 use crate::native::RuntimeCloudflareNativePlugin;
 use crate::provision;
 
@@ -184,6 +182,10 @@ impl FakeHost {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        let explicit_only = input
+            .get("explicit_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let projects = self
             .projects
             .lock()
@@ -197,7 +199,7 @@ impl FakeHost {
             .cloned();
         let project = assigned_id
             .and_then(|id| projects.iter().find(|p| p.id == id).cloned())
-            .or_else(|| projects.first().cloned());
+            .or_else(|| (!explicit_only).then(|| projects.first().cloned()).flatten());
         Ok(serde_json::to_value(SessionProjectRes {
             session_id,
             project,
@@ -839,11 +841,7 @@ fn native_manifest_matches_cloudflare_contract() {
     assert_eq!(manifest.id, ID);
     assert_eq!(
         manifest.provides,
-        vec![
-            SERVICE.to_owned(),
-            ISOLATE_SERVICE.to_owned(),
-            CONTAINER_SERVICE.to_owned(),
-        ]
+        vec![SERVICE.to_owned(), COMPUTE_SERVICE.to_owned()]
     );
     assert_eq!(
         manifest.requires,

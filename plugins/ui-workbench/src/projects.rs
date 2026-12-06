@@ -26,6 +26,7 @@ pub(crate) async fn load<H: Host>(host: &H, session_id: Option<&str>) -> Project
 async fn session_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
     let request = GetSessionProjectReq {
         session_id: session_id.to_owned(),
+        explicit_only: false,
     };
     call_json::<_, _, SessionProjectRes>(host, services::PROJECTS, "get_session_project", &request)
         .await
