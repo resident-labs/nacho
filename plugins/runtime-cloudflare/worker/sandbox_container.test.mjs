@@ -1240,7 +1240,7 @@ test("changes export and published direct-op routes enforce admission, headers, 
 });
 
 test("container readiness timeout aborts hanging health probe within remaining budget and reports sandbox_start_timeout", async () => {
-  assert.equal(READY_TIMEOUT_MS, 20_000);
+  assert.equal(READY_TIMEOUT_MS, 90_000);
   const h = createHarness();
   let abortedSignals = 0;
   const origGetTcpPort = h.container.getTcpPort.bind(h.container);
