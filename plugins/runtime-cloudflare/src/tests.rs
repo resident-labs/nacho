@@ -863,3 +863,7 @@ mod tests_compute;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests_stream_exec.rs"]
 mod tests_stream_exec;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests_export_changes.rs"]
+mod tests_export_changes;

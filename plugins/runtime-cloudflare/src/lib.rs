@@ -25,6 +25,8 @@ mod provision;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod store;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub mod export_changes;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod stream_exec;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod sync;
@@ -33,6 +35,10 @@ mod tests;
 
 #[cfg(feature = "native")]
 pub use native::RuntimeCloudflareNativePlugin;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub use export_changes::{
+    ExportChangeEntry, ExportChangesReq, ExportChangesRes, MarkPublishedReq, MarkPublishedRes,
+};
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use stream_exec::{
     ExportFileReq, ExportFileRes, HostStreamCommand, SandboxExecStream, SandboxIdentity,

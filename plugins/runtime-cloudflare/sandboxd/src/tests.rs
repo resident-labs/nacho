@@ -206,5 +206,8 @@ async fn health_returns_unique_per_boot_generation() {
 #[path = "tests_export.rs"]
 mod tests_export;
 
+#[path = "tests_export_changes.rs"]
+mod tests_export_changes;
+
 #[path = "tests_ws_exec.rs"]
 mod tests_ws_exec;

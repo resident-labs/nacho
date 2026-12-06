@@ -477,7 +477,7 @@ fn validate_export_response(
     Ok(())
 }
 
-fn parse_export_http_error(url: &str, status: u16, body: &str) -> StreamExecError {
+pub(crate) fn parse_export_http_error(url: &str, status: u16, body: &str) -> StreamExecError {
     if let Ok(val) = serde_json::from_str::<Value>(body)
         && let Some(code) = val.get("error").and_then(Value::as_str)
     {
@@ -490,7 +490,7 @@ fn parse_export_http_error(url: &str, status: u16, body: &str) -> StreamExecErro
     http_status_error(url, status, body).into()
 }
 
-fn validate_session_id(session_id: &str) -> Result<(), StreamExecError> {
+pub(crate) fn validate_session_id(session_id: &str) -> Result<(), StreamExecError> {
     if session_id.is_empty()
         || matches!(session_id, "." | "..")
         || session_id
@@ -502,7 +502,7 @@ fn validate_session_id(session_id: &str) -> Result<(), StreamExecError> {
     Ok(())
 }
 
-fn validate_rel_path(path: &str) -> Result<(), StreamExecError> {
+pub(crate) fn validate_rel_path(path: &str) -> Result<(), StreamExecError> {
     if path.is_empty()
         || path.len() > MAX_REL_PATH_BYTES
         || path.starts_with('/')

@@ -1002,7 +1002,7 @@ export function createSandboxContainer(BaseClass) {
       return container;
     }
 
-    async handleFileExport(request) {
+    async handleDirectJsonPost(request, targetPath) {
       if (this.admissionClosed || this.sleepPromise || this.clearPromise || this.wakePromise) {
         return directOpErrorResponse(
           409,
@@ -1026,7 +1026,7 @@ export function createSandboxContainer(BaseClass) {
         const container = await this.verifyAwakeAdmittedForDirectOp();
         const port = container.getTcpPort(SANDBOX_PORT);
         const body = await request.text();
-        const proxied = new Request("http://sandbox.internal/files/export", {
+        const proxied = new Request(`http://sandbox.internal${targetPath}`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body,
@@ -1069,6 +1069,10 @@ export function createSandboxContainer(BaseClass) {
           this.inFlight = Math.max(0, this.inFlight - 1);
         }
       }
+    }
+
+    async handleFileExport(request) {
+      return await this.handleDirectJsonPost(request, "/files/export");
     }
 
     async handleExecWs(request) {
@@ -1335,6 +1339,12 @@ export function createSandboxContainer(BaseClass) {
       }
       if (url.pathname === "/__sandbox/files/export") {
         return await this.handleFileExport(request);
+      }
+      if (url.pathname === "/__sandbox/changes/export") {
+        return await this.handleDirectJsonPost(request, "/changes/export");
+      }
+      if (url.pathname === "/__sandbox/changes/published") {
+        return await this.handleDirectJsonPost(request, "/changes/published");
       }
       if (url.pathname === "/exec/ws") {
         return await this.handleExecWs(request);

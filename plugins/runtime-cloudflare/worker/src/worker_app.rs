@@ -669,6 +669,62 @@ impl NachoSessionDo {
         }
     }
 
+    async fn compute_export_changes(
+        &self,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        crate::compute_ops::validate_session_segment(session_id)?;
+        let payload: Value = read_json(req).await?;
+        let forward = match crate::compute_ops::parse_export_changes_forward(&payload) {
+            Ok(fwd) => fwd,
+            Err((status, body)) => return json_response(&body, status),
+        };
+        let id = container_cf::DirectOpIdentity {
+            session_id,
+            expected_generation: &forward.expected_generation,
+            expected_workspace_id: &forward.expected_workspace_id,
+        };
+        match container_cf::export_changes(&self.env, forward.body, id).await {
+            Ok(resp) => Ok(resp),
+            Err(_) => json_response(
+                &json!({
+                    "error": "sandbox_unavailable",
+                    "message": "Sandbox container binding is unavailable"
+                }),
+                409,
+            ),
+        }
+    }
+
+    async fn compute_mark_published(
+        &self,
+        session_id: &str,
+        req: &mut Request,
+    ) -> Result<Response, KernelError> {
+        crate::compute_ops::validate_session_segment(session_id)?;
+        let payload: Value = read_json(req).await?;
+        let forward = match crate::compute_ops::parse_mark_published_forward(&payload) {
+            Ok(fwd) => fwd,
+            Err((status, body)) => return json_response(&body, status),
+        };
+        let id = container_cf::DirectOpIdentity {
+            session_id,
+            expected_generation: &forward.expected_generation,
+            expected_workspace_id: &forward.expected_workspace_id,
+        };
+        match container_cf::mark_published(&self.env, forward.body, id).await {
+            Ok(resp) => Ok(resp),
+            Err(_) => json_response(
+                &json!({
+                    "error": "sandbox_unavailable",
+                    "message": "Sandbox container binding is unavailable"
+                }),
+                409,
+            ),
+        }
+    }
+
     async fn compute_exec_ws(
         &self,
         session_id: &str,
@@ -729,6 +785,12 @@ impl NachoSessionDo {
             match (req.method().as_ref(), tail) {
                 ("GET", "exec/ws") => return self.compute_exec_ws(session_id, req).await,
                 ("POST", "export") => return self.compute_export_file(session_id, req).await,
+                ("POST", "changes/export") => {
+                    return self.compute_export_changes(session_id, req).await;
+                }
+                ("POST", "changes/published") => {
+                    return self.compute_mark_published(session_id, req).await;
+                }
                 ("POST", "unpin_session") => return self.compute_unpin_session(session_id).await,
                 _ => {}
             }

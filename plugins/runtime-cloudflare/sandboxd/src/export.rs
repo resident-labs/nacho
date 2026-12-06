@@ -42,9 +42,9 @@ pub struct ExportErrorRes {
     pub workspace_id: Option<String>,
 }
 
-type ExportResult<T> = Result<T, (StatusCode, Json<ExportErrorRes>)>;
+pub(crate) type ExportResult<T> = Result<T, (StatusCode, Json<ExportErrorRes>)>;
 
-fn export_err(
+pub(crate) fn export_err(
     status: StatusCode,
     code: &str,
     message: impl Into<String>,
@@ -60,7 +60,7 @@ fn export_err(
     )
 }
 
-fn identity_err(
+pub(crate) fn identity_err(
     code: &str,
     message: impl Into<String>,
     generation: Option<String>,
@@ -112,7 +112,7 @@ pub(crate) fn validate_export_path(raw: &str) -> ExportResult<Vec<&str>> {
     Ok(segments)
 }
 
-async fn verify_export_identity(
+pub(crate) async fn verify_export_identity(
     state: &AppState,
     expected_generation: &str,
     expected_workspace_id: &str,
@@ -253,7 +253,7 @@ fn read_bounded(mut file: std::fs::File, limit: usize) -> ExportResult<Vec<u8>> 
 }
 
 #[cfg(unix)]
-fn path_to_cstring(raw: &str) -> ExportResult<CString> {
+pub(crate) fn path_to_cstring(raw: &str) -> ExportResult<CString> {
     CString::new(raw).map_err(|_| {
         export_err(
             StatusCode::BAD_REQUEST,
@@ -289,7 +289,7 @@ fn map_open_errno(err: std::io::Error) -> (StatusCode, Json<ExportErrorRes>) {
 }
 
 #[cfg(unix)]
-fn open_root_dir(root: &Path) -> ExportResult<std::os::fd::OwnedFd> {
+pub(crate) fn open_root_dir(root: &Path) -> ExportResult<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
     let cpath = CString::new(root.as_os_str().as_bytes()).map_err(|_| {
@@ -320,7 +320,7 @@ fn open_root_dir(root: &Path) -> ExportResult<std::os::fd::OwnedFd> {
 }
 
 #[cfg(unix)]
-fn open_subdir_nofollow(
+pub(crate) fn open_subdir_nofollow(
     dir_fd: &std::os::fd::OwnedFd,
     segment: &str,
 ) -> ExportResult<std::os::fd::OwnedFd> {

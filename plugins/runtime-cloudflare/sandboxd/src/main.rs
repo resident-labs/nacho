@@ -2,6 +2,7 @@ mod archive;
 mod changes;
 mod exec;
 mod export;
+mod export_changes;
 mod hydrate;
 mod state;
 mod storage;
@@ -63,6 +64,8 @@ pub fn router(state: AppState) -> Router {
         .route("/exec/ws", get(ws_exec::exec_ws))
         .route("/files/export", post(export::export_file))
         .route("/changes", get(changes::get_changes))
+        .route("/changes/export", post(export_changes::export_changes))
+        .route("/changes/published", post(export_changes::mark_published))
         .route("/storage/export", get(storage::export_scope))
         .route("/storage/export/abort", post(storage::abort_export))
         .route("/storage/import", storage_import)
