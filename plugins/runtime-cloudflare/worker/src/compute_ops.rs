@@ -591,6 +591,29 @@ pub fn workspace_reset_err() -> KernelError {
     )
 }
 
+pub fn plugin_error_status(code: &str) -> u16 {
+    match code {
+        "unknown_method" => 404,
+        "invalid_request" | "invalid_arguments" | "invalid_session_id" => 400,
+        "container_busy"
+        | "clear_pending"
+        | "checkout_uninitialized"
+        | "js_unavailable_after_promotion"
+        | "promotion_in_progress" => 409,
+        "workspace_too_large" | "snapshot_too_large" | "sizes_too_large" | "response_too_large" => {
+            413
+        }
+        "sleep_unsupported"
+        | "sleep_snapshot_failed"
+        | "sandbox_start_timeout"
+        | "workspace_restore_failed"
+        | "workspace_lost_unexpectedly"
+        | "compute_unavailable"
+        | "container_unavailable" => 503,
+        _ => 500,
+    }
+}
+
 pub fn parse_do_error(status: u16, body: &str, default_code: &str) -> (u16, String, String) {
     if let Ok(parsed) = serde_json::from_str::<Value>(body) {
         let code = parsed
@@ -600,9 +623,15 @@ pub fn parse_do_error(status: u16, body: &str, default_code: &str) -> (u16, Stri
             .unwrap_or(default_code)
             .to_owned();
         let message = parsed
-            .get("error")
+            .get("message")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                parsed
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
             .unwrap_or(body)
             .to_owned();
         return (status, code, message);

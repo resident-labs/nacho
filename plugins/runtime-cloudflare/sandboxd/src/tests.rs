@@ -648,6 +648,141 @@ async fn file_read_preserves_trailing_newline_and_crlf_across_writes() {
     assert_eq!(read_crlf["content"], json!("a\r\nb\r\n"));
 }
 
+#[tokio::test]
+async fn file_sizes_returns_metadata_lengths_without_reading_and_refuses_uninitialized() {
+    let (dir, app) = new_test_app();
+    let (st_uninit, res_uninit) = call_json(&app, Method::POST, "/files/sizes", None).await;
+    assert_eq!(st_uninit, StatusCode::CONFLICT);
+    assert_eq!(res_uninit["code"], json!("checkout_uninitialized"));
+
+    assert_eq!(
+        call_json(
+            &app,
+            Method::POST,
+            "/hydrate",
+            Some(json!({ "files": { "nested/a.txt": "hello" } })),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let ws = dir.path().join("workspace");
+    let big_len = crate::files::MAX_SNAPSHOT_FILE_BYTES as usize + 8192;
+    std::fs::write(ws.join("big.bin"), vec![0xffu8; big_len]).unwrap_or_else(|_| unreachable!());
+    std::fs::create_dir_all(ws.join("target")).unwrap_or_else(|_| unreachable!());
+    std::fs::write(ws.join("target/ignored.txt"), "skip").unwrap_or_else(|_| unreachable!());
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(ws.join("nested/a.txt"), ws.join("link.txt"))
+        .unwrap_or_else(|_| unreachable!());
+
+    let (st, res) = call_json(&app, Method::POST, "/files/sizes", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["ok"], json!(true));
+    assert_eq!(res["sizes"]["nested/a.txt"], json!(5));
+    assert_eq!(res["sizes"]["big.bin"], json!(big_len));
+    assert!(res["sizes"].get("target/ignored.txt").is_none());
+    assert!(res["sizes"].get("link.txt").is_none());
+}
+
+#[tokio::test]
+async fn snapshot_returns_413_when_file_or_total_exceeds_limits() {
+    let (dir, app) = new_test_app();
+    assert_eq!(
+        call_json(&app, Method::POST, "/hydrate", Some(json!({ "files": {} })))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let oversized_len = crate::files::MAX_SNAPSHOT_FILE_BYTES as usize + 1;
+    std::fs::write(
+        dir.path().join("workspace/huge.txt"),
+        "a".repeat(oversized_len),
+    )
+    .unwrap_or_else(|_| unreachable!());
+
+    let (st_file, res_file) = call_json(&app, Method::POST, "/files/snapshot", None).await;
+    assert_eq!(st_file, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(res_file["code"], json!("snapshot_too_large"));
+    assert!(
+        res_file["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("huge.txt")
+    );
+
+    let (dir2, app2) = new_test_app();
+    assert_eq!(
+        call_json(&app2, Method::POST, "/hydrate", Some(json!({ "files": {} })))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let chunk = "x".repeat(500 * 1024);
+    for idx in 0..17 {
+        std::fs::write(
+            dir2.path().join(format!("workspace/part-{idx:02}.txt")),
+            &chunk,
+        )
+        .unwrap_or_else(|_| unreachable!());
+    }
+    let (st_total, res_total) = call_json(&app2, Method::POST, "/files/snapshot", None).await;
+    assert_eq!(st_total, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(res_total["code"], json!("snapshot_too_large"));
+}
+
+#[test]
+fn bounded_walker_rejects_tiny_files_hitting_entry_or_path_budgets() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let ws = dir.path();
+    for idx in 0..5 {
+        std::fs::write(ws.join(format!("f{idx}.txt")), "").unwrap_or_else(|_| unreachable!());
+    }
+
+    let entry_limit = crate::files::WalkLimits {
+        max_entries: 4,
+        max_path_bytes: 1024,
+    };
+    assert!(matches!(
+        crate::files::collect_file_sizes_bounded(ws, entry_limit),
+        Err(ref msg) if msg.contains("entry limit")
+    ));
+    assert!(matches!(
+        crate::files::collect_snapshot_bounded(ws, entry_limit, 1024, 4096),
+        Err(ref msg) if msg.contains("entry limit")
+    ));
+
+    let path_limit = crate::files::WalkLimits {
+        max_entries: 100,
+        max_path_bytes: 20,
+    };
+    assert!(matches!(
+        crate::files::collect_file_sizes_bounded(ws, path_limit),
+        Err(ref msg) if msg.contains("path metadata")
+    ));
+    assert!(matches!(
+        crate::files::collect_snapshot_bounded(ws, path_limit, 1024, 4096),
+        Err(ref msg) if msg.contains("path metadata")
+    ));
+}
+
+#[test]
+fn read_file_bounded_rejects_oversized_file_without_reading_past_limit() {
+    let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+    let big_file = dir.path().join("f0.txt");
+    std::fs::write(&big_file, "a".repeat(256)).unwrap_or_else(|_| unreachable!());
+    assert!(matches!(
+        crate::files::read_file_bounded(&big_file, 64, "f0.txt"),
+        Err(ref msg) if msg.contains("exceeds 64 byte limit")
+    ));
+    assert_eq!(
+        crate::files::read_file_bounded(&big_file, 256, "f0.txt")
+            .unwrap_or(None)
+            .map(|b| b.len()),
+        Some(256)
+    );
+}
+
 #[path = "tests_export.rs"]
 mod tests_export;
 

@@ -51,6 +51,11 @@ pub trait SandboxBackend: Send + Sync + 'static {
         prefix: &'a str,
     ) -> BoxFuture<'a, Result<Vec<String>, KernelError>>;
 
+    fn file_sizes<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, u64>, KernelError>>;
+
     fn snapshot<'a>(
         &'a self,
         session_id: &'a str,
@@ -119,6 +124,13 @@ impl<B: SandboxBackend> SandboxBackend for Arc<B> {
         prefix: &'a str,
     ) -> BoxFuture<'a, Result<Vec<String>, KernelError>> {
         (**self).list_files(session_id, prefix)
+    }
+
+    fn file_sizes<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, u64>, KernelError>> {
+        (**self).file_sizes(session_id)
     }
 
     fn snapshot<'a>(
@@ -348,9 +360,7 @@ async fn dispatch_promoted_workspace<B: SandboxBackend>(
         }
         "file_sizes" => {
             let req: SnapshotReq = input.parse_json()?;
-            let files = plugin.backend.snapshot(&req.session_id).await?;
-            let sizes: BTreeMap<String, usize> =
-                files.into_iter().map(|(k, v)| (k, v.len())).collect();
+            let sizes = plugin.backend.file_sizes(&req.session_id).await?;
             Payload::json(&json!({ "files": sizes }))
         }
         "set_hydration" | "get_hydration" | "clear_hydration" => {

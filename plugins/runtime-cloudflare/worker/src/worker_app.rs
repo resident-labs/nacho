@@ -118,24 +118,7 @@ fn error_response(error: &KernelError) -> worker::Result<Response> {
             json!({ "code": "not_found", "error": error.to_string() }),
         ),
         KernelError::Plugin { code, message } => {
-            let status = match code.as_str() {
-                "unknown_method" => 404,
-                "invalid_request" | "invalid_arguments" | "invalid_session_id" => 400,
-                "container_busy"
-                | "clear_pending"
-                | "checkout_uninitialized"
-                | "js_unavailable_after_promotion"
-                | "promotion_in_progress" => 409,
-                "workspace_too_large" => 413,
-                "sleep_unsupported"
-                | "sleep_snapshot_failed"
-                | "sandbox_start_timeout"
-                | "workspace_restore_failed"
-                | "workspace_lost_unexpectedly"
-                | "compute_unavailable"
-                | "container_unavailable" => 503,
-                _ => 500,
-            };
+            let status = crate::compute_ops::plugin_error_status(code);
             (status, json!({ "code": code, "error": message }))
         }
         _ => (

@@ -12,6 +12,7 @@ use wasm_bindgen_futures::JsFuture;
 use worker::{Env, Headers, Method, Request, RequestInit, Response, Stub};
 
 use crate::compute_ops;
+use crate::daemon_files;
 use crate::stream_cf::StreamHub;
 
 pub const CONTAINER_BINDING: &str = "SANDBOX_CONTAINER";
@@ -432,7 +433,8 @@ pub async fn fetch_changes_waking(env: &Env, session_id: &str) -> Result<Value, 
         .await
         .map_err(|e| KernelError::plugin("changes_failed", e))?;
     let status = resp.status_code();
-    let text = resp.text().await.unwrap_or_default();
+    let cap = daemon_files::response_cap_for_status(status, daemon_files::MAX_DAEMON_SNAPSHOT_BYTES);
+    let text = read_bounded_response(&mut resp, cap, "/changes").await?;
     parse_container_ok_json(status, &text)
 }
 
@@ -596,11 +598,25 @@ pub async fn proxy_exec_ws(
     stub_fetch(&stub, req).await
 }
 
+async fn read_bounded_response(
+    resp: &mut Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, KernelError> {
+    let content_len = resp.headers().get("content-length").ok().flatten();
+    daemon_files::check_content_length(content_len.as_deref(), max_bytes, label)?;
+    let stream = resp.stream().map_err(|err| {
+        KernelError::plugin("container_response_failed", format!("{label}: {err}"))
+    })?;
+    daemon_files::read_bounded_stream(stream, max_bytes, label).await
+}
+
 pub async fn post_container_json(
     env: &Env,
     session_id: &str,
     path: &str,
     body: &Value,
+    max_ok_bytes: usize,
 ) -> Result<(u16, String), KernelError> {
     let stub = container_stub(env, session_id)
         .map_err(|msg| KernelError::plugin("compute_unavailable", msg))?;
@@ -612,7 +628,8 @@ pub async fn post_container_json(
         .await
         .map_err(|e| KernelError::plugin("container_request_failed", e))?;
     let status = resp.status_code();
-    let text = resp.text().await.unwrap_or_default();
+    let cap = daemon_files::response_cap_for_status(status, max_ok_bytes);
+    let text = read_bounded_response(&mut resp, cap, path).await?;
     Ok((status, text))
 }
 

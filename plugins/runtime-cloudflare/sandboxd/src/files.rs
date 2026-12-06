@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 use axum::Json;
@@ -10,6 +11,30 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::state::{AppState, MAX_SYNC_FILE_BYTES, safe_rel_path, should_skip_rel};
+
+pub const MAX_SNAPSHOT_FILE_BYTES: u64 = MAX_SYNC_FILE_BYTES;
+pub const MAX_SNAPSHOT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_WALK_ENTRIES: usize = 10_000;
+pub const MAX_WALK_PATH_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub struct WalkLimits {
+    pub max_entries: usize,
+    pub max_path_bytes: usize,
+}
+
+impl WalkLimits {
+    pub const DEFAULT: Self = Self {
+        max_entries: MAX_WALK_ENTRIES,
+        max_path_bytes: MAX_WALK_PATH_BYTES,
+    };
+}
+
+struct WalkBudget {
+    limits: WalkLimits,
+    entries: usize,
+    path_bytes: usize,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ReadFileReq {
@@ -219,6 +244,111 @@ pub async fn delete_file(
     (StatusCode::OK, Json(json!({ "ok": true, "deleted": deleted }))).into_response()
 }
 
+fn walk_dir_bounded(
+    root: &Path,
+    dir: &Path,
+    budget: &mut WalkBudget,
+    out: &mut BTreeMap<String, u64>,
+) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if should_skip_rel(&rel_str) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            walk_dir_bounded(root, &path, budget, out)?;
+        } else if meta.is_file() {
+            let next_entries = budget.entries.saturating_add(1);
+            if next_entries > budget.limits.max_entries {
+                return Err(format!(
+                    "workspace exceeds {} file entry limit at {rel_str}",
+                    budget.limits.max_entries
+                ));
+            }
+            let next_path_bytes = budget.path_bytes.saturating_add(rel_str.len());
+            if next_path_bytes > budget.limits.max_path_bytes {
+                return Err(format!(
+                    "workspace path metadata exceeds {} byte limit at {rel_str}",
+                    budget.limits.max_path_bytes
+                ));
+            }
+            budget.entries = next_entries;
+            budget.path_bytes = next_path_bytes;
+            out.insert(rel_str, meta.len());
+        }
+    }
+    Ok(())
+}
+
+pub fn collect_file_sizes_bounded(
+    root: &Path,
+    limits: WalkLimits,
+) -> Result<BTreeMap<String, u64>, String> {
+    let mut sizes = BTreeMap::new();
+    let mut budget = WalkBudget {
+        limits,
+        entries: 0,
+        path_bytes: 0,
+    };
+    walk_dir_bounded(root, root, &mut budget, &mut sizes)?;
+    Ok(sizes)
+}
+
+pub fn read_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+    rel: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let Ok(file) = fs::File::open(path) else {
+        return Ok(None);
+    };
+    let take_limit = (max_bytes as u64).saturating_add(1);
+    let mut buf = Vec::new();
+    if file.take(take_limit).read_to_end(&mut buf).is_err() {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "snapshot file {rel} exceeds {max_bytes} byte limit"
+        ));
+    }
+    Ok(Some(buf))
+}
+
+pub fn collect_snapshot_bounded(
+    root: &Path,
+    limits: WalkLimits,
+    max_file_bytes: usize,
+    max_total_bytes: usize,
+) -> Result<BTreeMap<String, String>, String> {
+    let entries = collect_file_sizes_bounded(root, limits)?;
+    let mut files = BTreeMap::new();
+    let mut total_bytes: usize = 0;
+    for (rel, _) in entries {
+        let remaining = max_total_bytes.saturating_sub(total_bytes);
+        let allowance = max_file_bytes.min(remaining);
+        let Some(bytes) = read_file_bounded(&root.join(&rel), allowance, &rel)? else {
+            continue;
+        };
+        let Ok(content) = String::from_utf8(bytes) else {
+            continue;
+        };
+        total_bytes = total_bytes.saturating_add(content.len());
+        files.insert(rel, content);
+    }
+    Ok(files)
+}
+
 pub async fn list_files(State(state): State<AppState>, Json(req): Json<ListFilesReq>) -> Response {
     if !state.is_hydrated().await {
         return uninitialized_resp();
@@ -231,26 +361,29 @@ pub async fn list_files(State(state): State<AppState>, Json(req): Json<ListFiles
     (StatusCode::OK, Json(json!({ "ok": true, "files": files }))).into_response()
 }
 
+pub async fn file_sizes(State(state): State<AppState>) -> Response {
+    if !state.is_hydrated().await {
+        return uninitialized_resp();
+    }
+    let _guard = state.workspace_lock.read().await;
+    match collect_file_sizes_bounded(&state.workspace_dir, WalkLimits::DEFAULT) {
+        Ok(sizes) => (StatusCode::OK, Json(json!({ "ok": true, "sizes": sizes }))).into_response(),
+        Err(message) => err_resp(StatusCode::PAYLOAD_TOO_LARGE, "sizes_too_large", message),
+    }
+}
+
 pub async fn snapshot_files(State(state): State<AppState>) -> Response {
     if !state.is_hydrated().await {
         return uninitialized_resp();
     }
     let _guard = state.workspace_lock.read().await;
-    let mut paths = Vec::new();
-    collect_files(&state.workspace_dir, &state.workspace_dir, "", &mut paths);
-    paths.sort();
-    let mut files = BTreeMap::new();
-    for rel in paths {
-        let path = state.workspace_dir.join(&rel);
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if meta.len() > MAX_SYNC_FILE_BYTES {
-            continue;
-        }
-        if let Ok(content) = fs::read_to_string(&path) {
-            files.insert(rel, content);
-        }
+    match collect_snapshot_bounded(
+        &state.workspace_dir,
+        WalkLimits::DEFAULT,
+        MAX_SNAPSHOT_FILE_BYTES as usize,
+        MAX_SNAPSHOT_TOTAL_BYTES,
+    ) {
+        Ok(files) => (StatusCode::OK, Json(json!({ "ok": true, "files": files }))).into_response(),
+        Err(message) => err_resp(StatusCode::PAYLOAD_TOO_LARGE, "snapshot_too_large", message),
     }
-    (StatusCode::OK, Json(json!({ "ok": true, "files": files }))).into_response()
 }
