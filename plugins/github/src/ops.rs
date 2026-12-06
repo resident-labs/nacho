@@ -70,7 +70,7 @@ pub(crate) struct ListPrsArgs {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct ReadPrArgs {
+pub(crate) struct RepoNumberArgs {
     pub owner: String,
     pub repo: String,
     pub number: u64,
@@ -266,7 +266,7 @@ pub(crate) async fn list_prs<H: Host>(host: &H, args: ListPrsArgs) -> Result<Val
     Ok(json!({ "pull_requests": items }))
 }
 
-pub(crate) async fn read_pr<H: Host>(host: &H, args: ReadPrArgs) -> Result<Value, HostError> {
+pub(crate) async fn read_pr<H: Host>(host: &H, args: RepoNumberArgs) -> Result<Value, HostError> {
     let cfg = client::require_config(host).await?;
     let path = format!("/repos/{}/{}/pulls/{}", args.owner, args.repo, args.number);
     let pr = client::request_json(host, &cfg, "GET", &path, None).await?;
@@ -342,6 +342,65 @@ pub(crate) async fn list_issues<H: Host>(
         })
         .unwrap_or_default();
     Ok(json!({ "issues": items }))
+}
+
+pub(crate) async fn read_issue<H: Host>(
+    host: &H,
+    args: RepoNumberArgs,
+) -> Result<Value, HostError> {
+    validate_repo_segment("owner", &args.owner)?;
+    validate_repo_segment("repo", &args.repo)?;
+    if args.number == 0 {
+        return Err(HostError::new("invalid_argument", "number must be >= 1"));
+    }
+    let cfg = client::require_config(host).await?;
+    let path = format!(
+        "/repos/{}/{}/issues/{}",
+        percent_encode_segment(&args.owner),
+        percent_encode_segment(&args.repo),
+        args.number,
+    );
+    let issue = client::request_json(host, &cfg, "GET", &path, None).await?;
+    if issue.get("pull_request").is_some() {
+        return Err(HostError::new(
+            "not_an_issue",
+            "number refers to a pull request; use read_pr / github_read_pr instead",
+        ));
+    }
+    let mut summary = issue_summary(&issue);
+    summary["body"] = issue["body"].clone();
+    Ok(summary)
+}
+
+fn validate_repo_segment(label: &str, raw: &str) -> Result<(), HostError> {
+    let invalid = raw.is_empty()
+        || raw == "."
+        || raw == ".."
+        || raw.chars().any(|ch| {
+            ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '\\' | '?' | '#')
+        });
+    if invalid {
+        return Err(HostError::new(
+            "invalid_argument",
+            format!("invalid {label} `{raw}`"),
+        ));
+    }
+    Ok(())
+}
+
+fn percent_encode_segment(segment: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
 }
 
 pub(crate) async fn comment_issue<H: Host>(
