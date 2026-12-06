@@ -539,18 +539,20 @@ fn cancel_turn_on_disabled_denied_owner_fails_without_falling_back_to_local() {
             .await
             .unwrap();
 
-        let err = kernel
-            .call_service(
-                services::RUNTIMES,
-                "cancel_turn",
-                Payload::json(&CancelTurnReq {
-                    session_id: "s-old".to_owned(),
-                })
-                .unwrap(),
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(err, KernelError::Plugin { ref code, .. } if code == "runtime_unavailable"));
+        for (method, body) in [
+            ("cancel_turn", json!({ "session_id": "s-old" })),
+            ("turn_status", json!({ "session_id": "s-old" })),
+            ("steer", json!({ "session_id": "s-old", "content": "nudge" })),
+        ] {
+            let err = kernel
+                .call_service(services::RUNTIMES, method, Payload::json(&body).unwrap())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, KernelError::Plugin { ref code, .. } if code == "runtime_unavailable"),
+                "expected runtime_unavailable for {method}, got {err:?}"
+            );
+        }
         assert!(local_calls.lock().unwrap().is_empty());
     });
 }

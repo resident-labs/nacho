@@ -172,13 +172,6 @@ async fn steer<H: Host>(host: &H, request: SteerReq) -> Result<Value, HostError>
 }
 
 async fn cancel_turn<H: Host>(host: &H, request: CancelTurnReq) -> Result<Value, HostError> {
-    if let Some(assigned) =
-        store::get::<_, String>(host, THREADS_NAMESPACE, &request.session_id).await?
-        && !host.runtime_allowed(&assigned)
-    {
-        let target = resolve_exact_active_target(host, &assigned, "runtime_unavailable").await?;
-        return forward(host, &target.service, "cancel_turn", &request).await;
-    }
     forward_turn_call(host, &request.session_id, "cancel_turn", &request).await
 }
 
@@ -212,6 +205,13 @@ where
     H: Host,
     Req: Serialize,
 {
+    if let Some(assigned) =
+        store::get::<_, String>(host, THREADS_NAMESPACE, session_id).await?
+        && !host.runtime_allowed(&assigned)
+    {
+        let target = resolve_exact_active_target(host, &assigned, "runtime_unavailable").await?;
+        return forward(host, &target.service, method, request).await;
+    }
     let routed = match target_for_thread(host, session_id).await {
         Ok(target) => forward(host, &target.service, method, request).await,
         Err(error) => Err(error),
