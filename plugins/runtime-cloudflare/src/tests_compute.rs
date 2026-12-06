@@ -32,6 +32,7 @@ fn active_pin(session_id: &str, provider_id: &str) -> Value {
             tier: ComputeTier::Container,
             generation: Some("gen-1".to_owned()),
         },
+        retired_source: None,
     })
     .expect("pin json")
 }
@@ -181,7 +182,7 @@ fn capacity_fails_closed_when_unconfigured_and_do_authority_methods_require_conf
     ] {
         let err = dispatch(&host, method, json!({ "session_id": "s1" }))
             .expect_err("unconfigured DO authority method must fail closed");
-        assert_eq!(err.code, "unconfigured");
+        assert_eq!(err.code, "cloudflare_unconfigured");
     }
 }
 

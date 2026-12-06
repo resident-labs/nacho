@@ -11,7 +11,7 @@ use nacho_contracts::session::{
 };
 use nacho_contracts::workspace::{ReadFileReq, ReadFileRes};
 use nacho_host_local::{
-    LocalHttpPlugin, LocalWasmExecPlugin, SqliteStoragePlugin, WasmtimeLoader,
+    KernelControlPlugin, LocalHttpPlugin, LocalWasmExecPlugin, SqliteStoragePlugin, WasmtimeLoader,
 };
 use nacho_kernel::{Kernel, Payload, PluginState};
 
@@ -83,19 +83,19 @@ async fn boot_kernel_with_db(
     let kernel = Kernel::with_loader(loader);
 
     kernel
+        .load_bytes(&plugins.codemode, Payload::empty())
+        .await?;
+    kernel
         .load_bytes(&plugins.durable_loop, Payload::empty())
         .await?;
     kernel
         .load_bytes(&plugins.tools_core, Payload::empty())
         .await?;
     kernel
-        .load_bytes(&plugins.compute_local, Payload::empty())
-        .await?;
-    kernel
         .load_bytes(&plugins.compute_registry, Payload::empty())
         .await?;
     kernel
-        .load_bytes(&plugins.codemode, Payload::empty())
+        .load_bytes(&plugins.compute_local, Payload::empty())
         .await?;
     kernel.load_bytes(&plugins.llm, Payload::empty()).await?;
     kernel
@@ -105,15 +105,21 @@ async fn boot_kernel_with_db(
     let pre = kernel.status();
     assert!(pre.active_services.is_empty());
 
-    let storage = SqliteStoragePlugin::open(db_path)?;
     kernel
-        .register_plugin(Arc::new(storage), Payload::empty())
+        .register_plugin(
+            Arc::new(KernelControlPlugin::new(kernel.clone())),
+            Payload::empty(),
+        )
         .await?;
     kernel
         .register_plugin(Arc::new(LocalHttpPlugin::new()), Payload::empty())
         .await?;
     kernel
         .register_plugin(Arc::new(LocalWasmExecPlugin::new()), Payload::empty())
+        .await?;
+    let storage = SqliteStoragePlugin::open(db_path)?;
+    kernel
+        .register_plugin(Arc::new(storage), Payload::empty())
         .await?;
 
     let post = kernel.status();
