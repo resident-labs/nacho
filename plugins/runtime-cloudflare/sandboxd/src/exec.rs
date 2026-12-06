@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
+use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
-use futures_util::Stream;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -44,26 +45,40 @@ pub struct ExecRes {
     pub backend_used: String,
 }
 
-pub async fn exec_sync(State(state): State<AppState>, Json(req): Json<ExecReq>) -> Json<ExecRes> {
-    let res = run_command(&state, &req, None).await;
-    Json(res)
+fn busy_response() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({ "ok": false, "error": "container_busy" })),
+    )
+        .into_response()
 }
 
-pub async fn exec_stream(
-    State(state): State<AppState>,
-    Json(req): Json<ExecReq>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+pub async fn exec_sync(State(state): State<AppState>, Json(req): Json<ExecReq>) -> Response {
+    let Some(_writer_guard) = state.try_enter_writer() else {
+        return busy_response();
+    };
+    let res = run_command(&state, &req, None).await;
+    Json(res).into_response()
+}
+
+pub async fn exec_stream(State(state): State<AppState>, Json(req): Json<ExecReq>) -> Response {
+    let Some(writer_guard) = state.try_enter_writer() else {
+        return busy_response();
+    };
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     tokio::spawn(async move {
+        let _guard = writer_guard;
         let res = run_command(&state, &req, Some(tx.clone())).await;
         let frame = json!({ "type": "done", "result": res });
         let _ = tx.send(Ok(Event::default().data(frame.to_string()))).await;
     });
-    Sse::new(ReceiverStream::new(rx)).keep_alive(
-        KeepAlive::new()
-            .interval(Duration::from_secs(10))
-            .text("keepalive"),
-    )
+    Sse::new(ReceiverStream::new(rx))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(10))
+                .text("keepalive"),
+        )
+        .into_response()
 }
 
 fn build_shell_command(state: &AppState, req: &ExecReq) -> Command {
@@ -78,11 +93,25 @@ fn build_shell_command(state: &AppState, req: &ExecReq) -> Command {
         .env("TERM", "dumb")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
     for (k, v) in &req.env {
         cmd.env(k, v);
     }
     cmd
 }
+
+#[cfg(unix)]
+fn kill_process_group(pgid: i32) {
+    if pgid > 0 {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pgid: i32) {}
 
 async fn run_command(
     state: &AppState,
@@ -99,6 +128,7 @@ async fn run_command(
         Ok(child) => child,
         Err(err) => return failed_exec(format!("failed to spawn shell: {err}")),
     };
+    let pgid = child.id().and_then(|id| i32::try_from(id).ok());
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let out_task = tokio::spawn(pump_stream(stdout_pipe, "stdout", sse.clone()));
@@ -108,6 +138,9 @@ async fn run_command(
         Ok(Ok(exit)) => interpret_exit(exit),
         Ok(Err(err)) => (1, false, Some(format!("process wait failed: {err}"))),
         Err(_) => {
+            if let Some(id) = pgid {
+                kill_process_group(id);
+            }
             let _ = child.kill().await;
             (124, true, None)
         }

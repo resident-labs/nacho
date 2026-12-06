@@ -130,14 +130,9 @@ async fn handle_clear(
     req: ComputeSessionReq,
 ) -> Result<Payload, KernelError> {
     if container_cf::has_container_binding(env) {
-        let info = container_cf::status_info(env, &req.session_id)
+        container_cf::clear(env, &req.session_id)
             .await
-            .map_err(|err| KernelError::plugin("clear_failed", err))?;
-        if compute_ops::should_reset_container(info.status.state) {
-            container_cf::reset(env, &req.session_id)
-                .await
-                .map_err(|err| KernelError::plugin("clear_failed", err))?;
-        }
+            .map_err(|err| KernelError::plugin(&err.code, err.message))?;
     }
     compute_ops::clear_session_vfs(ctx, &req.session_id).await?;
     Payload::json(&Value::Null)
@@ -269,7 +264,7 @@ async fn dispatch(
             let req: ComputeSessionReq = input.parse_json()?;
             let status = container_cf::sleep(&plugin.env, &req.session_id)
                 .await
-                .map_err(|err| KernelError::plugin("sleep_failed", err))?;
+                .map_err(|err| KernelError::plugin(&err.code, err.message))?;
             Payload::json(&status)
         }
         "clear" => handle_clear(&plugin.env, &ctx, input.parse_json()?).await,

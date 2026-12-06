@@ -1,0 +1,995 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import {
+  MAX_INACTIVITY_TIMEOUT_MS,
+  MAX_SLEEP_RETRIES,
+  PLATFORM_GRACE_MS,
+  SLEEP_AFTER_MS,
+  createSandboxContainer,
+  sha256Hex,
+} from "./sandbox_container.mjs";
+import { MAX_WORKSPACE_META_BYTES } from "./sandbox_storage.mjs";
+
+class FakeDurableObject {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+}
+
+const SandboxContainer = createSandboxContainer(FakeDurableObject);
+
+function createSqlStorage() {
+  const db = new DatabaseSync(":memory:");
+  let failNextWrite = false;
+  return {
+    db,
+    setFailNextWrite(val) {
+      failNextWrite = val;
+    },
+    exec(query, ...bindings) {
+      if (failNextWrite && /INSERT|UPDATE|DELETE/i.test(query)) {
+        failNextWrite = false;
+        throw new Error("simulated_sqlite_commit_failure");
+      }
+      const stmt = db.prepare(query);
+      if (/^\s*SELECT/i.test(query)) {
+        const rows = stmt.all(...bindings);
+        return { toArray: () => rows };
+      }
+      stmt.run(...bindings);
+      return { toArray: () => [] };
+    },
+  };
+}
+
+function bytesStream(uint8) {
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue(uint8);
+      controller.close();
+    },
+  });
+}
+
+async function readAllBytes(readable) {
+  const reader = readable.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const u8 = value instanceof Uint8Array ? value : new Uint8Array(value);
+    chunks.push(u8);
+    total += u8.byteLength;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+function createFakeR2() {
+  const objects = new Map();
+  return {
+    objects,
+    failPut: false,
+    failDelete: false,
+    onPut: null,
+    onDelete: null,
+    async put(key, body) {
+      if (this.onPut) await this.onPut(key);
+      if (this.failPut) throw new Error("r2_put_failed");
+      const bytes = body instanceof Uint8Array ? body : await readAllBytes(body);
+      objects.set(key, bytes);
+    },
+    async get(key) {
+      const bytes = objects.get(key);
+      if (!bytes) return null;
+      return {
+        size: bytes.byteLength,
+        body: bytesStream(bytes),
+        async arrayBuffer() {
+          return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        },
+      };
+    },
+    async head(key) {
+      const bytes = objects.get(key);
+      return bytes ? { size: bytes.byteLength } : null;
+    },
+    async delete(key) {
+      if (this.onDelete) await this.onDelete(key);
+      if (this.failDelete) throw new Error("r2_delete_failed");
+      objects.delete(key);
+    },
+  };
+}
+
+function createFakeContainer() {
+  let bootSeq = 0;
+  let wsSeq = 0;
+  const state = {
+    running: false,
+    generation: null,
+    workspaceId: null,
+    hydrated: false,
+    onExecWs: null,
+    workspacePayload: new TextEncoder().encode("initial-empty"),
+    workspaceMeta: { version: 1, hydrated: true, baseline_hashes: {} },
+    metaExportOverride: null,
+    workspaceEmpty: false,
+    exportStatus: 200,
+    freezeLeaseMs: 60_000,
+    healthStatus: 200,
+    resetStatus: 200,
+    failDestroy: false,
+    startCount: 0,
+    destroyCount: 0,
+    importCount: 0,
+    metaImportCount: 0,
+    emptyImportCount: 0,
+    hydrateCount: 0,
+    syncCalls: [],
+    abortExportCount: 0,
+    resetCount: 0,
+    lastExpectedGeneration: null,
+    execCalls: [],
+    onExport: null,
+    onExec: null,
+    lastTimeoutMs: null,
+  };
+
+  const container = {
+    state,
+    get running() {
+      return state.running;
+    },
+    async start() {
+      state.startCount += 1;
+      bootSeq += 1;
+      state.running = true;
+      state.generation = `boot-gen-${bootSeq}`;
+      state.workspaceId = null;
+      state.hydrated = false;
+    },
+    async destroy() {
+      if (state.failDestroy) {
+        throw new Error("destroy_failed");
+      }
+      state.destroyCount += 1;
+      state.running = false;
+      state.generation = null;
+      state.workspaceId = null;
+      state.hydrated = false;
+    },
+    async setInactivityTimeout(ms) {
+      state.lastTimeoutMs = ms;
+    },
+    getTcpPort() {
+      return {
+        async fetch(req) {
+          const url = new URL(req.url);
+          if (url.pathname === "/health") {
+            if (state.healthStatus !== 200) {
+              return Response.json({ ok: false }, { status: state.healthStatus });
+            }
+            return Response.json({
+              ok: true,
+              generation: state.generation,
+              workspace_id: state.workspaceId,
+              hydrated: state.hydrated,
+            });
+          }
+          if (url.pathname === "/hydrate") {
+            state.hydrateCount += 1;
+            wsSeq += 1;
+            state.hydrated = true;
+            state.workspaceId = `ws-${wsSeq}`;
+            return Response.json({ ok: true, hydrated: true, workspace_id: state.workspaceId });
+          }
+          if (url.pathname === "/files/export") {
+            return Response.json({
+              bytes_base64: "b2s=",
+              size_bytes: 2,
+              generation: state.generation,
+              workspace_id: state.workspaceId,
+            });
+          }
+          if (url.pathname === "/exec/ws") {
+            if (state.onExecWs) {
+              return state.onExecWs(req, state);
+            }
+            return Response.json({ error: "not_configured" }, { status: 500 });
+          }
+          if (url.pathname === "/sync") {
+            state.syncCalls.push(JSON.parse(await req.text()));
+            return Response.json({ ok: true, hydrated: state.hydrated });
+          }
+          if (url.pathname === "/reset") {
+            state.resetCount += 1;
+            if (state.resetStatus >= 400) {
+              return Response.json({ ok: false, error: "reset_failed" }, { status: state.resetStatus });
+            }
+            state.hydrated = false;
+            state.workspacePayload = new Uint8Array(0);
+            state.workspaceEmpty = true;
+            return Response.json({ ok: true, hydrated: false });
+          }
+          if (url.pathname === "/storage/export/abort") {
+            state.abortExportCount += 1;
+            return Response.json({ ok: true });
+          }
+          if (url.pathname === "/storage/meta") {
+            if (req.method === "GET") {
+              if (state.metaExportOverride) {
+                return state.metaExportOverride();
+              }
+              const raw = JSON.stringify(state.workspaceMeta);
+              const bytes = new TextEncoder().encode(raw);
+              return new Response(bytes, {
+                status: 200,
+                headers: {
+                  "content-type": "application/json",
+                  "content-length": String(bytes.byteLength),
+                  "x-archive-sha256": sha256Hex(raw),
+                },
+              });
+            }
+            state.metaImportCount += 1;
+            state.workspaceMeta = JSON.parse(await req.text());
+            state.hydrated = Boolean(state.workspaceMeta.hydrated);
+            return Response.json({ ok: true, hydrated: state.hydrated });
+          }
+          if (url.pathname === "/storage/export") {
+            const scope = url.searchParams.get("scope");
+            if (scope !== "workspace") {
+              return new Response(null, { status: 204 });
+            }
+            state.lastExpectedGeneration = url.searchParams.get("expected_generation");
+            if (state.onExport) await state.onExport();
+            if (state.exportStatus !== 200) {
+              return Response.json({ ok: false, error: "export_error" }, { status: state.exportStatus });
+            }
+            const leaseHeaders = state.freezeLeaseMs !== null
+              ? { "x-freeze-lease-ms": String(state.freezeLeaseMs) }
+              : {};
+            if (state.workspaceEmpty) {
+              return new Response(null, {
+                status: 204,
+                headers: leaseHeaders,
+              });
+            }
+            const bytes = state.workspacePayload;
+            const sha = sha256Hex(new TextDecoder().decode(bytes));
+            return new Response(bytesStream(bytes), {
+              status: 200,
+              headers: {
+                "content-type": "application/zstd",
+                "content-length": String(bytes.byteLength),
+                "x-archive-sha256": sha,
+                ...leaseHeaders,
+              },
+            });
+          }
+          if (url.pathname === "/storage/import") {
+            const scope = url.searchParams.get("scope");
+            if (scope !== "workspace") {
+              return Response.json({ ok: true });
+            }
+            if (url.searchParams.get("empty") === "1") {
+              state.emptyImportCount += 1;
+              state.hydrated = true;
+              state.workspaceEmpty = true;
+              state.workspacePayload = new Uint8Array(0);
+              return Response.json({ ok: true, hydrated: true });
+            }
+            state.importCount += 1;
+            const bytes = await readAllBytes(req.body);
+            state.workspacePayload = bytes;
+            state.workspaceEmpty = false;
+            state.hydrated = true;
+            return Response.json({ ok: true, bytes: bytes.byteLength, hydrated: true });
+          }
+          if (url.pathname === "/exec") {
+            if (state.onExec) await state.onExec();
+            state.execCalls.push(await req.text());
+            return Response.json({ exit_code: 0, stdout: "ok", stderr: "" });
+          }
+          return Response.json({ ok: true });
+        },
+      };
+    },
+  };
+  return container;
+}
+
+function createHarness({ sql, kv, r2, container, envExtra } = {}) {
+  const sqlStorage = sql || createSqlStorage();
+  const kvMap = kv || new Map();
+  const bucket = r2 === undefined ? createFakeR2() : r2;
+  const fakeContainer = container || createFakeContainer();
+  let alarmAt = null;
+  let readyPromise = Promise.resolve();
+  const ctx = {
+    container: fakeContainer,
+    storage: {
+      sql: sqlStorage,
+      async get(k) {
+        return kvMap.get(k);
+      },
+      async put(k, v) {
+        kvMap.set(k, v);
+      },
+      async delete(k) {
+        kvMap.delete(k);
+      },
+      async setAlarm(ts) {
+        alarmAt = ts;
+      },
+      async deleteAlarm() {
+        alarmAt = null;
+      },
+    },
+    blockConcurrencyWhile(fn) {
+      readyPromise = Promise.resolve().then(fn);
+      return readyPromise;
+    },
+    waitUntil(p) {
+      return Promise.resolve(p);
+    },
+  };
+  const env = {
+    NACHO_STORAGE: bucket,
+    ...envExtra,
+  };
+  const doInstance = new SandboxContainer(ctx, env);
+  return {
+    doInstance,
+    sqlStorage,
+    kvMap,
+    bucket,
+    container: fakeContainer,
+    getAlarm: () => alarmAt,
+    waitReady: () => readyPromise,
+    async fireAlarm() {
+      alarmAt = null;
+      await doInstance.alarm();
+    },
+    restart() {
+      return createHarness({
+        sql: sqlStorage,
+        kv: kvMap,
+        r2: bucket,
+        container: fakeContainer,
+        envExtra,
+      });
+    },
+  };
+}
+
+function makeReq(path, { method = "GET", sessionId = "sess-1", body } = {}) {
+  const headers = { "x-nacho-session-id": sessionId };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  return new Request(`https://sandbox.internal${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+}
+
+test("sha256Hex uses node:crypto and separates colliding sanitized session IDs", async () => {
+  assert.equal(
+    sha256Hex(""),
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  );
+  assert.equal(
+    sha256Hex("abc"),
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+  );
+
+  const h1 = createHarness();
+  h1.container.state.workspacePayload = new TextEncoder().encode("session-slash");
+  await h1.doInstance.fetch(makeReq("/hydrate", { method: "POST", sessionId: "a/b", body: {} }));
+  const sleep1 = await h1.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", sessionId: "a/b", body: {} }));
+  assert.equal(sleep1.status, 200);
+
+  const h2 = createHarness();
+  h2.container.state.workspacePayload = new TextEncoder().encode("session-underscore");
+  await h2.doInstance.fetch(makeReq("/hydrate", { method: "POST", sessionId: "a_b", body: {} }));
+  const sleep2 = await h2.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", sessionId: "a_b", body: {} }));
+  assert.equal(sleep2.status, 200);
+
+  const key1 = [...h1.bucket.objects.keys()].find((k) => k.includes("/workspace-"));
+  const key2 = [...h2.bucket.objects.keys()].find((k) => k.includes("/workspace-"));
+  const meta1 = [...h1.bucket.objects.keys()].find((k) => k.includes("/meta-"));
+  assert.ok(key1.startsWith(`sessions/${sha256Hex("a/b")}/workspace-`));
+  assert.ok(meta1.startsWith(`sessions/${sha256Hex("a/b")}/meta-`));
+  assert.ok(key2.startsWith(`sessions/${sha256Hex("a_b")}/workspace-`));
+  assert.notEqual(key1.split("/")[1], key2.split("/")[1]);
+});
+
+test("manual and alarm sleep, authoritative /hydrate guard, coalesced wakes, and same-gen reconnect", async () => {
+  const h = createHarness();
+  h.container.state.workspacePayload = new TextEncoder().encode("saved-workspace-v1");
+  const hydrateResp = await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  assert.equal(hydrateResp.status, 200);
+  const firstGen = h.container.state.generation;
+
+  const sleepResp = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(sleepResp.status, 200);
+  assert.equal(h.container.state.lastExpectedGeneration, firstGen);
+  assert.equal(h.container.running, false);
+
+  const staleHydrate = await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  assert.equal(staleHydrate.status, 409);
+  assert.equal((await staleHydrate.json()).code, "already_restored");
+  assert.equal(h.container.state.hydrateCount, 1);
+
+  const syncResp = await h.doInstance.fetch(
+    makeReq("/sync", { method: "POST", body: { files: { "post.txt": "delta" }, deleted_files: ["old.txt"] } }),
+  );
+  assert.equal(syncResp.status, 200);
+  assert.equal(h.container.state.syncCalls.length, 1);
+  assert.equal(new TextDecoder().decode(h.container.state.workspacePayload), "saved-workspace-v1");
+
+  await h.doInstance.alarm();
+  assert.equal(h.container.running, false);
+
+  const [r1, r2] = await Promise.all([
+    h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo 1" } })),
+    h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo 2" } })),
+  ]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  const restarted = h.restart();
+  const importsBeforeReconnect = restarted.container.state.importCount;
+  const r3 = await restarted.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo 3" } }));
+  assert.equal(r3.status, 200);
+  assert.equal(restarted.container.state.importCount, importsBeforeReconnect);
+});
+
+test("sleep as first event after interrupted restore, boot mismatch, health failure, and destroy failure", async () => {
+  const h = createHarness();
+  h.container.state.workspacePayload = new TextEncoder().encode("good-snap");
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  const goodKey = [...h.bucket.objects.keys()].find((k) => k.includes("/workspace-"));
+
+  await h.container.start();
+  h.container.state.workspacePayload = new TextEncoder().encode("partial-corrupt");
+  h.sqlStorage.exec("UPDATE workspace_lifecycle SET restore_pending = 1 WHERE id = 1");
+
+  const statusWhilePending = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+  assert.equal(statusWhilePending.state, "sleeping");
+
+  const sleepInterrupted = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(sleepInterrupted.status, 409);
+  assert.equal((await sleepInterrupted.json()).code, "restore_interrupted");
+  assert.equal(h.container.running, false);
+  assert.ok(h.bucket.objects.has(goodKey));
+  assert.equal(new TextDecoder().decode(h.bucket.objects.get(goodKey)), "good-snap");
+
+  await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo wake" } }));
+
+  h.container.state.generation = "boot-gen-mismatched";
+  const mismatchedStatus = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+  assert.equal(mismatchedStatus.state, "sleeping");
+  const sleepMismatch = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(sleepMismatch.status, 503);
+  assert.equal((await sleepMismatch.json()).code, "workspace_lost_unexpectedly");
+  assert.ok(h.bucket.objects.has(goodKey));
+
+  const hHealth = createHarness();
+  await hHealth.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  hHealth.container.state.healthStatus = 500;
+  const sleepUnhealthy = await hHealth.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(sleepUnhealthy.status, 503);
+  assert.equal((await sleepUnhealthy.json()).code, "workspace_health_check_failed");
+
+  const hDestroy = createHarness();
+  await hDestroy.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  hDestroy.container.state.failDestroy = true;
+  const sleepDestroyFail = await hDestroy.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(sleepDestroyFail.status, 502);
+  assert.equal((await sleepDestroyFail.json()).code, "container_destroy_failed");
+
+  const hRestoreDestroy = createHarness();
+  await hRestoreDestroy.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  await hRestoreDestroy.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  const keyToCorrupt = [...hRestoreDestroy.bucket.objects.keys()].find((k) => k.includes("/workspace-"));
+  hRestoreDestroy.bucket.objects.set(keyToCorrupt, new TextEncoder().encode("bad-bytes"));
+  hRestoreDestroy.container.state.failDestroy = true;
+  const badRestore = await hRestoreDestroy.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo x" } }));
+  assert.equal(badRestore.status, 503);
+  const rowAfterFail = hRestoreDestroy.sqlStorage.exec("SELECT restore_pending FROM workspace_lifecycle WHERE id = 1").toArray()[0];
+  assert.equal(rowAfterFail.restore_pending, 1);
+});
+
+test("pre-upgrade rollout: status is read-only, container preserved, and unsupported export refuses sleep", async () => {
+  const legacyKv = new Map([["session_id", "legacy-sess"]]);
+  const container = createFakeContainer();
+  await container.start();
+  container.state.hydrated = true;
+  container.state.workspacePayload = new TextEncoder().encode("dirty-pre-upgrade-bytes");
+  const originalGen = container.state.generation;
+
+  const h = createHarness({ kv: legacyKv, container });
+  const statusResp = await h.doInstance.fetch(makeReq("/__sandbox/status", { sessionId: "legacy-sess" }));
+  assert.equal(statusResp.status, 200);
+  const statusJson = await statusResp.json();
+  assert.equal(statusJson.state, "awake");
+  assert.equal(statusJson.generation, originalGen);
+  assert.equal(container.state.destroyCount, 0);
+  const rowsAfterStatus = h.sqlStorage.exec("SELECT * FROM workspace_lifecycle").toArray();
+  assert.equal(rowsAfterStatus.length, 0);
+
+  container.state.exportStatus = 400;
+  const preUpgradeSleep = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", sessionId: "legacy-sess", body: {} }));
+  assert.equal(preUpgradeSleep.status, 503);
+  assert.equal((await preUpgradeSleep.json()).code, "sleep_unsupported");
+  assert.equal(container.running, true);
+  assert.equal(container.state.destroyCount, 0);
+  assert.equal(new TextDecoder().decode(container.state.workspacePayload), "dirty-pre-upgrade-bytes");
+});
+
+test("clear while sleeping deletes R2 without waking, and interrupted clear stays closed across restart", async () => {
+  const h = createHarness();
+  h.container.state.workspacePayload = new TextEncoder().encode("to-be-cleared");
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  const startsBeforeClear = h.container.state.startCount;
+
+  const clearResp = await h.doInstance.fetch(makeReq("/__sandbox/clear", { method: "POST", body: {} }));
+  assert.equal(clearResp.status, 200);
+  assert.equal(h.container.state.startCount, startsBeforeClear);
+  assert.equal(h.bucket.objects.size, 0);
+
+  h.container.state.workspacePayload = new TextEncoder().encode("live-session-data");
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo wake" } }));
+
+  h.bucket.failDelete = true;
+  const failedClear = await h.doInstance.fetch(makeReq("/__sandbox/clear", { method: "POST", body: {} }));
+  assert.equal(failedClear.status, 502);
+
+  const afterRestart = h.restart();
+  const blockedExec = await afterRestart.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo blocked" } }));
+  assert.equal(blockedExec.status, 409);
+  assert.equal((await blockedExec.json()).code, "clear_pending");
+
+  afterRestart.bucket.failDelete = false;
+  const retryClear = await afterRestart.doInstance.fetch(makeReq("/__sandbox/clear", { method: "POST", body: {} }));
+  assert.equal(retryClear.status, 200);
+  assert.equal(afterRestart.bucket.objects.size, 0);
+});
+
+test("consumed alarm retries transient health failures and constructor preserves exhausted 6h action window", async () => {
+  const h = createHarness();
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  assert.equal(h.container.state.lastTimeoutMs, SLEEP_AFTER_MS + PLATFORM_GRACE_MS);
+  assert.ok(h.getAlarm() !== null);
+
+  h.container.state.healthStatus = 503;
+  await h.fireAlarm();
+  assert.ok(h.getAlarm() !== null);
+  assert.ok(h.container.state.lastTimeoutMs > PLATFORM_GRACE_MS);
+
+  h.container.state.healthStatus = 200;
+  h.bucket.failPut = true;
+  for (let i = 2; i <= MAX_SLEEP_RETRIES; i += 1) {
+    await h.fireAlarm();
+    assert.ok(h.getAlarm() !== null);
+    assert.ok(h.container.state.lastTimeoutMs > PLATFORM_GRACE_MS);
+  }
+  assert.equal(h.container.state.abortExportCount, MAX_SLEEP_RETRIES - 1);
+
+  await h.fireAlarm();
+  assert.equal(h.getAlarm(), null);
+  assert.equal(h.container.state.lastTimeoutMs, MAX_INACTIVITY_TIMEOUT_MS);
+  const exhaustedStatus = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+  assert.ok(exhaustedStatus.sleep_error.includes("action_needed"));
+
+  const restarted = h.restart();
+  await restarted.waitReady();
+  assert.equal(restarted.container.state.lastTimeoutMs, MAX_INACTIVITY_TIMEOUT_MS);
+
+  restarted.bucket.failPut = false;
+  restarted.bucket.onPut = () => new Promise((resolve) => setTimeout(resolve, 40));
+  const slowSleep = await restarted.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(slowSleep.status, 200);
+  assert.equal(restarted.container.running, false);
+});
+
+test("admission control rejects manual sleep when busy and rejects writes during upload", async () => {
+  const h = createHarness();
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+
+  let releaseExec;
+  let execEnteredResolve;
+  const execEntered = new Promise((resolve) => {
+    execEnteredResolve = resolve;
+  });
+  h.container.state.onExec = () => {
+    execEnteredResolve();
+    return new Promise((resolve) => {
+      releaseExec = resolve;
+    });
+  };
+
+  const execPromise = h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "sleep 1" } }));
+  const busySleep = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(busySleep.status, 409);
+  assert.equal((await busySleep.json()).code, "container_busy");
+  await execEntered;
+  releaseExec();
+  await execPromise;
+
+  h.container.state.onExec = null;
+  let releaseExport;
+  let exportEnteredResolve;
+  const exportEntered = new Promise((resolve) => {
+    exportEnteredResolve = resolve;
+  });
+  h.container.state.onExport = () => {
+    exportEnteredResolve();
+    return new Promise((resolve) => {
+      releaseExport = resolve;
+    });
+  };
+  const sleepPromise = h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  const writeDuringSleep = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo nope" } }));
+  assert.equal(writeDuringSleep.status, 409);
+  assert.equal((await writeDuringSleep.json()).code, "container_busy");
+  await exportEntered;
+  releaseExport();
+  assert.equal((await sleepPromise).status, 200);
+});
+
+test("proven-empty 204 commit order, missing R2 binding, and corrupted/missing R2 restore", async () => {
+  const hNoR2 = createHarness({ r2: null });
+  await hNoR2.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  const noR2Sleep = await hNoR2.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(noR2Sleep.status, 503);
+  assert.equal((await noR2Sleep.json()).code, "sleep_unsupported");
+  assert.equal(hNoR2.container.running, true);
+
+  const h = createHarness();
+  h.container.state.workspacePayload = new TextEncoder().encode("snap-1");
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  assert.equal((await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }))).status, 200);
+  const firstKey = [...h.bucket.objects.keys()].find((k) => k.includes("/workspace-"));
+  const firstMetaKey = [...h.bucket.objects.keys()].find((k) => k.includes("/meta-"));
+
+  await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo wake" } }));
+  h.container.state.workspaceEmpty = true;
+  h.container.state.workspaceMeta = { version: 1, hydrated: true, baseline_hashes: { "deleted.txt": 123 } };
+  h.sqlStorage.setFailNextWrite(true);
+  await assert.rejects(() => h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} })));
+  assert.ok(h.bucket.objects.has(firstKey));
+  assert.ok(h.bucket.objects.has(firstMetaKey));
+
+  const emptySleep = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(emptySleep.status, 200);
+  assert.equal(h.bucket.objects.has(firstKey), false);
+  assert.equal(h.bucket.objects.has(firstMetaKey), false);
+  assert.equal(h.bucket.objects.size, 1);
+  const wakeEmpty = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo empty-ok" } }));
+  assert.equal(wakeEmpty.status, 200);
+  assert.equal(h.container.state.emptyImportCount, 1);
+  assert.equal(h.container.state.workspaceMeta.baseline_hashes["deleted.txt"], 123);
+
+  h.container.state.workspaceEmpty = false;
+  h.container.state.workspacePayload = new TextEncoder().encode("valid-archive");
+  assert.equal((await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }))).status, 200);
+  const validKey = [...h.bucket.objects.keys()].find((k) => k.includes("/workspace-"));
+  h.bucket.objects.set(validKey, new TextEncoder().encode("corrupted-bytes"));
+  const badShaWake = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo nope" } }));
+  assert.equal(badShaWake.status, 503);
+  assert.equal((await badShaWake.json()).code, "workspace_restore_failed");
+  assert.equal(h.container.running, false);
+
+  h.bucket.objects.delete(validKey);
+  const missingObjWake = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo nope" } }));
+  assert.equal(missingObjWake.status, 503);
+  assert.equal((await missingObjWake.json()).code, "workspace_restore_failed");
+  assert.equal(h.container.running, false);
+});
+
+test("pre-upgrade transient health failures stop after MAX_SLEEP_RETRIES and fail closed if container stops", async () => {
+  const legacyKv = new Map([["session_id", "legacy-unhealthy"]]);
+  const container = createFakeContainer();
+  await container.start();
+  container.state.hydrated = true;
+  container.state.healthStatus = 503;
+
+  const h = createHarness({ kv: legacyKv, container });
+  for (let i = 1; i <= MAX_SLEEP_RETRIES; i += 1) {
+    await h.fireAlarm();
+    assert.ok(h.getAlarm() !== null);
+  }
+  await h.fireAlarm();
+  assert.equal(h.getAlarm(), null);
+  assert.equal(container.state.lastTimeoutMs, MAX_INACTIVITY_TIMEOUT_MS);
+  assert.equal(h.sqlStorage.exec("SELECT * FROM workspace_lifecycle").toArray().length, 0);
+
+  const restarted = h.restart();
+  await restarted.waitReady();
+  assert.equal(restarted.container.state.lastTimeoutMs, MAX_INACTIVITY_TIMEOUT_MS);
+  const statusJson = await (await restarted.doInstance.fetch(makeReq("/__sandbox/status", { sessionId: "legacy-unhealthy" }))).json();
+  assert.ok(statusJson.sleep_error.includes("action_needed"));
+
+  container.state.running = false;
+  container.state.generation = null;
+  const startsBeforeLost = container.state.startCount;
+  const lostStatus = await (await restarted.doInstance.fetch(makeReq("/__sandbox/status", { sessionId: "legacy-unhealthy" }))).json();
+  assert.equal(lostStatus.state, "sleeping");
+  assert.ok(lostStatus.detail.includes("workspace_lost_unexpectedly"));
+  const lostExec = await restarted.doInstance.fetch(makeReq("/exec", { method: "POST", sessionId: "legacy-unhealthy", body: { command: "echo nope" } }));
+  assert.equal(lostExec.status, 503);
+  assert.equal((await lostExec.json()).code, "workspace_lost_unexpectedly");
+  assert.equal(container.state.startCount, startsBeforeLost);
+  const lostSleep = await restarted.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", sessionId: "legacy-unhealthy", body: {} }));
+  assert.equal(lostSleep.status, 503);
+  assert.equal((await lostSleep.json()).code, "workspace_lost_unexpectedly");
+
+  const cleared = await restarted.doInstance.fetch(makeReq("/__sandbox/clear", { method: "POST", sessionId: "legacy-unhealthy", body: {} }));
+  assert.equal(cleared.status, 200);
+  container.state.healthStatus = 200;
+  const freshAfterClear = await restarted.doInstance.fetch(makeReq("/hydrate", { method: "POST", sessionId: "legacy-unhealthy", body: {} }));
+  assert.equal(freshAfterClear.status, 200);
+});
+
+test("sidecar size cap enforced before buffering, missing/corrupt meta fails restore, and missing lease refused", async () => {
+  const h = createHarness();
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+
+  h.container.state.freezeLeaseMs = null;
+  const missingLease = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(missingLease.status, 502);
+  assert.equal(h.container.running, true);
+  h.container.state.freezeLeaseMs = 60_000;
+
+  let bodyReadAfterOverLimit = false;
+  h.container.state.metaExportOverride = () => new Response(
+    new ReadableStream(
+      {
+        pull() {
+          bodyReadAfterOverLimit = true;
+        },
+      },
+      new CountQueuingStrategy({ highWaterMark: 0 }),
+    ),
+    {
+      status: 200,
+      headers: {
+        "content-type": "application/json",
+        "content-length": String(MAX_WORKSPACE_META_BYTES + 1),
+        "x-archive-sha256": sha256Hex("x"),
+      },
+    },
+  );
+  const overExport = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(overExport.status, 413);
+  assert.equal((await overExport.json()).code, "workspace_too_large");
+  assert.equal(bodyReadAfterOverLimit, false);
+  h.container.state.metaExportOverride = null;
+
+  assert.equal((await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }))).status, 200);
+  const metaKey = [...h.bucket.objects.keys()].find((k) => k.includes("/meta-"));
+  const origMetaBytes = h.bucket.objects.get(metaKey);
+
+  const origGet = h.bucket.get.bind(h.bucket);
+  let r2BodyConsumed = false;
+  h.bucket.get = async (key) => {
+    if (key === metaKey) {
+      return {
+        size: MAX_WORKSPACE_META_BYTES + 1,
+        body: new ReadableStream(
+          {
+            pull() {
+              r2BodyConsumed = true;
+            },
+          },
+          new CountQueuingStrategy({ highWaterMark: 0 }),
+        ),
+        async arrayBuffer() {
+          r2BodyConsumed = true;
+          return new ArrayBuffer(0);
+        },
+      };
+    }
+    return origGet(key);
+  };
+  const overRestore = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo nope" } }));
+  assert.equal(overRestore.status, 503);
+  assert.equal((await overRestore.json()).code, "workspace_restore_failed");
+  assert.equal(r2BodyConsumed, false);
+  assert.equal(h.container.running, false);
+  h.bucket.get = origGet;
+
+  h.bucket.objects.set(metaKey, new TextEncoder().encode("corrupt-meta"));
+  const corruptMetaWake = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo nope" } }));
+  assert.equal(corruptMetaWake.status, 503);
+  assert.equal((await corruptMetaWake.json()).code, "workspace_restore_failed");
+  assert.equal(h.container.running, false);
+
+  h.bucket.objects.delete(metaKey);
+  const missingMetaWake = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo nope" } }));
+  assert.equal(missingMetaWake.status, 503);
+  assert.equal((await missingMetaWake.json()).code, "workspace_restore_failed");
+  assert.equal(h.container.running, false);
+
+  h.bucket.objects.set(metaKey, origMetaBytes);
+  const okWake = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo ok" } }));
+  assert.equal(okWake.status, 200);
+});
+
+test("slow upload crossing freeze lease expiry aborts stale save before manifest commit", async () => {
+  const h = createHarness();
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  h.container.state.freezeLeaseMs = 50;
+  h.bucket.onPut = () => new Promise((resolve) => setTimeout(resolve, 75));
+
+  const expiredSleep = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(expiredSleep.status, 503);
+  assert.equal((await expiredSleep.json()).code, "sleep_lease_expired");
+  assert.equal(h.container.running, true);
+  assert.equal(h.bucket.objects.size, 0);
+  assert.equal(h.container.state.abortExportCount, 1);
+  const row = h.sqlStorage.exec("SELECT snapshot_kind, last_admitted_generation FROM workspace_lifecycle WHERE id = 1").toArray()[0];
+  assert.equal(row.snapshot_kind, "absent");
+  assert.ok(row.last_admitted_generation);
+});
+
+function createMockWebSocket() {
+  const listeners = new Map();
+  return {
+    accepted: false,
+    closed: false,
+    accept() { this.accepted = true; },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    send() {},
+    close(code = 1000, reason = "") {
+      if (this.closed) return;
+      this.closed = true;
+      for (const fn of listeners.get("close") || []) fn({ code, reason });
+    },
+    emitClose(code = 1000, reason = "done") {
+      this.close(code, reason);
+    },
+  };
+}
+
+test("handleExecWs and handleFileExport enforce admission, inFlight, and lifecycle state", async () => {
+  const h = createHarness();
+  const makeExportReq = (gen, wsId) => new Request("https://sandbox.internal/__sandbox/files/export", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-nacho-session-id": "sess-1",
+      "x-nacho-expected-generation": gen,
+      "x-nacho-expected-workspace-id": wsId,
+    },
+    body: JSON.stringify({ path: "a.txt", max_bytes: 1024, expected_generation: gen, expected_workspace_id: wsId }),
+  });
+  const makeWsReq = (gen) => new Request("https://sandbox.internal/exec/ws", {
+    method: "GET",
+    headers: {
+      upgrade: "websocket",
+      "x-nacho-session-id": "sess-1",
+      "x-nacho-expected-generation": gen,
+    },
+  });
+
+  const sleepingExport = await h.doInstance.fetch(makeExportReq("boot-gen-1", "ws-1"));
+  assert.equal(sleepingExport.status, 409);
+  assert.equal((await sleepingExport.json()).error, "sandbox_unavailable");
+  const sleepingWs = await h.doInstance.fetch(makeWsReq("boot-gen-1"));
+  assert.equal(sleepingWs.status, 409);
+  assert.equal((await sleepingWs.json()).error, "sandbox_unavailable");
+  assert.equal(h.container.state.startCount, 0);
+
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  const status = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+  assert.equal(status.generation, "boot-gen-1");
+  assert.equal(status.workspace_id, "ws-1");
+
+  const okExport = await h.doInstance.fetch(makeExportReq("boot-gen-1", "ws-1"));
+  assert.equal(okExport.status, 200);
+
+  const origWebSocketPair = globalThis.WebSocketPair;
+  const origResponse = globalThis.Response;
+  let containerWs = null;
+  globalThis.WebSocketPair = class {
+    constructor() {
+      this[0] = createMockWebSocket();
+      this[1] = createMockWebSocket();
+    }
+  };
+  globalThis.Response = class extends origResponse {
+    constructor(body, init) {
+      if (init && init.status === 101) {
+        super(null, { status: 200, headers: init.headers });
+        this.statusCode101 = 101;
+        this.webSocket = init.webSocket;
+      } else {
+        super(body, init);
+      }
+    }
+  };
+  try {
+    h.container.state.onExecWs = (_req, st) => {
+      containerWs = createMockWebSocket();
+      return {
+        status: 101,
+        webSocket: containerWs,
+        headers: new Headers({ "x-nacho-sandbox-generation": st.generation }),
+      };
+    };
+    const wsResp = await h.doInstance.fetch(makeWsReq("boot-gen-1"));
+    assert.equal(wsResp.statusCode101, 101);
+    assert.equal(h.doInstance.inFlight, 1);
+
+    const busySleep = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+    assert.equal(busySleep.status, 409);
+    assert.equal((await busySleep.json()).code, "container_busy");
+
+    containerWs.emitClose(1000, "finished");
+    assert.equal(h.doInstance.inFlight, 0);
+  } finally {
+    globalThis.WebSocketPair = origWebSocketPair;
+    globalThis.Response = origResponse;
+  }
+
+  let releaseExport;
+  let exportEntered;
+  const enteredPromise = new Promise((resolve) => { exportEntered = resolve; });
+  h.container.state.onExport = () => {
+    exportEntered();
+    return new Promise((resolve) => { releaseExport = resolve; });
+  };
+  const sleepPromise = h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  await enteredPromise;
+  const wsDuringSleep = await h.doInstance.fetch(makeWsReq("boot-gen-1"));
+  assert.equal(wsDuringSleep.status, 409);
+  assert.equal((await wsDuringSleep.json()).error, "container_busy");
+  const exportDuringSleep = await h.doInstance.fetch(makeExportReq("boot-gen-1", "ws-1"));
+  assert.equal(exportDuringSleep.status, 409);
+  assert.equal((await exportDuringSleep.json()).error, "container_busy");
+  releaseExport();
+  assert.equal((await sleepPromise).status, 200);
+  h.container.state.onExport = null;
+
+  h.sqlStorage.exec("UPDATE workspace_lifecycle SET clear_pending = 1 WHERE id = 1");
+  const clearExport = await h.doInstance.fetch(makeExportReq("boot-gen-1", "ws-1"));
+  assert.equal(clearExport.status, 409);
+  assert.equal((await clearExport.json()).error, "clear_pending");
+  const clearWs = await h.doInstance.fetch(makeWsReq("boot-gen-1"));
+  assert.equal(clearWs.status, 409);
+  assert.equal((await clearWs.json()).error, "clear_pending");
+
+  h.sqlStorage.exec("UPDATE workspace_lifecycle SET clear_pending = 0, restore_pending = 1 WHERE id = 1");
+  const restoreExport = await h.doInstance.fetch(makeExportReq("boot-gen-1", "ws-1"));
+  assert.equal(restoreExport.status, 409);
+  assert.equal((await restoreExport.json()).error, "restore_pending");
+  const restoreWs = await h.doInstance.fetch(makeWsReq("boot-gen-1"));
+  assert.equal(restoreWs.status, 409);
+  assert.equal((await restoreWs.json()).error, "restore_pending");
+
+  h.sqlStorage.exec("UPDATE workspace_lifecycle SET restore_pending = 0, last_admitted_generation = 'boot-gen-1' WHERE id = 1");
+  const lostExport = await h.doInstance.fetch(makeExportReq("boot-gen-1", "ws-1"));
+  assert.equal(lostExport.status, 503);
+  assert.equal((await lostExport.json()).error, "workspace_lost_unexpectedly");
+  const lostWs = await h.doInstance.fetch(makeWsReq("boot-gen-1"));
+  assert.equal(lostWs.status, 503);
+  assert.equal((await lostWs.json()).error, "workspace_lost_unexpectedly");
+});

@@ -17,7 +17,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
-use crate::state::AppState;
+use crate::state::{AppState, WriterGuard};
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -181,11 +181,21 @@ pub async fn exec_ws(
         )
             .into_response();
     }
+    let Some(writer_guard) = state.try_enter_writer() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "container_busy",
+                "message": "Sandbox container is busy or frozen for sleep",
+            })),
+        )
+            .into_response();
+    };
     let gen_header = HeaderValue::from_str(&state.generation).ok();
     let mut resp = ws
         .max_frame_size(MAX_WS_FRAME_BYTES)
         .max_message_size(MAX_WS_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_ws_connection(socket, state));
+        .on_upgrade(move |socket| handle_ws_connection(socket, state, writer_guard));
     if let Some(val) = gen_header {
         resp.headers_mut().insert("x-nacho-sandbox-generation", val);
     }
@@ -366,7 +376,7 @@ pub(crate) async fn run_ws_writer<S, E>(
     .await;
 }
 
-async fn handle_ws_connection(socket: WebSocket, state: AppState) {
+async fn handle_ws_connection(socket: WebSocket, state: AppState, _writer_guard: WriterGuard) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let Some(start) = read_start_frame(&mut ws_rx).await else {
         let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.close()).await;

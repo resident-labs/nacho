@@ -3,9 +3,38 @@ use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use nacho_contracts::workspace::{DeleteFileReq, SnapshotReq, SnapshotRes};
 use nacho_kernel::{Context, KernelError, Payload};
+use serde_json::Value;
 
-pub fn should_reset_container(state: ComputeState) -> bool {
-    matches!(state, ComputeState::Awake | ComputeState::Waking)
+pub fn should_full_hydrate(state: ComputeState, hydrated: bool, snapshot_kind: &str) -> bool {
+    if matches!(snapshot_kind, "present" | "empty") {
+        return false;
+    }
+    !(state == ComputeState::Awake && hydrated)
+}
+
+pub fn parse_do_error(status: u16, body: &str, default_code: &str) -> (u16, String, String) {
+    if let Ok(parsed) = serde_json::from_str::<Value>(body) {
+        let code = parsed
+            .get("code")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(default_code)
+            .to_owned();
+        let message = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(body)
+            .to_owned();
+        return (status, code, message);
+    }
+    let trimmed = body.trim();
+    let msg = if trimmed.is_empty() {
+        format!("container request failed ({status})")
+    } else {
+        trimmed.to_owned()
+    };
+    (status, default_code.to_owned(), msg)
 }
 
 pub async fn invoke_tool(
@@ -186,13 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn clear_session_vfs_fails_closed_on_delete_error_and_skips_sleeping_reset() {
-        assert!(!should_reset_container(ComputeState::Sleeping));
-        assert!(!should_reset_container(ComputeState::IsolateOnly));
-        assert!(!should_reset_container(ComputeState::None));
-        assert!(should_reset_container(ComputeState::Awake));
-        assert!(should_reset_container(ComputeState::Waking));
-
+    fn clear_session_vfs_fails_closed_on_delete_error() {
         let (ws, ctx) = boot_test_ctx();
         ws.files
             .lock()
@@ -201,5 +224,40 @@ mod tests {
         *ws.fail_delete.lock().unwrap() = true;
         let err = run(clear_session_vfs(&ctx, "s1")).unwrap_err();
         assert!(matches!(err, KernelError::Plugin { ref code, .. } if code == "delete_failed"));
+    }
+
+    #[test]
+    fn should_full_hydrate_skips_restored_snapshots() {
+        assert!(!should_full_hydrate(ComputeState::Sleeping, false, "present"));
+        assert!(!should_full_hydrate(ComputeState::Sleeping, false, "empty"));
+        assert!(!should_full_hydrate(ComputeState::Awake, true, "absent"));
+        assert!(should_full_hydrate(ComputeState::Sleeping, false, "absent"));
+        assert!(should_full_hydrate(ComputeState::Awake, false, "absent"));
+    }
+
+    #[test]
+    fn parse_do_error_preserves_sleep_and_clear_status_codes() {
+        let (st, code, msg) = parse_do_error(
+            409,
+            r#"{"ok":false,"code":"container_busy","error":"in-flight"}"#,
+            "sleep_failed",
+        );
+        assert_eq!(st, 409);
+        assert_eq!(code, "container_busy");
+        assert_eq!(msg, "in-flight");
+
+        let (st2, code2, msg2) = parse_do_error(
+            413,
+            r#"{"ok":false,"code":"workspace_too_large","error":"cap exceeded"}"#,
+            "sleep_failed",
+        );
+        assert_eq!(st2, 413);
+        assert_eq!(code2, "workspace_too_large");
+        assert_eq!(msg2, "cap exceeded");
+
+        let (st3, code3, msg3) = parse_do_error(503, "raw outage", "sleep_failed");
+        assert_eq!(st3, 503);
+        assert_eq!(code3, "sleep_failed");
+        assert_eq!(msg3, "raw outage");
     }
 }
