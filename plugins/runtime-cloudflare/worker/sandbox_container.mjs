@@ -25,7 +25,8 @@ export const MAX_SLEEP_RETRIES = 5;
 export const SLEEP_RETRY_BASE_MS = 30 * 1000;
 export const DEFAULT_FREEZE_LEASE_MS = 60 * 1000;
 const RENEW_INTERVAL_MS = 60 * 1000;
-const READY_TIMEOUT_MS = 20_000;
+export const READY_TIMEOUT_MS = 45_000;
+const READY_PROBE_TIMEOUT_MS = 3_000;
 const READY_POLL_MS = 150;
 const SESSION_ID_KEY = "session_id";
 const PRE_UPGRADE_RETRY_KEY = "pre_upgrade_sleep_retry";
@@ -278,9 +279,12 @@ export function createSandboxContainer(BaseClass) {
       }
     }
 
-    async fetchHealth(container) {
+    async fetchHealth(container, { signal } = {}) {
       const port = container.getTcpPort(SANDBOX_PORT);
-      const resp = await port.fetch(new Request("http://sandbox.internal/health"));
+      const req = signal
+        ? new Request("http://sandbox.internal/health", { signal })
+        : new Request("http://sandbox.internal/health");
+      const resp = await port.fetch(req);
       if (!resp.ok) {
         throw new Error(`sandboxd /health returned ${resp.status}`);
       }
@@ -442,22 +446,87 @@ export function createSandboxContainer(BaseClass) {
       return cleared;
     }
 
-    async waitUntilReady(container) {
-      const deadline = Date.now() + READY_TIMEOUT_MS;
-      while (Date.now() < deadline) {
+    async waitUntilReady(
+      container,
+      timeoutMs = READY_TIMEOUT_MS,
+      probeTimeoutMs = READY_PROBE_TIMEOUT_MS,
+    ) {
+      const startedAt = Date.now();
+      const deadline = startedAt + timeoutMs;
+      let probes = 0;
+      let lastError = "none";
+      while (true) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          break;
+        }
+        probes += 1;
+        const controller = new AbortController();
+        let timer = null;
         try {
-          const health = await this.fetchHealth(container);
+          const probeMs = Math.max(1, Math.min(probeTimeoutMs, remaining));
+          const timeoutPromise = new Promise((_, reject) => {
+            timer = setTimeout(() => {
+              controller.abort(new Error("health probe timed out"));
+              reject(new Error("health probe timed out"));
+            }, probeMs);
+          });
+          const health = await Promise.race([
+            this.fetchHealth(container, { signal: controller.signal }),
+            timeoutPromise,
+          ]);
           this.generation = health.generation;
           this.workspaceId = extractWorkspaceId(health);
           return health;
-        } catch (_) {}
-        await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
+        } catch (err) {
+          lastError = err?.message || String(err);
+        } finally {
+          if (timer !== null) {
+            clearTimeout(timer);
+          }
+        }
+        const sleepMs = Math.min(READY_POLL_MS, deadline - Date.now());
+        if (sleepMs <= 0) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, sleepMs));
       }
-      throw new LifecycleError(
-        503,
-        "workspace_restore_failed",
-        "nacho-sandboxd did not become healthy before timeout",
-      );
+      const elapsedMs = Date.now() - startedAt;
+      const running = Boolean(container.running);
+      const detail = `nacho-sandboxd did not become healthy before timeout (elapsed_ms=${elapsedMs}, running=${running}, probes=${probes}, last_error=${lastError})`;
+      console.error(`[sandbox_container] sandbox_start_timeout: ${detail}`);
+      throw new LifecycleError(503, "sandbox_start_timeout", detail);
+    }
+
+    async startAndWaitReady(container) {
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        await container.start({ enableInternet: true });
+        await this.renewTimeout(container);
+        try {
+          return await this.waitUntilReady(container);
+        } catch (err) {
+          if (!(err instanceof LifecycleError) || err.code !== "sandbox_start_timeout") {
+            throw err;
+          }
+          try {
+            await container.destroy();
+          } catch (destroyErr) {
+            const destroyMsg = destroyErr?.message || String(destroyErr);
+            console.error(
+              `[sandbox_container] destroy after sandbox_start_timeout failed: ${destroyMsg}`,
+            );
+            throw new LifecycleError(
+              503,
+              "sandbox_start_timeout",
+              `${err.message}; destroy_error=${destroyMsg}`,
+            );
+          }
+          if (attempt === 2) {
+            throw err;
+          }
+        }
+      }
+      throw new LifecycleError(503, "sandbox_start_timeout", "nacho-sandboxd start attempts exhausted");
     }
 
     async ensureRunning() {
@@ -512,9 +581,7 @@ export function createSandboxContainer(BaseClass) {
         this.hydrated = false;
         this.generation = null;
         this.workspaceId = null;
-        await container.start({ enableInternet: true });
-        await this.renewTimeout(container);
-        const health = await this.waitUntilReady(container);
+        const health = await this.startAndWaitReady(container);
         const port = container.getTcpPort(SANDBOX_PORT);
         const bucket = this.r2Bucket();
         await restoreScopeBestEffort(bucket, port, CARGO_CACHE_KEY, "cargo");
@@ -540,7 +607,9 @@ export function createSandboxContainer(BaseClass) {
         this.writeLifecycleRow(admittedRow);
         return { container, row: admittedRow };
       } catch (err) {
-        let destroyed = !container.running;
+        let destroyed =
+          !(err instanceof LifecycleError && err.message.includes("destroy_error=")) &&
+          !container.running;
         if (container.running) {
           try {
             await container.destroy();
