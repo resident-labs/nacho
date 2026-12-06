@@ -1,8 +1,7 @@
 use std::collections::BTreeSet;
 
 use nacho_contracts::compute::{
-    ComputeCapability, ComputePin, ComputePoolPolicy, ComputeProvider, ListComputeProvidersRes,
-    PinState, ProviderAdmission, SessionComputeReq, SessionComputeRes,
+    ComputeCapability, SessionCapabilitiesRes, SessionComputeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{
@@ -78,101 +77,12 @@ async fn available_capabilities<H: Host>(
     host: &H,
     session_id: Option<&str>,
 ) -> Vec<ComputeCapability> {
-    let Ok(listed) = call_json::<_, _, ListComputeProvidersRes>(
-        host,
-        services::COMPUTE,
-        "list",
-        &Value::Null,
-    )
-    .await
-    else {
-        return Vec::new();
+    let req = SessionComputeReq {
+        session_id: session_id.map(str::trim).unwrap_or_default().to_owned(),
     };
-    if let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) {
-        let req = SessionComputeReq {
-            session_id: session_id.to_owned(),
-        };
-        let Ok(session) = call_json::<_, _, SessionComputeRes>(
-            host,
-            services::COMPUTE,
-            "get_session_compute",
-            &req,
-        )
+    call_json::<_, _, SessionCapabilitiesRes>(host, services::COMPUTE, "capabilities", &req)
         .await
-        else {
-            return Vec::new();
-        };
-        if let Some(pin) = session.pin {
-            return pinned_capabilities(&listed.providers, &pin);
-        }
-        if let Some(override_id) = session.override_provider_id {
-            return override_capabilities(&listed, &override_id);
-        }
-    }
-    pool_capabilities(&listed)
-}
-
-fn pinned_capabilities(providers: &[ComputeProvider], pin: &ComputePin) -> Vec<ComputeCapability> {
-    let provider = match &pin.state {
-        PinState::Active { provider_id, .. } => find_provider(providers, provider_id),
-        PinState::Promoting {
-            dest_provider_id,
-            source_provider_id,
-            ..
-        } => find_provider(providers, dest_provider_id)
-            .or_else(|| find_provider(providers, source_provider_id)),
-    };
-    match provider {
-        Some(provider) if provider.admission != ProviderAdmission::Unavailable => {
-            provider.capabilities.clone()
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn override_capabilities(
-    listed: &ListComputeProvidersRes,
-    provider_id: &str,
-) -> Vec<ComputeCapability> {
-    match find_provider(&listed.providers, provider_id) {
-        Some(provider) if is_pool_eligible(provider, &listed.policy) => {
-            provider.capabilities.clone()
-        }
-        _ => Vec::new(),
-    }
-}
-
-fn pool_capabilities(listed: &ListComputeProvidersRes) -> Vec<ComputeCapability> {
-    let mut capabilities = Vec::new();
-    for provider in &listed.providers {
-        if !is_pool_eligible(provider, &listed.policy) {
-            continue;
-        }
-        for capability in &provider.capabilities {
-            if !capabilities.contains(capability) {
-                capabilities.push(*capability);
-            }
-        }
-    }
-    capabilities
-}
-
-fn find_provider<'a>(
-    providers: &'a [ComputeProvider],
-    provider_id: &str,
-) -> Option<&'a ComputeProvider> {
-    providers.iter().find(|provider| provider.id == provider_id)
-}
-
-fn is_pool_eligible(provider: &ComputeProvider, policy: &ComputePoolPolicy) -> bool {
-    if provider.admission != ProviderAdmission::Open {
-        return false;
-    }
-    policy
-        .tiers
-        .iter()
-        .find(|tier| tier.provider_id == provider.id)
-        .is_none_or(|tier| tier.enabled)
+        .map_or_else(|_| Vec::new(), |res| res.capabilities)
 }
 
 async fn register_tool<H: Host>(host: &H, request: RegisterToolReq) -> Result<Value, HostError> {

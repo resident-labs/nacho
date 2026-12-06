@@ -5,8 +5,7 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use nacho_contracts::compute::{
-    ComputeCapability, ComputePin, ComputePoolPolicy, ComputeProvider, ComputeTier,
-    ListComputeProvidersRes, PinState, ProviderAdmission, SessionComputeReq, SessionComputeRes,
+    ComputeCapability, ComputeInvokeReq, ComputeTier, SessionCapabilitiesRes, SessionComputeReq,
 };
 use nacho_contracts::llm::ToolDef;
 use nacho_contracts::services;
@@ -35,9 +34,9 @@ struct FakeHost {
     storage: Mutex<BTreeMap<(String, String), Value>>,
     emitted: Mutex<Vec<String>>,
     calls: Mutex<Vec<String>>,
-    providers: Mutex<Vec<ComputeProvider>>,
-    policy: Mutex<ComputePoolPolicy>,
-    session_compute: Mutex<BTreeMap<String, SessionComputeRes>>,
+    default_capabilities: Mutex<Vec<ComputeCapability>>,
+    session_capabilities: Mutex<BTreeMap<String, Vec<ComputeCapability>>>,
+    last_invoke: Mutex<Option<ComputeInvokeReq>>,
     compute_mode: ComputeMode,
 }
 
@@ -47,18 +46,13 @@ impl FakeHost {
             storage: Mutex::new(BTreeMap::new()),
             emitted: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
-            providers: Mutex::new(vec![provider(
-                "local",
-                ComputeTier::Container,
-                ProviderAdmission::Open,
-                vec![
-                    ComputeCapability::WorkspaceFiles,
-                    ComputeCapability::Shell,
-                    ComputeCapability::CodeExec,
-                ],
-            )]),
-            policy: Mutex::new(ComputePoolPolicy::default()),
-            session_compute: Mutex::new(BTreeMap::new()),
+            default_capabilities: Mutex::new(vec![
+                ComputeCapability::WorkspaceFiles,
+                ComputeCapability::Shell,
+                ComputeCapability::CodeExec,
+            ]),
+            session_capabilities: Mutex::new(BTreeMap::new()),
+            last_invoke: Mutex::new(None),
             compute_mode: ComputeMode::Ready,
         }
     }
@@ -69,18 +63,18 @@ impl FakeHost {
         host
     }
 
-    fn set_providers(&self, providers: Vec<ComputeProvider>) {
-        *self
-            .providers
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = providers;
-    }
-
-    fn set_session_compute(&self, session_id: &str, response: SessionComputeRes) {
-        self.session_compute
+    fn set_session_capabilities(&self, session_id: &str, caps: Vec<ComputeCapability>) {
+        self.session_capabilities
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .insert(session_id.to_owned(), response);
+            .insert(session_id.to_owned(), caps);
+    }
+
+    fn last_invoke(&self) -> Option<ComputeInvokeReq> {
+        self.last_invoke
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
@@ -89,55 +83,33 @@ impl FakeHost {
             (services::STORAGE, "kv_put") => self.put(input),
             (services::STORAGE, "kv_delete") => self.delete(input),
             (services::STORAGE, "kv_list") => self.list(input),
-            (services::COMPUTE, "list") => self.compute_list(),
-            (services::COMPUTE, "get_session_compute") => self.get_session_compute(input),
+            (services::COMPUTE, "capabilities") => self.compute_capabilities(input),
             (services::COMPUTE, "invoke_tool") => self.compute_invoke(input),
             ("service.custom", "invoke_tool") => Ok(external_result()),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
 
-    fn compute_list(&self) -> Result<Value, HostError> {
-        match self.compute_mode {
-            ComputeMode::Ready => encode(&ListComputeProvidersRes {
-                providers: self
-                    .providers
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone(),
-                policy: self
-                    .policy
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone(),
-            }),
-            ComputeMode::UnavailableError => Err(HostError::new(
-                "compute_unavailable",
-                "no eligible compute provider is available",
-            )),
-            ComputeMode::MissingService => Err(HostError::new(
-                "service_not_found",
-                "service 'service.compute' not found",
-            )),
-        }
-    }
-
-    fn get_session_compute(&self, input: Value) -> Result<Value, HostError> {
+    fn compute_capabilities(&self, input: Value) -> Result<Value, HostError> {
         match self.compute_mode {
             ComputeMode::Ready => {
                 let req: SessionComputeReq = decode(input)?;
-                let response = self
-                    .session_compute
+                let capabilities = self
+                    .session_capabilities
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .get(&req.session_id)
                     .cloned()
-                    .unwrap_or(SessionComputeRes {
-                        session_id: req.session_id,
-                        override_provider_id: None,
-                        pin: None,
+                    .unwrap_or_else(|| {
+                        self.default_capabilities
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .clone()
                     });
-                encode(&response)
+                encode(&SessionCapabilitiesRes {
+                    session_id: req.session_id,
+                    capabilities,
+                })
             }
             ComputeMode::UnavailableError => Err(HostError::new(
                 "compute_unavailable",
@@ -166,7 +138,12 @@ impl FakeHost {
             }
             ComputeMode::Ready => {}
         }
-        let req: InvokeToolReq = decode(input)?;
+        let envelope: ComputeInvokeReq = decode(input)?;
+        *self
+            .last_invoke
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(envelope.clone());
+        let req = envelope.request;
         if req.tool_name == "read_file"
             && req.arguments.get("path").and_then(Value::as_str) == Some("missing.rs")
         {
@@ -284,27 +261,6 @@ impl Host for FakeHost {
     }
 }
 
-fn provider(
-    id: &str,
-    tier: ComputeTier,
-    admission: ProviderAdmission,
-    capabilities: Vec<ComputeCapability>,
-) -> ComputeProvider {
-    ComputeProvider {
-        id: id.to_owned(),
-        plugin_id: format!("plugin.{id}"),
-        service: format!("service.compute.{id}"),
-        label: id.to_owned(),
-        description: id.to_owned(),
-        tier,
-        priority: 10,
-        admission,
-        capabilities,
-        compatible_targets: Vec::new(),
-        status_detail: None,
-    }
-}
-
 fn external_result() -> Value {
     json!({
         "ok": true,
@@ -397,89 +353,66 @@ fn list_defs_exposes_builtin_coding_tools_without_calling_ensure() {
     }
     let calls = host.calls();
     assert!(!calls.iter().any(|entry| entry.contains("ensure")));
-    assert!(calls.contains(&"service.compute.list".to_owned()));
-    assert!(calls.contains(&"service.compute.get_session_compute".to_owned()));
+    assert!(calls.contains(&"service.compute.capabilities".to_owned()));
+    assert!(!calls.contains(&"service.compute.list".to_owned()));
 }
 
 #[test]
-fn list_defs_uses_only_session_bound_provider_capabilities() {
+fn list_defs_uses_only_session_capabilities_without_unioning_or_full_providers() {
     let host = FakeHost::new();
-    host.set_providers(vec![
-        provider(
-            "files-only",
-            ComputeTier::Isolate,
-            ProviderAdmission::Open,
-            vec![ComputeCapability::WorkspaceFiles],
-        ),
-        provider(
-            "full-container",
-            ComputeTier::Container,
-            ProviderAdmission::Open,
-            vec![
-                ComputeCapability::WorkspaceFiles,
-                ComputeCapability::Shell,
-                ComputeCapability::CodeExec,
-            ],
-        ),
-    ]);
-    host.set_session_compute(
-        "s-pinned",
-        SessionComputeRes {
-            session_id: "s-pinned".to_owned(),
-            override_provider_id: None,
-            pin: Some(ComputePin {
-                session_id: "s-pinned".to_owned(),
-                state: PinState::Active {
-                    provider_id: "files-only".to_owned(),
-                    service: "service.compute.files-only".to_owned(),
-                    tier: ComputeTier::Isolate,
-                    generation: Some("g1".to_owned()),
-                },
-                pinned_at_ms: 1,
-            }),
-        },
-    );
-    let names: Vec<String> = list_defs_for(&host, "s-pinned")
+    host.set_session_capabilities("s-files", vec![ComputeCapability::WorkspaceFiles]);
+    host.set_session_capabilities("s-shell", vec![ComputeCapability::Shell]);
+    host.set_session_capabilities("s-full", Vec::new());
+
+    let files_tools: Vec<String> = list_defs_for(&host, "s-files")
         .tools
         .into_iter()
         .map(|tool| tool.name)
         .collect();
-    assert!(names.contains(&"read_file".to_owned()));
-    assert!(!names.contains(&"run_command".to_owned()));
-    assert!(!names.contains(&"code_exec".to_owned()));
-}
+    assert!(files_tools.contains(&"read_file".to_owned()));
+    assert!(!files_tools.contains(&"run_command".to_owned()));
+    assert!(!files_tools.contains(&"code_exec".to_owned()));
 
-#[test]
-fn list_defs_respects_session_override_without_unioning_other_providers() {
-    let host = FakeHost::new();
-    host.set_providers(vec![
-        provider(
-            "shell-only",
-            ComputeTier::Container,
-            ProviderAdmission::Open,
-            vec![ComputeCapability::Shell],
-        ),
-        provider(
-            "files-only",
-            ComputeTier::Container,
-            ProviderAdmission::Open,
-            vec![ComputeCapability::WorkspaceFiles],
-        ),
-    ]);
-    host.set_session_compute(
-        "s-override",
-        SessionComputeRes {
-            session_id: "s-override".to_owned(),
-            override_provider_id: Some("shell-only".to_owned()),
-            pin: None,
-        },
-    );
-    let names: Vec<String> = list_defs_for(&host, "s-override")
+    let shell_tools: Vec<String> = list_defs_for(&host, "s-shell")
         .tools
         .into_iter()
         .map(|tool| tool.name)
         .collect();
-    assert_eq!(names, vec!["run_command".to_owned()]);
+    assert_eq!(shell_tools, vec!["run_command".to_owned()]);
+
+    let full_tools = list_defs_for(&host, "s-full").tools;
+    assert!(full_tools.is_empty());
+    assert!(!host.calls().iter().any(|entry| entry.contains("ensure")));
+}
+
+#[test]
+fn invoke_supplies_required_capabilities_and_container_min_tier() {
+    let host = FakeHost::new();
+    let res = invoke(
+        &host,
+        "run_command",
+        json!({ "command": "cargo test", "backend": "container" }),
+    );
+    assert!(res.ok);
+    let sent = host.last_invoke().unwrap();
+    assert_eq!(sent.min_tier, Some(ComputeTier::Container));
+    assert_eq!(sent.required_capabilities, vec![ComputeCapability::Shell]);
+
+    let _ = invoke(&host, "read_file", json!({ "path": "src/lib.rs" }));
+    let read_sent = host.last_invoke().unwrap();
+    assert_eq!(read_sent.min_tier, None);
+    assert_eq!(
+        read_sent.required_capabilities,
+        vec![ComputeCapability::WorkspaceFiles]
+    );
+
+    let _ = invoke(&host, "code_exec", json!({ "code": "1 + 1" }));
+    let code_sent = host.last_invoke().unwrap();
+    assert_eq!(code_sent.min_tier, None);
+    assert_eq!(
+        code_sent.required_capabilities,
+        vec![ComputeCapability::CodeExec]
+    );
 }
 
 #[test]

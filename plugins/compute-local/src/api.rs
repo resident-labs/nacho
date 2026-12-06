@@ -5,17 +5,36 @@ use nacho_contracts::compute::{
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::InvokeToolReq;
+use nacho_contracts::topics;
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::execute;
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::manifest::{ID, PROVIDER_ID, SERVICE};
 
+#[derive(Deserialize)]
+struct KernelStatusRes {
+    #[serde(default)]
+    active_services: Vec<String>,
+}
+
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     let request = RegisterComputeProviderReq {
-        provider: provider(),
+        provider: provider(host).await,
     };
     call_void(host, services::COMPUTE, "register", &request).await
+}
+
+pub(crate) async fn on_event<H: Host>(host: &H, topic: &str) -> Result<(), HostError> {
+    if topic != topics::PLUGIN_DEACTIVATED {
+        return Ok(());
+    }
+    let request = RegisterComputeProviderReq {
+        provider: provider(host).await,
+    };
+    let _ = call_void(host, services::COMPUTE, "register", &request).await;
+    Ok(())
 }
 
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
@@ -36,7 +55,7 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
-        "ensure" => ensure(decode(input)?),
+        "ensure" => ensure(host, decode(input)?).await,
         "invoke_tool" => invoke_tool(host, decode(input)?).await,
         "capacity" => capacity(),
         "status" => status(decode(input)?),
@@ -48,14 +67,14 @@ pub(crate) async fn dispatch<H: Host>(
     }
 }
 
-fn ensure(request: ComputeEnsureReq) -> Result<Value, HostError> {
+async fn ensure<H: Host>(host: &H, request: ComputeEnsureReq) -> Result<Value, HostError> {
     encode(&ComputeEnsureRes {
         session_id: request.session_id,
         provider_id: PROVIDER_ID.to_owned(),
         service: SERVICE.to_owned(),
         tier: ComputeTier::Container,
         generation: Some(PROVIDER_ID.to_owned()),
-        capabilities: capabilities(),
+        capabilities: capabilities(host).await,
         detail: None,
     })
 }
@@ -86,15 +105,26 @@ fn status(request: ComputeSessionReq) -> Result<Value, HostError> {
     })
 }
 
-fn capabilities() -> Vec<ComputeCapability> {
-    vec![
-        ComputeCapability::WorkspaceFiles,
-        ComputeCapability::Shell,
-        ComputeCapability::CodeExec,
-    ]
+async fn capabilities<H: Host>(host: &H) -> Vec<ComputeCapability> {
+    let mut caps = vec![ComputeCapability::WorkspaceFiles, ComputeCapability::Shell];
+    if codemode_active(host).await {
+        caps.push(ComputeCapability::CodeExec);
+    }
+    caps
 }
 
-fn provider() -> ComputeProvider {
+async fn codemode_active<H: Host>(host: &H) -> bool {
+    let Ok(raw) = host
+        .call(services::KERNEL_CONTROL, "status", Value::Null)
+        .await
+    else {
+        return false;
+    };
+    serde_json::from_value::<KernelStatusRes>(raw)
+        .is_ok_and(|status| status.active_services.iter().any(|s| s == services::CODEMODE))
+}
+
+async fn provider<H: Host>(host: &H) -> ComputeProvider {
     ComputeProvider {
         id: PROVIDER_ID.to_owned(),
         plugin_id: ID.to_owned(),
@@ -102,9 +132,9 @@ fn provider() -> ComputeProvider {
         label: "Local host".to_owned(),
         description: "Run files, shell, and code execution directly on this machine".to_owned(),
         tier: ComputeTier::Container,
-        priority: 50,
+        priority: 100,
         admission: ProviderAdmission::Open,
-        capabilities: capabilities(),
+        capabilities: capabilities(host).await,
         compatible_targets: Vec::new(),
         status_detail: None,
     }

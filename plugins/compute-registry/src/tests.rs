@@ -5,14 +5,15 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use nacho_contracts::compute::{
-    ComputeCapability, ComputeEnsureReq, ComputeEnsureRes, ComputePin, ComputePoolPolicy,
-    ComputePoolTier, ComputeProvider, ComputeSessionReq, ComputeState, ComputeStatus, ComputeTier,
-    ListComputeProvidersRes, PinState, ProviderAdmission, RegisterComputeProviderReq,
-    SessionComputeReq, SessionComputeRes, SetSessionComputeReq, UnpinSessionReq,
-    WorkspaceExportRes, WorkspaceImportReq,
+    ComputeCapability, ComputeEnsureReq, ComputeEnsureRes, ComputeInvokeReq, ComputePin,
+    ComputePoolPolicy, ComputePoolTier, ComputeProvider, ComputeSessionReq, ComputeState,
+    ComputeStatus, ComputeTier, ListComputeProvidersRes, PinState, ProviderAdmission,
+    RegisterComputeProviderReq, SessionCapabilitiesRes, SessionComputeReq, SessionComputeRes,
+    SetSessionComputeReq, UnpinSessionReq, WorkspaceExportRes, WorkspaceImportReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvListReq, KvPutReq};
+use nacho_contracts::tools::InvokeToolReq;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -36,6 +37,7 @@ struct FakeProviderBehavior {
     capacity_response: Option<Value>,
     fail_mode: FailMode,
     generation: Option<String>,
+    ensure_service_override: Option<String>,
     exported: WorkspaceExportRes,
     imported: Option<WorkspaceImportReq>,
 }
@@ -47,6 +49,7 @@ impl Default for FakeProviderBehavior {
             capacity_response: None,
             fail_mode: FailMode::None,
             generation: None,
+            ensure_service_override: None,
             exported: WorkspaceExportRes::default(),
             imported: None,
         }
@@ -184,7 +187,10 @@ fn provider_ensure(
     encode(&ComputeEnsureRes {
         session_id: req.session_id,
         provider_id: service.trim_start_matches("service.compute.").to_owned(),
-        service: service.to_owned(),
+        service: behavior
+            .ensure_service_override
+            .clone()
+            .unwrap_or_else(|| service.to_owned()),
         tier: behavior.tier,
         generation: behavior.generation.clone(),
         capabilities: vec![
@@ -234,10 +240,6 @@ impl Host for FakeHost {
 
     fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
         Box::pin(async { Ok(()) })
-    }
-
-    fn now_ms(&self) -> u64 {
-        1_700_000_000_000
     }
 }
 
@@ -548,4 +550,96 @@ fn list_filters_inactive_plugins_and_max_concurrent_enforced() {
     let err = run(api::dispatch(&host, services::COMPUTE, "ensure", ensure_req("s2", vec![])))
         .unwrap_err();
     assert_eq!(err.code, "compute_unavailable");
+}
+
+fn full_capacity_behavior() -> FakeProviderBehavior {
+    FakeProviderBehavior {
+        capacity_response: Some(json!({
+            "admission": "open",
+            "available_slots": 0,
+            "active_sessions": 1
+        })),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn capabilities_returns_coherent_candidate_without_unioning_or_allocating() {
+    let host = FakeHost::default();
+    let mut files = make_provider(
+        "files",
+        ComputeTier::Container,
+        vec![ComputeCapability::WorkspaceFiles],
+    );
+    files.priority = 100;
+    let mut shell = make_provider("shell", ComputeTier::Container, vec![ComputeCapability::Shell]);
+    shell.priority = 50;
+    host.set_provider(&files.service, FakeProviderBehavior::default());
+    host.set_provider(&shell.service, FakeProviderBehavior::default());
+    register_provider(&host, files.clone());
+    register_provider(&host, shell.clone());
+
+    let req = encode(&SessionComputeReq {
+        session_id: "s1".to_owned(),
+    })
+    .unwrap();
+    let res: SessionCapabilitiesRes = serde_json::from_value(
+        run(api::dispatch(&host, services::COMPUTE, "capabilities", req.clone())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res.capabilities, vec![ComputeCapability::WorkspaceFiles]);
+    assert!(!host.calls().iter().any(|call| call.ends_with(".ensure")));
+
+    host.set_provider(&files.service, full_capacity_behavior());
+    let fallback: SessionCapabilitiesRes = serde_json::from_value(
+        run(api::dispatch(&host, services::COMPUTE, "capabilities", req.clone())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fallback.capabilities, vec![ComputeCapability::Shell]);
+    assert!(!host.calls().iter().any(|call| call.ends_with(".ensure")));
+
+    host.set_provider(&shell.service, full_capacity_behavior());
+    let empty: SessionCapabilitiesRes = serde_json::from_value(
+        run(api::dispatch(&host, services::COMPUTE, "capabilities", req)).unwrap(),
+    )
+    .unwrap();
+    assert!(empty.capabilities.is_empty());
+}
+
+#[test]
+fn invoke_tool_dispatches_only_to_persisted_pin_service() {
+    let host = FakeHost::default();
+    let provider = make_provider("alpha", ComputeTier::Container, vec![ComputeCapability::Shell]);
+    host.set_provider(
+        &provider.service,
+        FakeProviderBehavior {
+            ensure_service_override: Some("service.compute.spoofed".to_owned()),
+            ..Default::default()
+        },
+    );
+    register_provider(&host, provider);
+
+    let req = ComputeInvokeReq {
+        request: InvokeToolReq {
+            session_id: "s1".to_owned(),
+            tool_name: "run_command".to_owned(),
+            arguments: json!({ "command": "echo hi" }),
+        },
+        min_tier: Some(ComputeTier::Container),
+        required_capabilities: vec![ComputeCapability::Shell],
+    };
+    let output = run(api::dispatch(
+        &host,
+        services::COMPUTE,
+        "invoke_tool",
+        encode(&req).unwrap(),
+    ))
+    .unwrap();
+    assert_eq!(output["output"], "service.compute.alpha");
+    assert!(
+        !host
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("service.compute.spoofed"))
+    );
 }

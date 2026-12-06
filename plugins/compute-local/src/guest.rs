@@ -1,3 +1,4 @@
+use nacho_contracts::topics;
 use nacho_sdk::{Manifest, NachoPlugin, Payload, PluginCtx, PluginError};
 use serde_json::Value;
 
@@ -43,6 +44,7 @@ impl NachoPlugin for ComputeLocalPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(SERVICE)?;
+        let _ = ctx.subscribe(topics::PLUGIN_DEACTIVATED)?;
         let host = WasmHost { ctx };
         block_on(api::mount(&host)).map_err(plugin_error)
     }
@@ -65,6 +67,11 @@ impl NachoPlugin for ComputeLocalPlugin {
         let output =
             block_on(api::dispatch(&host, service, method, value)).map_err(plugin_error)?;
         Payload::json(&output)
+    }
+
+    fn on_event(&self, ctx: PluginCtx, topic: &str, _data: Payload) -> Result<(), PluginError> {
+        let host = WasmHost { ctx };
+        block_on(api::on_event(&host, topic)).map_err(plugin_error)
     }
 }
 

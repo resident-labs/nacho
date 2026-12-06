@@ -30,7 +30,7 @@ struct FakeHost {
     bindings: Mutex<Vec<Option<Value>>>,
     compute_pins: Mutex<BTreeMap<String, Value>>,
     compute_error: Mutex<Option<HostError>>,
-    remote_status: Mutex<BTreeMap<String, Result<Value, HostError>>>,
+    remote_compute: Mutex<BTreeMap<String, Result<Value, HostError>>>,
 }
 
 impl FakeHost {
@@ -52,8 +52,8 @@ impl FakeHost {
             ("service.runtime.local" | "service.runtime.remote" | "service.runtime.cloudflare", "resume") => {
                 Ok(turn_response(input))
             }
-            ("service.runtime.remote" | "service.runtime.cloudflare", "status") => {
-                self.remote_compute_status(service, input)
+            ("service.runtime.remote" | "service.runtime.cloudflare", "get_session_compute") => {
+                self.remote_session_compute(service, input)
             }
             ("service.runtime.local" | "service.runtime.remote", "steer") => {
                 Ok(json!({ "queued": 1 }))
@@ -101,9 +101,9 @@ impl FakeHost {
         }))
     }
 
-    fn remote_compute_status(&self, service: &str, input: Value) -> Result<Value, HostError> {
+    fn remote_session_compute(&self, service: &str, input: Value) -> Result<Value, HostError> {
         if let Some(result) = self
-            .remote_status
+            .remote_compute
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(service)
@@ -113,8 +113,8 @@ impl FakeHost {
         }
         Ok(json!({
             "session_id": input["session_id"],
-            "runtime_id": service,
-            "state": "none"
+            "override_provider_id": null,
+            "pin": null
         }))
     }
 

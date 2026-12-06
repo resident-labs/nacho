@@ -1,10 +1,8 @@
-use nacho_contracts::compute::{
-    ComputeSessionReq, ComputeState, ComputeStatus, SessionComputeReq, SessionComputeRes,
-};
+use nacho_contracts::compute::{SessionComputeReq, SessionComputeRes};
 use nacho_contracts::runtime::RuntimeTarget;
 use nacho_contracts::services;
 
-use crate::host::{Host, HostError, call_json, decode, encode};
+use crate::host::{Host, HostError, call_json};
 use crate::manifest::LOCAL;
 
 pub(crate) async fn ensure_switch_allowed<H: Host>(
@@ -34,9 +32,7 @@ async fn check_local_authority<H: Host>(
     let response: SessionComputeRes =
         call_json(host, services::COMPUTE, "get_session_compute", &req)
             .await
-            .map_err(|error| {
-                authority_error(LOCAL, &error.message)
-            })?;
+            .map_err(|error| authority_error(LOCAL, &error.message))?;
     if response.pin.is_some() {
         return Err(incompatible_pin(session_id, LOCAL, to_runtime_id));
     }
@@ -56,36 +52,11 @@ async fn check_remote_authority<H: Host>(
             "source runtime target is not active",
         ));
     };
-    let req = ComputeSessionReq {
-        session_id: session_id.to_owned(),
-    };
-    match host.call(&source.service, "status", encode(&req)?).await {
-        Ok(value) => {
-            let status: ComputeStatus =
-                decode(value).map_err(|error| authority_error(from_runtime_id, &error.message))?;
-            if status.state != ComputeState::None {
-                return Err(incompatible_pin(session_id, from_runtime_id, to_runtime_id));
-            }
-            Ok(())
-        }
-        Err(error) if error.code == "unknown_method" => {
-            check_compute_service_pin(host, session_id, from_runtime_id, to_runtime_id).await
-        }
-        Err(error) => Err(authority_error(from_runtime_id, &error.message)),
-    }
-}
-
-async fn check_compute_service_pin<H: Host>(
-    host: &H,
-    session_id: &str,
-    from_runtime_id: &str,
-    to_runtime_id: &str,
-) -> Result<(), HostError> {
     let req = SessionComputeReq {
         session_id: session_id.to_owned(),
     };
     let response: SessionComputeRes =
-        call_json(host, services::COMPUTE, "get_session_compute", &req)
+        call_json(host, &source.service, "get_session_compute", &req)
             .await
             .map_err(|error| authority_error(from_runtime_id, &error.message))?;
     if response.pin.is_some() {
