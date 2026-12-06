@@ -18,14 +18,17 @@ const PARENT_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const OTHER_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 struct BranchHost {
+    default_branch: &'static str,
     repo_status: u16,
     ref_status: u16,
     commit_body: Mutex<Value>,
+    urls: Mutex<Vec<String>>,
 }
 
 impl BranchHost {
     fn new() -> Self {
         Self {
+            default_branch: "trunk",
             repo_status: 200,
             ref_status: 200,
             commit_body: Mutex::new(json!({
@@ -33,6 +36,7 @@ impl BranchHost {
                 "tree": { "sha": TREE_SHA },
                 "parents": [{ "sha": PARENT_SHA }]
             })),
+            urls: Mutex::new(Vec::new()),
         }
     }
 
@@ -45,9 +49,10 @@ impl BranchHost {
     }
 
     fn route(&self, url: &str) -> (u16, String) {
+        self.urls.lock().unwrap().push(url.to_owned());
         if url.ends_with("/repos/octocat/demo") {
             return match self.repo_status {
-                200 => (200, json!({ "default_branch": "main" }).to_string()),
+                200 => (200, json!({ "default_branch": self.default_branch }).to_string()),
                 code => (code, json!({ "message": "repo error" }).to_string()),
             };
         }
@@ -55,7 +60,7 @@ impl BranchHost {
             return match self.ref_status {
                 200 => (
                     200,
-                    json!({ "ref": "refs/heads/main", "object": { "sha": COMMIT_SHA } }).to_string(),
+                    json!({ "ref": "refs/heads/trunk", "object": { "sha": COMMIT_SHA } }).to_string(),
                 ),
                 code => (code, json!({ "message": "ref error" }).to_string()),
             };
@@ -82,10 +87,12 @@ impl Host for BranchHost {
                     token: "ghs_test".to_owned(),
                     auth_mode: GithubAuthMode::Token,
                     account: Some("octocat".to_owned()),
+                    app_id: None,
+                    installation_id: None,
                     api_base: None,
                 };
                 Ok(serde_json::to_value(KvGetRes {
-                    value: Some(serde_json::to_string(&cfg).unwrap()),
+                    value: Some(serde_json::to_value(cfg).unwrap()),
                 })
                 .unwrap())
             }
@@ -103,6 +110,10 @@ impl Host for BranchHost {
         };
         Box::pin(async move { out })
     }
+
+    fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 fn run<F: std::future::Future>(fut: F) -> F::Output {
@@ -114,20 +125,27 @@ fn run<F: std::future::Future>(fut: F) -> F::Output {
 }
 
 #[test]
-fn read_branch_returns_typed_exists_and_missing_outcomes() {
+fn read_branch_encodes_special_branch_and_resolves_non_main_default() {
     let host = BranchHost::new();
     let explicit = run(api::dispatch(
         &host,
         services::GITHUB,
         "read_branch",
-        json!({ "owner": "octocat", "repo": "demo", "branch": "feat/x" }),
+        json!({ "owner": "octocat", "repo": "demo", "branch": "fix/issue#42" }),
     ))
     .unwrap();
     assert_eq!(explicit["exists"], true);
-    assert_eq!(explicit["branch"], "feat/x");
+    assert_eq!(explicit["branch"], "fix/issue#42");
     assert_eq!(explicit["commit_sha"], COMMIT_SHA);
     assert_eq!(explicit["tree_sha"], TREE_SHA);
     assert_eq!(explicit["parents"], json!([PARENT_SHA]));
+    assert!(
+        host.urls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u.ends_with("/repos/octocat/demo/git/ref/heads/fix/issue%2342"))
+    );
 
     let default_branch = run(api::dispatch(
         &host,
@@ -137,7 +155,14 @@ fn read_branch_returns_typed_exists_and_missing_outcomes() {
     ))
     .unwrap();
     assert_eq!(default_branch["exists"], true);
-    assert_eq!(default_branch["branch"], "main");
+    assert_eq!(default_branch["branch"], "trunk");
+    assert!(
+        host.urls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u.ends_with("/repos/octocat/demo/git/ref/heads/trunk"))
+    );
 
     let missing_ref = BranchHost::with_statuses(200, 404);
     let absent = run(api::dispatch(
@@ -164,7 +189,7 @@ fn read_branch_rejects_empty_branch_and_distinguishes_errors() {
         json!({ "owner": "octocat", "repo": "demo", "branch": "" }),
     ))
     .unwrap_err();
-    assert_eq!(empty_err.code, "invalid_argument");
+    assert_eq!(empty_err.code, "invalid_branch");
 
     let inaccessible = BranchHost::with_statuses(404, 404);
     assert!(
@@ -183,7 +208,7 @@ fn read_branch_rejects_empty_branch_and_distinguishes_errors() {
             &rate_limited,
             services::GITHUB,
             "read_branch",
-            json!({ "owner": "octocat", "repo": "demo", "branch": "main" }),
+            json!({ "owner": "octocat", "repo": "demo", "branch": "trunk" }),
         ))
         .is_err()
     );
@@ -194,7 +219,7 @@ fn read_branch_rejects_empty_branch_and_distinguishes_errors() {
             &outage,
             services::GITHUB,
             "read_branch",
-            json!({ "owner": "octocat", "repo": "demo", "branch": "main" }),
+            json!({ "owner": "octocat", "repo": "demo", "branch": "trunk" }),
         ))
         .is_err()
     );
@@ -212,7 +237,7 @@ fn read_branch_verifies_commit_oid_and_strict_parents() {
         &host,
         services::GITHUB,
         "read_branch",
-        json!({ "owner": "octocat", "repo": "demo", "branch": "main" }),
+        json!({ "owner": "octocat", "repo": "demo", "branch": "trunk" }),
     ))
     .unwrap_err();
     assert_eq!(mismatch.code, "commit_sha_mismatch");
@@ -225,7 +250,7 @@ fn read_branch_verifies_commit_oid_and_strict_parents() {
         &host,
         services::GITHUB,
         "read_branch",
-        json!({ "owner": "octocat", "repo": "demo", "branch": "main" }),
+        json!({ "owner": "octocat", "repo": "demo", "branch": "trunk" }),
     ))
     .unwrap_err();
     assert_eq!(missing_parents.code, "invalid_parents");
@@ -239,7 +264,7 @@ fn read_branch_verifies_commit_oid_and_strict_parents() {
         &host,
         services::GITHUB,
         "read_branch",
-        json!({ "owner": "octocat", "repo": "demo", "branch": "main" }),
+        json!({ "owner": "octocat", "repo": "demo", "branch": "trunk" }),
     ))
     .unwrap_err();
     assert_eq!(bad_parent.code, "invalid_parents");

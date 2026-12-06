@@ -67,7 +67,7 @@ async fn resolve_branch_name<H: Host>(
 ) -> Result<String, HostError> {
     match explicit {
         Some(branch) => {
-            validate_branch_ref(branch)?;
+            commit::validate_branch_name(branch)?;
             Ok(branch.to_owned())
         }
         None => {
@@ -77,7 +77,7 @@ async fn resolve_branch_name<H: Host>(
                 .ok_or_else(|| {
                     HostError::new("missing_default_branch", "could not resolve default branch")
                 })?;
-            validate_branch_ref(default_branch)?;
+            commit::validate_branch_name(default_branch)?;
             Ok(default_branch.to_owned())
         }
     }
@@ -93,24 +93,6 @@ fn repo_prefix(owner: &str, repo: &str) -> Result<String, HostError> {
     ))
 }
 
-fn validate_branch_ref(raw: &str) -> Result<(), HostError> {
-    let bad = raw.is_empty()
-        || raw.starts_with('/')
-        || raw.ends_with('/')
-        || raw.contains('\\')
-        || raw.contains("..")
-        || raw
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '?' | '#'));
-    if bad || raw.split('/').any(|seg| seg.is_empty() || seg == ".") {
-        return Err(HostError::new(
-            "invalid_argument",
-            format!("invalid branch `{raw}`"),
-        ));
-    }
-    Ok(())
-}
-
 fn encode_path_segments(raw: &str) -> String {
     raw.split('/')
         .map(commit::percent_encode_segment)
@@ -119,10 +101,11 @@ fn encode_path_segments(raw: &str) -> String {
 }
 
 fn parse_hex_field<'a>(value: &'a Value, code: &str, label: &str) -> Result<&'a str, HostError> {
-    value
+    let raw = value
         .as_str()
-        .filter(|sha| is_hex_sha(sha))
-        .ok_or_else(|| HostError::new(code, format!("invalid or missing {label}")))
+        .ok_or_else(|| HostError::new(code, format!("missing {label}")))?;
+    commit::validate_hex_sha(raw, code, label)?;
+    Ok(raw)
 }
 
 fn parse_parents(value: &Value) -> Result<Vec<String>, HostError> {
@@ -135,11 +118,4 @@ fn parse_parents(value: &Value) -> Result<Vec<String>, HostError> {
         out.push(sha.to_owned());
     }
     Ok(out)
-}
-
-fn is_hex_sha(sha: &str) -> bool {
-    sha.len() == 40
-        && sha
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
