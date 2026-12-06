@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::changes::collect_delta;
-use crate::state::{AppState, safe_rel_path};
+use crate::state::{AppState, resolve_workspace_cwd};
 
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
 const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -66,8 +66,8 @@ pub async fn exec_stream(
     )
 }
 
-fn build_shell_command(state: &AppState, req: &ExecReq) -> Command {
-    let work_dir = resolve_work_dir(&state.workspace_dir, &req.cwd);
+fn build_shell_command(state: &AppState, req: &ExecReq) -> Result<Command, String> {
+    let work_dir = resolve_workspace_cwd(&state.workspace_dir, &req.cwd)?;
     let path_env = build_path_env(&state.cargo_home);
     let mut cmd = Command::new("/bin/bash");
     cmd.arg("-c")
@@ -81,7 +81,7 @@ fn build_shell_command(state: &AppState, req: &ExecReq) -> Command {
     for (k, v) in &req.env {
         cmd.env(k, v);
     }
-    cmd
+    Ok(cmd)
 }
 
 async fn run_command(
@@ -94,7 +94,10 @@ async fn run_command(
             .unwrap_or(DEFAULT_TIMEOUT_MS)
             .clamp(1_000, MAX_TIMEOUT_MS),
     );
-    let mut cmd = build_shell_command(state, req);
+    let mut cmd = match build_shell_command(state, req) {
+        Ok(cmd) => cmd,
+        Err(err) => return failed_exec(err),
+    };
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => return failed_exec(format!("failed to spawn shell: {err}")),
@@ -178,18 +181,6 @@ fn build_path_env(cargo_home: &Path) -> String {
     )
 }
 
-fn resolve_work_dir(base: &Path, cwd: &str) -> PathBuf {
-    let Some(rel) = safe_rel_path(cwd) else {
-        return base.to_path_buf();
-    };
-    let candidate = base.join(rel);
-    if candidate.is_dir() {
-        candidate
-    } else {
-        base.to_path_buf()
-    }
-}
-
 fn append_stderr(stderr: &mut String, line: &str) {
     if !stderr.is_empty() {
         stderr.push('\n');
@@ -227,5 +218,62 @@ fn failed_exec(stderr: String) -> ExecRes {
         file_changes: BTreeMap::new(),
         deleted_files: Vec::new(),
         backend_used: BACKEND_NAME.to_owned(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[tokio::test]
+    async fn resolve_workspace_cwd_accepts_relative_and_abs_inside_workspace_and_rejects_invalid() {
+        let base = std::env::temp_dir().join(format!("nacho-sandboxd-cwd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sub = base.join("packages/app");
+        let spaced = base.join(" spaced ");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&spaced).unwrap();
+        fs::write(base.join("README.md"), "hi").unwrap();
+        let canon_base = fs::canonicalize(&base).unwrap();
+        let canon_sub = fs::canonicalize(&sub).unwrap();
+        let canon_spaced = fs::canonicalize(&spaced).unwrap();
+
+        for root in ["", "   ", ".", "./", &base.to_string_lossy(), &format!("{}/.", base.display())] {
+            assert_eq!(resolve_workspace_cwd(&base, root).unwrap(), canon_base);
+        }
+        assert_eq!(resolve_workspace_cwd(&base, "packages/app").unwrap(), canon_sub);
+        assert_eq!(resolve_workspace_cwd(&base, "./packages/app").unwrap(), canon_sub);
+        assert_eq!(resolve_workspace_cwd(&base, &sub.to_string_lossy()).unwrap(), canon_sub);
+        assert_eq!(resolve_workspace_cwd(&base, " spaced ").unwrap(), canon_spaced);
+
+        for bad in [
+            "../outside".to_owned(),
+            format!("{}/../outside", base.display()),
+            "/etc".to_owned(),
+            "does/not/exist".to_owned(),
+            "README.md".to_owned(),
+        ] {
+            assert!(resolve_workspace_cwd(&base, &bad).is_err());
+        }
+
+        let state = AppState::new(base.clone(), base.join("cargo"), base.join("persist"));
+        let res = run_command(
+            &state,
+            &ExecReq {
+                command: "echo should-not-run".to_owned(),
+                cwd: "does/not/exist".to_owned(),
+                timeout_ms: Some(5_000),
+                env: BTreeMap::new(),
+            },
+            None,
+        )
+        .await;
+        assert_eq!(res.exit_code, 1);
+        assert!(res.stdout.is_empty());
+        assert!(res.stderr.contains("does not exist"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

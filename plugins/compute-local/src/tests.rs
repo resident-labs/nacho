@@ -9,9 +9,10 @@ use nacho_contracts::compute::{
     ComputeState, ComputeStatus, ComputeTier, ProviderAdmission, RegisterComputeProviderReq,
     UnregisterComputeProviderReq,
 };
+use nacho_contracts::exec::{CodeModeRunReq, ExecBackendHint};
 use nacho_contracts::projects::{
     LocalFileEntry, LocalFsListRes, LocalFsReadRes, LocalFsSearchRes, ProjectInfo, SearchHit,
-    SessionProjectRes, ShellRunRes,
+    SessionProjectRes, ShellRunReq, ShellRunRes,
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
@@ -30,6 +31,8 @@ struct FakeHost {
     calls: Mutex<Vec<String>>,
     registered: Mutex<Option<RegisterComputeProviderReq>>,
     unregistered: Mutex<Option<UnregisterComputeProviderReq>>,
+    last_shell_req: Mutex<Option<ShellRunReq>>,
+    last_codemode_req: Mutex<Option<CodeModeRunReq>>,
 }
 
 impl FakeHost {
@@ -62,20 +65,27 @@ impl FakeHost {
                 project: self.project.lock().unwrap().clone(),
             }),
             (services::FS_LOCAL, _) => handle_fs_local(method),
-            (services::SHELL_LOCAL, "run") => encode(&ShellRunRes {
-                exit_code: 0,
-                stdout: "local-shell-ok".to_owned(),
-                stderr: String::new(),
-            }),
+            (services::SHELL_LOCAL, "run") => {
+                *self.last_shell_req.lock().unwrap() = serde_json::from_value(input).ok();
+                encode(&ShellRunRes {
+                    exit_code: 0,
+                    stdout: "local-shell-ok".to_owned(),
+                    stderr: String::new(),
+                })
+            }
             (services::WORKSPACE, _) => self.handle_workspace(method, input),
-            (services::CODEMODE, "run") => Ok(json!({
-                "exit_code": 0,
-                "stdout": format!("codemode:{}", input["language"].as_str().unwrap_or_default()),
-                "stderr": "",
-                "files_modified": [],
-                "files_deleted": [],
-                "backend_used": "local_wasm"
-            })),
+            (services::CODEMODE, "run") => {
+                *self.last_codemode_req.lock().unwrap() =
+                    serde_json::from_value(input.clone()).ok();
+                Ok(json!({
+                    "exit_code": 0,
+                    "stdout": format!("codemode:{}", input["language"].as_str().unwrap_or_default()),
+                    "stderr": "",
+                    "files_modified": [],
+                    "files_deleted": [],
+                    "backend_used": "local_wasm"
+                }))
+            }
             _ => Err(HostError::new("service_not_found", format!("{service}.{method}"))),
         }
     }
@@ -352,5 +362,59 @@ fn edit_file_rejects_empty_old_text_and_preserves_bytes() {
     assert_eq!(
         host.workspace.lock().unwrap().get("guard.txt").map(String::as_str),
         Some("original")
+    );
+}
+
+#[test]
+fn run_command_forwards_cwd_and_requested_backend_tier() {
+    let host = FakeHost::with_codemode();
+    let res = invoke(
+        &host,
+        "run_command",
+        json!({ "command": "pwd", "cwd": "packages/app", "backend": "container" }),
+    );
+    assert!(res.ok);
+    let sent = host.last_codemode_req.lock().unwrap().clone().unwrap();
+    assert_eq!(sent.language, "shell");
+    assert_eq!(sent.cwd.as_deref(), Some("packages/app"));
+    assert_eq!(sent.backend, ExecBackendHint::Container);
+
+    let iso = invoke(
+        &host,
+        "run_command",
+        json!({ "command": "ls", "cwd": "  ", "backend": "isolate" }),
+    );
+    assert!(iso.ok);
+    let sent_iso = host.last_codemode_req.lock().unwrap().clone().unwrap();
+    assert_eq!(sent_iso.cwd, None);
+    assert_eq!(sent_iso.backend, ExecBackendHint::Isolate);
+
+    *host.project.lock().unwrap() = Some(ProjectInfo {
+        id: "p1".to_owned(),
+        name: "demo".to_owned(),
+        root_path: "/repo".to_owned(),
+        git_branch: None,
+        changed_count: 0,
+    });
+    let local_rel = invoke(
+        &host,
+        "run_command",
+        json!({ "command": "pwd", "cwd": "sub/dir" }),
+    );
+    assert!(local_rel.ok);
+    assert_eq!(
+        host.last_shell_req.lock().unwrap().as_ref().unwrap().cwd,
+        "/repo/sub/dir"
+    );
+
+    let local_abs = invoke(
+        &host,
+        "run_command",
+        json!({ "command": "pwd", "cwd": "/tmp/work" }),
+    );
+    assert!(local_abs.ok);
+    assert_eq!(
+        host.last_shell_req.lock().unwrap().as_ref().unwrap().cwd,
+        "/tmp/work"
     );
 }

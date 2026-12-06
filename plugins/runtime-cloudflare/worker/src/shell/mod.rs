@@ -6,6 +6,8 @@ mod text;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use self::fs_cmds::dir_exists;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use nacho_contracts::exec::{ExecRequest, ExecResult};
@@ -57,20 +59,19 @@ impl ShellState {
     }
 
     pub fn write_file(&mut self, path: &str, content: String) {
-        let key = resolve_path("", path);
-        if key.is_empty() {
+        if path.is_empty() {
             return;
         }
+        let key = path.to_owned();
         self.deleted.remove(&key);
         self.files.insert(key.clone(), content.clone());
         self.changed.insert(key, content);
     }
 
     pub fn remove_file(&mut self, path: &str) -> bool {
-        let key = resolve_path("", path);
-        if self.files.remove(&key).is_some() {
-            self.changed.remove(&key);
-            self.deleted.insert(key);
+        if self.files.remove(path).is_some() {
+            self.changed.remove(path);
+            self.deleted.insert(path.to_owned());
             true
         } else {
             false

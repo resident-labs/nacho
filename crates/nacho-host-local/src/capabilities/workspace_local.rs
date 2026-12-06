@@ -544,7 +544,22 @@ fn collect_file_hits(
     }
 }
 
+fn resolve_shell_cwd(raw: &str) -> Result<Option<PathBuf>, KernelError> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_dir() {
+        return Err(KernelError::plugin(
+            "invalid_cwd",
+            format!("working directory does not exist or is not a directory: {raw}"),
+        ));
+    }
+    Ok(Some(path))
+}
+
 fn spawn_shell_child(req: &ShellRunReq) -> Result<tokio::process::Child, KernelError> {
+    let cwd = resolve_shell_cwd(&req.cwd)?;
     let mut cmd = Command::new("bash");
     cmd.arg("-lc")
         .arg(&req.command)
@@ -557,8 +572,8 @@ fn spawn_shell_child(req: &ShellRunReq) -> Result<tokio::process::Child, KernelE
         .stderr(Stdio::piped());
     #[cfg(unix)]
     cmd.process_group(0);
-    if !req.cwd.trim().is_empty() && Path::new(&req.cwd).is_dir() {
-        cmd.current_dir(&req.cwd);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
     }
     let mut child = cmd.spawn().map_err(io_err)?;
     if let Some(input) = req.stdin.clone()
@@ -964,5 +979,49 @@ mod tests {
 
         let (b3, _) = split_porcelain_branch("## HEAD (no branch)\n");
         assert_eq!(b3, None);
+    }
+
+    #[test]
+    fn resolve_shell_cwd_rejects_missing_or_non_directory_explicit_cwd() {
+        assert_eq!(resolve_shell_cwd("").unwrap(), None);
+        assert_eq!(resolve_shell_cwd("   ").unwrap(), None);
+
+        let dir = std::env::temp_dir().join(format!(
+            "nacho-shell-cwd-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        fs::write(&file, "hi").unwrap();
+
+        assert_eq!(
+            resolve_shell_cwd(&dir.to_string_lossy()).unwrap(),
+            Some(dir.clone())
+        );
+
+        let missing = dir.join("does-not-exist");
+        let missing_err = resolve_shell_cwd(&missing.to_string_lossy()).unwrap_err();
+        assert!(matches!(
+            missing_err,
+            KernelError::Plugin { ref code, .. } if code == "invalid_cwd"
+        ));
+
+        let file_err = resolve_shell_cwd(&file.to_string_lossy()).unwrap_err();
+        assert!(matches!(
+            file_err,
+            KernelError::Plugin { ref code, .. } if code == "invalid_cwd"
+        ));
+
+        let req = ShellRunReq {
+            cwd: missing.to_string_lossy().into_owned(),
+            command: "echo should-not-run".to_owned(),
+            timeout_ms: Some(5_000),
+            session_id: None,
+            stdin: None,
+        };
+        assert!(spawn_shell_child(&req).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -96,6 +96,64 @@ pub fn safe_rel_path(raw: &str) -> Option<PathBuf> {
     }
 }
 
+pub fn resolve_workspace_cwd(base: &Path, raw: &str) -> Result<PathBuf, String> {
+    let canon_base = fs::canonicalize(base)
+        .map_err(|err| format!("failed to canonicalize workspace root: {err}"))?;
+    let rel = normalize_workspace_rel(base, raw)?;
+    let candidate = if rel.as_os_str().is_empty() {
+        canon_base.clone()
+    } else {
+        canon_base.join(rel)
+    };
+    let canon_cand = fs::canonicalize(&candidate)
+        .map_err(|_| format!("working directory does not exist or is not a directory: {raw}"))?;
+    if !canon_cand.is_dir() {
+        return Err(format!(
+            "working directory does not exist or is not a directory: {raw}"
+        ));
+    }
+    if !canon_cand.starts_with(&canon_base) {
+        return Err(format!("working directory escapes workspace: {raw}"));
+    }
+    Ok(canon_cand)
+}
+
+fn normalize_workspace_rel(base: &Path, raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Ok(PathBuf::new());
+    }
+    if raw.contains('\\') {
+        return Err(format!("invalid working directory: {raw}"));
+    }
+    let rel_raw = if raw.starts_with('/') {
+        strip_workspace_prefix(base, raw)?
+    } else {
+        raw
+    };
+    let mut out = PathBuf::new();
+    for seg in rel_raw.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(format!("working directory escapes workspace: {raw}"));
+        }
+        out.push(seg);
+    }
+    Ok(out)
+}
+
+fn strip_workspace_prefix<'a>(base: &Path, raw: &'a str) -> Result<&'a str, String> {
+    let base_str = base.to_string_lossy();
+    let base_norm = base_str.trim_end_matches('/');
+    if raw.trim_end_matches('/') == base_norm {
+        return Ok("");
+    }
+    let prefix = format!("{base_norm}/");
+    raw.strip_prefix(&prefix)
+        .ok_or_else(|| format!("working directory escapes workspace: {raw}"))
+}
+
 pub fn should_skip_rel(rel: &str) -> bool {
     rel.split('/').any(|seg| SKIP_DIRS.contains(&seg))
 }
