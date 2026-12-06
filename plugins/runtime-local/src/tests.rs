@@ -17,6 +17,7 @@ use crate::native::RuntimeLocalNativePlugin;
 struct FakeHost {
     calls: Mutex<Vec<String>>,
     registered: Mutex<Vec<Value>>,
+    fail_unpin: Mutex<bool>,
 }
 
 impl FakeHost {
@@ -27,6 +28,16 @@ impl FakeHost {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .push(input);
+                Ok(Value::Null)
+            }
+            (services::COMPUTE, "unpin_session") => {
+                if *self
+                    .fail_unpin
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                {
+                    return Err(HostError::new("clear_failed", "provider clear failed"));
+                }
                 Ok(Value::Null)
             }
             (services::LOOP, "run_turn" | "resume") => Ok(turn_response(input)),
@@ -174,6 +185,22 @@ fn turn_status_forwards_to_loop_service() {
 }
 
 #[test]
+fn unpin_compute_forwards_to_compute_unpin_session_and_propagates_errors() {
+    let host = FakeHost::default();
+    let res = call(&host, "unpin_compute", json!({ "session_id": "s-unpin" })).expect("unpin");
+    assert_eq!(res, Value::Null);
+    assert_eq!(host.calls(), vec!["service.compute.unpin_session".to_owned()]);
+
+    *host
+        .fail_unpin
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = true;
+    let err =
+        call(&host, "unpin_compute", json!({ "session_id": "s-unpin" })).expect_err("clear fail");
+    assert_eq!(err.code, "clear_failed");
+}
+
+#[test]
 fn unknown_method_is_rejected() {
     let host = FakeHost::default();
     let error = call(&host, "missing", Value::Null).expect_err("error");
@@ -189,6 +216,10 @@ fn native_manifest_matches_local_contract() {
     assert_eq!(manifest.provides, vec![SERVICE.to_owned()]);
     assert_eq!(
         manifest.requires,
-        vec![services::RUNTIMES.to_owned(), services::LOOP.to_owned()]
+        vec![
+            services::RUNTIMES.to_owned(),
+            services::LOOP.to_owned(),
+            services::COMPUTE.to_owned(),
+        ]
     );
 }
