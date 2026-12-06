@@ -117,6 +117,9 @@ fn proc_has_other_process(proc_root: &Path) -> Result<bool, &'static str> {
             saw_self = true;
             continue;
         }
+        if pid == 1 {
+            continue;
+        }
         return Ok(true);
     }
     if !saw_self {

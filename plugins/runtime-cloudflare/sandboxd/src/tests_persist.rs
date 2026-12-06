@@ -387,6 +387,45 @@ async fn unconditional_proc_quiescence_rejects_any_other_pid_unreadable_proc_and
     assert_eq!(export_workspace(&bad_app).await.status, StatusCode::CONFLICT);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn proc_quiescence_allows_pid_one_and_self_only() {
+    let (dir, _state, app) = make_app(None);
+    let fake_proc = dir.path().join("proc");
+    fs::create_dir_all(fake_proc.join("1")).unwrap_or_else(|_| unreachable!());
+    fs::write(fake_proc.join("1/stat"), "1 (tini) S 0 1 1 0 -1\n")
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(export_workspace(&app).await.status, StatusCode::NO_CONTENT);
+    abort_workspace_export(&app).await;
+
+    fs::create_dir_all(fake_proc.join("42424")).unwrap_or_else(|_| unreachable!());
+    fs::write(fake_proc.join("42424/stat"), "42424 (orphan) Z 1 42424 42424 0 -1\n")
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(export_workspace(&app).await.status, StatusCode::CONFLICT);
+
+    fs::remove_dir_all(fake_proc.join("42424")).unwrap_or_else(|_| unreachable!());
+    assert_eq!(export_workspace(&app).await.status, StatusCode::NO_CONTENT);
+    abort_workspace_export(&app).await;
+
+    fs::create_dir_all(fake_proc.join("42425")).unwrap_or_else(|_| unreachable!());
+    fs::write(fake_proc.join("42425/stat"), "42425 (sleep) S 1 42425 42425 0 -1\n")
+        .unwrap_or_else(|_| unreachable!());
+    assert_eq!(export_workspace(&app).await.status, StatusCode::CONFLICT);
+
+    let pid_one_only = dir.path().join("proc_pid1_only");
+    fs::create_dir_all(pid_one_only.join("1")).unwrap_or_else(|_| unreachable!());
+    let pid_one_only_state = AppState::new(
+        dir.path().join("workspace"),
+        dir.path().join("cargo"),
+        dir.path().join("persist"),
+    )
+    .with_proc_dir(pid_one_only);
+    assert_eq!(
+        export_workspace(&router(pid_one_only_state)).await.status,
+        StatusCode::CONFLICT
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn unreadable_workspace_returns_500_never_204() {

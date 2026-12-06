@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     zstd \
+    tini \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add clippy rustfmt \
     && rustup target add wasm32-unknown-unknown wasm32-wasip2
@@ -34,4 +35,4 @@ ENV NACHO_SANDBOX_PORT=8080 \
     PATH="/cache/cargo/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 WORKDIR /workspace
 EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/nacho-sandboxd"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/nacho-sandboxd"]
