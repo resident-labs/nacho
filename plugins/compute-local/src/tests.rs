@@ -15,7 +15,6 @@ use nacho_contracts::projects::{
 };
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
-use nacho_contracts::topics;
 use nacho_contracts::workspace::{ListFilesRes, ReadFileRes, SnapshotRes, WriteFileReq};
 use serde_json::{Value, json};
 

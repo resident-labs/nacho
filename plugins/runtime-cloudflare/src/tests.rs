@@ -5,7 +5,10 @@ use std::future::Future;
 use std::sync::Mutex;
 
 use nacho_contracts::agent::TurnRes;
-use nacho_contracts::projects::ShellRunReq;
+use nacho_contracts::projects::{
+    ListProjectsRes, ListSessionProjectsRes, LocalFileEntry, LocalFsListRes, LocalFsReadRes,
+    ProjectInfo, SessionProjectRes, ShellRunReq,
+};
 use nacho_contracts::runtime::{RegisterRuntimeReq, RuntimeReadiness, SetDefaultRuntimeReq};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvPutReq};
@@ -37,6 +40,9 @@ struct FakeHost {
     http_responses: Mutex<VecDeque<Value>>,
     http_requests: Mutex<Vec<Value>>,
     appended_events: Mutex<Vec<Value>>,
+    projects: Mutex<Vec<ProjectInfo>>,
+    session_projects: Mutex<BTreeMap<String, String>>,
+    local_files: Mutex<BTreeMap<String, String>>,
 }
 
 impl FakeHost {
@@ -72,6 +78,11 @@ impl FakeHost {
                 Ok(Value::Null)
             }
             (services::COMPUTE, "get_session_compute") => self.get_session_compute(input),
+            (services::PROJECTS, "list_session_projects") => self.list_session_projects(),
+            (services::PROJECTS, "get_session_project") => self.get_session_project(input),
+            (services::PROJECTS, "list") => self.list_projects(),
+            (services::FS_LOCAL, "list") => self.fs_local_list(),
+            (services::FS_LOCAL, "read") => self.fs_local_read(input),
             (services::ACCOUNTS, "register") => Ok(Value::Null),
             (services::SHELL_LOCAL, "run") => self.shell_run(input),
             (services::HTTP, "request") => self.http_request(input),
@@ -156,6 +167,91 @@ impl FakeHost {
             .unwrap_or_else(|error| error.into_inner())
             .pop_front()
             .ok_or_else(|| HostError::new("missing", "missing shell response"))
+    }
+
+    fn list_session_projects(&self) -> Result<Value, HostError> {
+        let assignments = self
+            .session_projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        Ok(serde_json::to_value(ListSessionProjectsRes { assignments }).expect("assignments"))
+    }
+
+    fn get_session_project(&self, input: Value) -> Result<Value, HostError> {
+        let session_id = input
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let projects = self
+            .projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let assigned_id = self
+            .session_projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&session_id)
+            .cloned();
+        let project = assigned_id
+            .and_then(|id| projects.iter().find(|p| p.id == id).cloned())
+            .or_else(|| projects.first().cloned());
+        Ok(serde_json::to_value(SessionProjectRes {
+            session_id,
+            project,
+        })
+        .expect("session project"))
+    }
+
+    fn list_projects(&self) -> Result<Value, HostError> {
+        let projects = self
+            .projects
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let active_project_id = projects.first().map(|p| p.id.clone());
+        Ok(serde_json::to_value(ListProjectsRes {
+            projects,
+            active_project_id,
+        })
+        .expect("projects list"))
+    }
+
+    fn fs_local_list(&self) -> Result<Value, HostError> {
+        let entries = self
+            .local_files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .map(|(path, content)| LocalFileEntry {
+                path: path.clone(),
+                is_dir: false,
+                size_bytes: content.len() as u64,
+            })
+            .collect();
+        Ok(serde_json::to_value(LocalFsListRes { entries }).expect("fs list"))
+    }
+
+    fn fs_local_read(&self, input: Value) -> Result<Value, HostError> {
+        let path = input
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let content = self
+            .local_files
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(path)
+            .cloned()
+            .ok_or_else(|| HostError::new("not_found", "missing file"))?;
+        let total_lines = u32::try_from(content.lines().count()).unwrap_or(u32::MAX);
+        Ok(serde_json::to_value(LocalFsReadRes {
+            content,
+            total_lines,
+        })
+        .expect("fs read"))
     }
 
     fn http_request(&self, input: Value) -> Result<Value, HostError> {

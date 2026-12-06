@@ -2,7 +2,7 @@ use nacho_contracts::compute::{
     ComputeCapability, ComputeCapacityRes, ComputePin, ComputeState, ComputeStatus, ComputeTier,
     PinState, ProviderAdmission, RegisterComputeProviderReq, SessionComputeRes,
 };
-use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
+use nacho_contracts::projects::{GitDiffRes, GitStatusRes, ProjectInfo};
 use serde_json::{Value, json};
 
 use super::{
@@ -379,4 +379,89 @@ fn switch_guard_fails_closed_when_compute_pin_read_errors() {
     assert_eq!(resume_err.code, "incompatible_compute_pin");
 
     assert!(host.http_requests().is_empty());
+}
+
+fn seed_global_project(host: &FakeHost) {
+    host.projects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(ProjectInfo {
+            id: "p-global".to_owned(),
+            name: "global-repo".to_owned(),
+            root_path: "/tmp/global-repo".to_owned(),
+            git_branch: None,
+            changed_count: 0,
+        });
+    host.local_files
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert("README.md".to_owned(), "hello cloud".to_owned());
+}
+
+fn isolate_ensure_response(session_id: &str) -> Value {
+    ok_json_response(json!({
+        "session_id": session_id,
+        "provider_id": ISOLATE_PROVIDER_ID,
+        "service": ISOLATE_SERVICE,
+        "tier": "isolate",
+        "generation": "gen-1",
+        "capabilities": ["workspace_files", "shell", "code_exec"]
+    }))
+}
+
+#[test]
+fn compute_hydration_skips_unbound_sessions_and_uses_compute_import_for_bound_sessions() {
+    let host = with_config();
+    seed_global_project(&host);
+    {
+        let mut responses = host
+            .http_responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        responses.push_back(isolate_ensure_response("s-unbound"));
+        responses.push_back(ok_json_response(json!({ "ok": true })));
+        responses.push_back(isolate_ensure_response("s-bound"));
+    }
+
+    dispatch_compute(
+        &host,
+        ISOLATE_SERVICE,
+        "ensure",
+        json!({ "session_id": "s-unbound", "required_capabilities": [] }),
+    )
+    .expect("unbound ensure");
+
+    host.session_projects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert("s-bound".to_owned(), "p-global".to_owned());
+
+    dispatch_compute(
+        &host,
+        ISOLATE_SERVICE,
+        "ensure",
+        json!({ "session_id": "s-bound", "required_capabilities": [] }),
+    )
+    .expect("bound ensure");
+
+    let reqs = host.http_requests();
+    let urls: Vec<String> = reqs
+        .iter()
+        .filter_map(|req| req["url"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            format!("{}/compute/sessions/s-unbound/isolate/ensure", worker_url()),
+            format!(
+                "{}/compute/sessions/s-bound/isolate/import_workspace",
+                worker_url()
+            ),
+            format!("{}/compute/sessions/s-bound/isolate/ensure", worker_url()),
+        ]
+    );
+    assert!(!urls.iter().any(|url| url.contains("/hydrate")));
+    let import_body: Value =
+        serde_json::from_str(reqs[1]["body"].as_str().expect("import body")).expect("import json");
+    assert_eq!(import_body["files"]["README.md"], json!("hello cloud"));
 }
