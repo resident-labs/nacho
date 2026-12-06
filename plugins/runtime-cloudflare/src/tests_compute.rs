@@ -506,3 +506,49 @@ fn workbench_reads_awake_dirty_pre_pin_workspace_without_allocating() {
     assert!(urls.iter().all(|url| !url.contains("/compute/sessions/")));
     assert!(urls.iter().all(|url| !url.contains("/ensure")));
 }
+
+#[test]
+fn credential_bearing_remote_url_is_omitted_from_compute_hydration() {
+    let host = with_config();
+    seed_global_project(&host);
+    host.session_projects
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert("s-cred".to_owned(), "p-global".to_owned());
+    {
+        let mut shells = host
+            .shell_responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        shells.push_back(shell_ok("def5678\n--\n"));
+        shells.push_back(shell_ok("def5678901234567890\n"));
+        shells.push_back(shell_ok("main\n"));
+        shells.push_back(shell_ok(
+            "https://x-access-token:sentinel-secret@github.com/owner/repo.git\n",
+        ));
+        shells.push_back(shell_ok(""));
+        shells.push_back(shell_ok(""));
+        shells.push_back(shell_ok(""));
+        shells.push_back(shell_ok("README.md\n"));
+    }
+    {
+        let mut responses = host
+            .http_responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        responses.push_back(ok_json_response(json!({ "ok": true })));
+        responses.push_back(cf_ensure_response("s-cred"));
+    }
+    dispatch_compute(
+        &host,
+        COMPUTE_SERVICE,
+        "ensure",
+        json!({ "session_id": "s-cred", "required_capabilities": [] }),
+    )
+    .expect("ensure");
+    let reqs = host.http_requests();
+    let raw_body = reqs[0]["body"].as_str().expect("import body");
+    assert!(!raw_body.contains("sentinel-secret"));
+    let import_body: Value = serde_json::from_str(raw_body).expect("import json");
+    assert!(import_body["hydration"]["remote_url"].is_null());
+}

@@ -229,8 +229,7 @@ async fn collect_git_hydration<H: Host>(
     let remote_url = run_git(host, root, "git remote get-url origin")
         .await
         .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| s.starts_with("https://") || s.starts_with("http://"));
+        .and_then(|s| sanitize_remote_url(&s));
     let needs_bundle = remote_url.is_none() || has_unpushed_commits(host, root).await;
     let bundle_base64 = if needs_bundle {
         create_git_bundle(host, root).await
@@ -250,6 +249,18 @@ async fn collect_git_hydration<H: Host>(
         patch,
         untracked_files,
     })
+}
+
+fn sanitize_remote_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 async fn has_unpushed_commits<H: Host>(host: &H, root: &str) -> bool {
