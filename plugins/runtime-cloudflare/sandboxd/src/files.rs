@@ -6,13 +6,10 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::state::{AppState, MAX_SYNC_FILE_BYTES, safe_rel_path, should_skip_rel};
-
-const MAX_SEARCH_HITS: usize = 200;
-const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct ReadFileReq {
@@ -30,13 +27,6 @@ pub struct WriteFileReq {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct EditFileReq {
-    pub path: String,
-    pub old_text: String,
-    pub new_text: String,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct DeleteFileReq {
     pub path: String,
 }
@@ -45,22 +35,6 @@ pub struct DeleteFileReq {
 pub struct ListFilesReq {
     #[serde(default)]
     pub path: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SearchFilesReq {
-    pub query: String,
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Serialize)]
-struct SearchHit {
-    path: String,
-    line_no: u32,
-    line: String,
 }
 
 fn err_resp(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
@@ -219,51 +193,6 @@ pub async fn write_file(State(state): State<AppState>, Json(req): Json<WriteFile
         .into_response()
 }
 
-pub async fn edit_file(State(state): State<AppState>, Json(req): Json<EditFileReq>) -> Response {
-    let Some(_writer) = state.try_enter_writer() else {
-        return err_resp(StatusCode::CONFLICT, "container_busy", "container_busy");
-    };
-    if !state.is_hydrated().await {
-        return uninitialized_resp();
-    }
-    if req.old_text.is_empty() {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "invalid_arguments",
-            "old_text must not be empty",
-        );
-    }
-    let Some(rel) = safe_rel_path(&req.path) else {
-        return err_resp(StatusCode::BAD_REQUEST, "invalid_path", "invalid file path");
-    };
-    let _guard = state.workspace_lock.write().await;
-    let target = state.workspace_dir.join(rel);
-    let Ok(current) = fs::read_to_string(&target) else {
-        return err_resp(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            format!("file not found: {}", req.path),
-        );
-    };
-    if !current.contains(&req.old_text) {
-        return err_resp(
-            StatusCode::BAD_REQUEST,
-            "old_text_not_found",
-            "old_text was not found in the file",
-        );
-    }
-    let updated = current.replacen(&req.old_text, &req.new_text, 1);
-    if let Err(err) = fs::write(&target, updated) {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "io_error", err.to_string());
-    }
-    let (additions, deletions) = diff_counts(&req.old_text, &req.new_text);
-    (
-        StatusCode::OK,
-        Json(json!({ "ok": true, "additions": additions, "deletions": deletions })),
-    )
-        .into_response()
-}
-
 pub async fn delete_file(
     State(state): State<AppState>,
     Json(req): Json<DeleteFileReq>,
@@ -300,49 +229,6 @@ pub async fn list_files(State(state): State<AppState>, Json(req): Json<ListFiles
     collect_files(&state.workspace_dir, &state.workspace_dir, &prefix, &mut files);
     files.sort();
     (StatusCode::OK, Json(json!({ "ok": true, "files": files }))).into_response()
-}
-
-pub async fn search_files(
-    State(state): State<AppState>,
-    Json(req): Json<SearchFilesReq>,
-) -> Response {
-    if !state.is_hydrated().await {
-        return uninitialized_resp();
-    }
-    let _guard = state.workspace_lock.read().await;
-    let prefix = normalize_prefix(req.path.as_deref());
-    let limit = req.limit.unwrap_or(MAX_SEARCH_HITS).min(MAX_SEARCH_HITS);
-    let needle = req.query.to_lowercase();
-    let mut files = Vec::new();
-    collect_files(&state.workspace_dir, &state.workspace_dir, &prefix, &mut files);
-    files.sort();
-    let mut hits = Vec::new();
-    for rel in files {
-        let path = state.workspace_dir.join(&rel);
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
-        if meta.len() > MAX_SEARCH_FILE_BYTES {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        for (idx, line) in content.lines().enumerate() {
-            if line.to_lowercase().contains(&needle) {
-                hits.push(SearchHit {
-                    path: rel.clone(),
-                    line_no: idx as u32 + 1,
-                    line: line.to_owned(),
-                });
-                if hits.len() >= limit {
-                    return (StatusCode::OK, Json(json!({ "ok": true, "hits": hits })))
-                        .into_response();
-                }
-            }
-        }
-    }
-    (StatusCode::OK, Json(json!({ "ok": true, "hits": hits }))).into_response()
 }
 
 pub async fn snapshot_files(State(state): State<AppState>) -> Response {

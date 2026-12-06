@@ -528,7 +528,7 @@ async fn file_tools_write_and_shell_edits_coexist_without_clobber() {
 }
 
 #[tokio::test]
-async fn file_tools_edit_list_search_and_delete_work_on_live_checkout() {
+async fn file_tools_list_snapshot_and_delete_work_on_live_checkout() {
     let (_dir, app) = new_test_app();
     assert_eq!(
         call_json(
@@ -542,6 +542,14 @@ async fn file_tools_edit_list_search_and_delete_work_on_live_checkout() {
         StatusCode::OK
     );
 
+    let (_, list_res) = call_json(&app, Method::POST, "/files/list", Some(json!({}))).await;
+    assert_eq!(list_res["files"], json!(["app.txt", "other.txt"]));
+
+    let (st_snap, snap_res) = call_json(&app, Method::POST, "/files/snapshot", None).await;
+    assert_eq!(st_snap, StatusCode::OK);
+    assert_eq!(snap_res["files"]["app.txt"], json!("hello\nworld"));
+    assert_eq!(snap_res["files"]["other.txt"], json!("remove-me"));
+
     assert_eq!(
         call_json(
             &app,
@@ -551,28 +559,19 @@ async fn file_tools_edit_list_search_and_delete_work_on_live_checkout() {
         )
         .await
         .0,
-        StatusCode::OK
+        StatusCode::NOT_FOUND
     );
-    let (_, exec2) = call_json(
-        &app,
-        Method::POST,
-        "/exec",
-        Some(json!({ "command": "cat app.txt" })),
-    )
-    .await;
-    assert_eq!(exec2["stdout"], json!("hello\nnacho"));
-
-    let (_, list_res) = call_json(&app, Method::POST, "/files/list", Some(json!({}))).await;
-    assert_eq!(list_res["files"], json!(["app.txt", "other.txt"]));
-
-    let (_, search_res) = call_json(
-        &app,
-        Method::POST,
-        "/files/search",
-        Some(json!({ "query": "nacho" })),
-    )
-    .await;
-    assert_eq!(search_res["hits"][0]["path"], json!("app.txt"));
+    assert_eq!(
+        call_json(
+            &app,
+            Method::POST,
+            "/files/search",
+            Some(json!({ "query": "hello" })),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
 
     assert_eq!(
         call_json(
@@ -596,7 +595,7 @@ async fn file_tools_edit_list_search_and_delete_work_on_live_checkout() {
 }
 
 #[tokio::test]
-async fn file_read_preserves_trailing_newline_and_crlf_across_edits() {
+async fn file_read_preserves_trailing_newline_and_crlf_across_writes() {
     let (_dir, app) = new_test_app();
     assert_eq!(
         call_json(
@@ -623,21 +622,21 @@ async fn file_read_preserves_trailing_newline_and_crlf_across_edits() {
         call_json(
             &app,
             Method::POST,
-            "/files/edit",
-            Some(json!({ "path": "lf.txt", "old_text": "old", "new_text": "new" })),
+            "/files/write",
+            Some(json!({ "path": "lf.txt", "content": "new\n" })),
         )
         .await
         .0,
         StatusCode::OK
     );
-    let (_, read_edited) = call_json(
+    let (_, read_written) = call_json(
         &app,
         Method::POST,
         "/files/read",
         Some(json!({ "path": "lf.txt" })),
     )
     .await;
-    assert_eq!(read_edited["content"], json!("new\n"));
+    assert_eq!(read_written["content"], json!("new\n"));
 
     let (_, read_crlf) = call_json(
         &app,
