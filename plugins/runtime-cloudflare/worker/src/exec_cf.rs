@@ -5,7 +5,7 @@ use js_sys::{Array, Object, Reflect};
 use nacho_contracts::exec::{ExecRequest, ExecResult, RepoHydration};
 use nacho_kernel::{BoxFuture, KernelError};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use wasm_bindgen::JsValue;
 use worker::{Env, Headers, Method, Request, RequestInit};
 
@@ -14,6 +14,7 @@ use crate::container_cf::{
     self, CONTAINER_BACKEND, ExecContext, await_js, call_js, is_available, js_message,
     lookup_binding,
 };
+use crate::daemon_files;
 use crate::shell::ShellRunOutcome;
 use crate::stream_cf::StreamHub;
 use crate::workspace_router::SandboxBackend;
@@ -243,16 +244,10 @@ impl SandboxBackend for CfSandboxBackend {
                 session_id,
                 "/files/read",
                 &json!({ "path": path }),
+                daemon_files::MAX_DAEMON_READ_BYTES,
             )
             .await?;
-            if status == 404 {
-                return Ok(None);
-            }
-            let val = container_cf::parse_container_ok_json(status, &text)?;
-            Ok(val
-                .get("content")
-                .and_then(Value::as_str)
-                .map(str::to_owned))
+            daemon_files::parse_daemon_read_file(status, &text)
         })
     }
 
@@ -268,10 +263,10 @@ impl SandboxBackend for CfSandboxBackend {
                 session_id,
                 "/files/write",
                 &json!({ "path": path, "content": content }),
+                daemon_files::MAX_DAEMON_WRITE_DELETE_BYTES,
             )
             .await?;
-            let _ = container_cf::parse_container_ok_json(status, &text)?;
-            Ok(())
+            daemon_files::parse_daemon_ok_ack(status, &text, "/files/write")
         })
     }
 
@@ -286,10 +281,10 @@ impl SandboxBackend for CfSandboxBackend {
                 session_id,
                 "/files/delete",
                 &json!({ "path": path }),
+                daemon_files::MAX_DAEMON_WRITE_DELETE_BYTES,
             )
             .await?;
-            let _ = container_cf::parse_container_ok_json(status, &text)?;
-            Ok(())
+            daemon_files::parse_daemon_ok_ack(status, &text, "/files/delete")
         })
     }
 
@@ -304,19 +299,27 @@ impl SandboxBackend for CfSandboxBackend {
                 session_id,
                 "/files/list",
                 &json!({ "path": prefix }),
+                daemon_files::MAX_DAEMON_LIST_BYTES,
             )
             .await?;
-            let val = container_cf::parse_container_ok_json(status, &text)?;
-            Ok(val
-                .get("files")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default())
+            daemon_files::parse_daemon_list_files(status, &text)
+        })
+    }
+
+    fn file_sizes<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, usize>, KernelError>> {
+        Box::pin(async move {
+            let (status, text) = container_cf::post_container_json(
+                &self.env,
+                session_id,
+                "/files/sizes",
+                &json!({}),
+                daemon_files::MAX_DAEMON_SIZES_BYTES,
+            )
+            .await?;
+            daemon_files::parse_daemon_file_sizes(status, &text)
         })
     }
 
@@ -330,18 +333,10 @@ impl SandboxBackend for CfSandboxBackend {
                 session_id,
                 "/files/snapshot",
                 &json!({}),
+                daemon_files::MAX_DAEMON_SNAPSHOT_BYTES,
             )
             .await?;
-            let val = container_cf::parse_container_ok_json(status, &text)?;
-            let mut out = BTreeMap::new();
-            if let Some(map) = val.get("files").and_then(Value::as_object) {
-                for (k, v) in map {
-                    if let Some(s) = v.as_str() {
-                        out.insert(k.clone(), s.to_owned());
-                    }
-                }
-            }
-            Ok(out)
+            daemon_files::parse_daemon_snapshot(status, &text)
         })
     }
 

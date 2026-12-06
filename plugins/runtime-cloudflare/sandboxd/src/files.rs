@@ -11,6 +11,9 @@ use serde_json::json;
 
 use crate::state::{AppState, MAX_SYNC_FILE_BYTES, safe_rel_path, should_skip_rel};
 
+pub const MAX_SNAPSHOT_FILE_BYTES: u64 = MAX_SYNC_FILE_BYTES;
+pub const MAX_SNAPSHOT_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Deserialize)]
 pub struct ReadFileReq {
     pub path: String,
@@ -219,6 +222,30 @@ pub async fn delete_file(
     (StatusCode::OK, Json(json!({ "ok": true, "deleted": deleted }))).into_response()
 }
 
+fn collect_file_sizes(root: &Path, dir: &Path, out: &mut BTreeMap<String, u64>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if should_skip_rel(&rel_str) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_file_sizes(root, &path, out);
+        } else if meta.is_file() {
+            out.insert(rel_str, meta.len());
+        }
+    }
+}
+
 pub async fn list_files(State(state): State<AppState>, Json(req): Json<ListFilesReq>) -> Response {
     if !state.is_hydrated().await {
         return uninitialized_resp();
@@ -231,6 +258,20 @@ pub async fn list_files(State(state): State<AppState>, Json(req): Json<ListFiles
     (StatusCode::OK, Json(json!({ "ok": true, "files": files }))).into_response()
 }
 
+pub async fn file_sizes(State(state): State<AppState>) -> Response {
+    if !state.is_hydrated().await {
+        return uninitialized_resp();
+    }
+    let _guard = state.workspace_lock.read().await;
+    let mut sizes = BTreeMap::new();
+    collect_file_sizes(&state.workspace_dir, &state.workspace_dir, &mut sizes);
+    (StatusCode::OK, Json(json!({ "ok": true, "sizes": sizes }))).into_response()
+}
+
+fn snapshot_too_large_resp(message: String) -> Response {
+    err_resp(StatusCode::PAYLOAD_TOO_LARGE, "snapshot_too_large", message)
+}
+
 pub async fn snapshot_files(State(state): State<AppState>) -> Response {
     if !state.is_hydrated().await {
         return uninitialized_resp();
@@ -240,17 +281,38 @@ pub async fn snapshot_files(State(state): State<AppState>) -> Response {
     collect_files(&state.workspace_dir, &state.workspace_dir, "", &mut paths);
     paths.sort();
     let mut files = BTreeMap::new();
+    let mut total_bytes: usize = 0;
     for rel in paths {
         let path = state.workspace_dir.join(&rel);
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
-        if meta.len() > MAX_SYNC_FILE_BYTES {
+        if meta.len() > MAX_SNAPSHOT_FILE_BYTES {
+            return snapshot_too_large_resp(format!(
+                "snapshot file {rel} ({} bytes) exceeds {MAX_SNAPSHOT_FILE_BYTES} byte limit",
+                meta.len()
+            ));
+        }
+        let Ok(bytes) = fs::read(&path) else {
             continue;
+        };
+        if bytes.len() as u64 > MAX_SNAPSHOT_FILE_BYTES {
+            return snapshot_too_large_resp(format!(
+                "snapshot file {rel} ({} bytes) exceeds {MAX_SNAPSHOT_FILE_BYTES} byte limit",
+                bytes.len()
+            ));
         }
-        if let Ok(content) = fs::read_to_string(&path) {
-            files.insert(rel, content);
+        let Ok(content) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let next_total = total_bytes.saturating_add(content.len());
+        if next_total > MAX_SNAPSHOT_TOTAL_BYTES {
+            return snapshot_too_large_resp(format!(
+                "snapshot total size exceeds {MAX_SNAPSHOT_TOTAL_BYTES} byte limit at {rel}"
+            ));
         }
+        total_bytes = next_total;
+        files.insert(rel, content);
     }
     (StatusCode::OK, Json(json!({ "ok": true, "files": files }))).into_response()
 }

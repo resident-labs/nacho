@@ -74,6 +74,7 @@ pub fn router(state: AppState) -> Router {
         .route("/files/write", post(files::write_file))
         .route("/files/delete", post(files::delete_file))
         .route("/files/list", post(files::list_files))
+        .route("/files/sizes", post(files::file_sizes))
         .route("/files/snapshot", post(files::snapshot_files))
         .route("/files/export", post(export::export_file))
         .route("/changes", get(changes::get_changes))
