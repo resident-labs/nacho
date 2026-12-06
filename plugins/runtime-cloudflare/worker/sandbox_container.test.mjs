@@ -1240,7 +1240,7 @@ test("changes export and published direct-op routes enforce admission, headers, 
 });
 
 test("container readiness timeout aborts hanging health probe within remaining budget and reports sandbox_start_timeout", async () => {
-  assert.equal(READY_TIMEOUT_MS, 90_000);
+  assert.equal(READY_TIMEOUT_MS, 45_000);
   const h = createHarness();
   let abortedSignals = 0;
   const origGetTcpPort = h.container.getTcpPort.bind(h.container);
@@ -1281,7 +1281,58 @@ test("container readiness timeout aborts hanging health probe within remaining b
   assert.equal(resp.status, 503);
   const body = await resp.json();
   assert.equal(body.code, "sandbox_start_timeout");
+  assert.match(body.error, /elapsed_ms=\d+/);
+  assert.match(body.error, /running=(true|false)/);
+  assert.match(body.error, /probes=\d+/);
+  assert.match(body.error, /last_error=.+/);
+  assert.equal(h.container.state.startCount, 2);
+  assert.equal(h.container.state.destroyCount, 2);
   assert.equal(h.container.running, false);
   const row = h.sqlStorage.exec("SELECT restore_pending FROM workspace_lifecycle WHERE id = 1").toArray()[0];
   assert.equal(row.restore_pending, 0);
+});
+
+test("readiness timeout destroys stuck instance even when running=false and retries once", async () => {
+  const h = createHarness();
+  const origWaitUntilReady = h.doInstance.waitUntilReady.bind(h.doInstance);
+  const origStart = h.container.start.bind(h.container);
+  let attempt = 0;
+  h.container.start = async (opts) => {
+    attempt += 1;
+    await origStart(opts);
+    if (attempt === 1) {
+      h.container.state.running = false;
+      h.container.state.healthStatus = 503;
+    } else {
+      h.container.state.healthStatus = 200;
+    }
+  };
+  h.doInstance.waitUntilReady = (c) => origWaitUntilReady(c, 40, 20);
+
+  const resp = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo ok" } }));
+  assert.equal(resp.status, 200);
+  assert.equal(h.container.state.startCount, 2);
+  assert.equal(h.container.state.destroyCount, 1);
+  assert.equal(h.container.running, true);
+});
+
+test("destroy failure after readiness timeout is reported and not swallowed", async () => {
+  const h = createHarness();
+  h.container.state.healthStatus = 503;
+  h.container.destroy = async () => {
+    h.container.state.destroyCount += 1;
+    throw new Error("destroy boom");
+  };
+  const origWaitUntilReady = h.doInstance.waitUntilReady.bind(h.doInstance);
+  h.doInstance.waitUntilReady = (c) => origWaitUntilReady(c, 40, 20);
+
+  const resp = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo nope" } }));
+  assert.equal(resp.status, 503);
+  const body = await resp.json();
+  assert.equal(body.code, "sandbox_start_timeout");
+  assert.match(body.error, /destroy_error=destroy boom/);
+  assert.equal(h.container.state.startCount, 1);
+  assert.ok(h.container.state.destroyCount >= 1);
+  const row = h.sqlStorage.exec("SELECT restore_pending FROM workspace_lifecycle WHERE id = 1").toArray()[0];
+  assert.equal(row.restore_pending, 1);
 });
