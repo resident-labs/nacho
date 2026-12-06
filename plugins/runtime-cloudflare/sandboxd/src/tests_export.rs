@@ -107,6 +107,9 @@ async fn export_rejects_failed_hydrate_rebind_and_reset_on_same_boot() {
     let gen_id = boot_generation(&app).await;
     let ws_a = hydrate_files(&app, json!({ "secret.txt": "workspace-a\n" })).await;
 
+    let (reset_before_fail, _) = call_json(&app, Method::POST, "/reset", Some(json!({}))).await;
+    assert_eq!(reset_before_fail, StatusCode::OK);
+
     let (fail_status, fail_res) = call_json(
         &app,
         Method::POST,

@@ -1,9 +1,8 @@
 use std::sync::Mutex;
 
 use nacho_contracts::compute::{
-    ComputeCapability, ComputeCapacityRes, ComputeEnsureReq, ComputeEnsureRes, ComputeProvider,
-    ComputeSessionReq, ComputeTier, ProviderAdmission, RegisterComputeProviderReq,
-    RemoteGitDiffReq, WorkspaceImportReq,
+    ComputeCapacityRes, ComputeEnsureReq, ComputeProvider, ComputeSessionReq, ComputeTier,
+    ProviderAdmission, RegisterComputeProviderReq, RemoteGitDiffReq, WorkspaceImportReq,
 };
 use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use nacho_contracts::services;
@@ -19,8 +18,8 @@ use crate::compute_ops;
 use crate::container_cf;
 
 pub const PLUGIN_ID: &str = "nacho.cf.compute";
-pub const PROVIDER_ID: &str = "cloudflare";
-pub const SERVICE: &str = "service.compute.cloudflare";
+pub const PROVIDER_ID: &str = compute_ops::CF_PROVIDER_ID;
+pub const SERVICE: &str = compute_ops::CF_COMPUTE_SERVICE;
 const VERSION: &str = "0.1.0";
 
 pub struct ComputeCfPlugin {
@@ -53,28 +52,18 @@ pub fn capacity_res() -> ComputeCapacityRes {
     }
 }
 
-fn capabilities() -> Vec<ComputeCapability> {
-    vec![
-        ComputeCapability::WorkspaceFiles,
-        ComputeCapability::Shell,
-        ComputeCapability::CodeExec,
-        ComputeCapability::Hydrate,
-        ComputeCapability::Changes,
-        ComputeCapability::Sleep,
-    ]
-}
-
-fn provider_descriptor() -> ComputeProvider {
+fn provider_descriptor(has_container: bool) -> ComputeProvider {
     ComputeProvider {
         id: PROVIDER_ID.to_owned(),
         plugin_id: PLUGIN_ID.to_owned(),
         service: SERVICE.to_owned(),
         label: "Cloudflare".to_owned(),
         description: "Cloudflare Workers isolate and on-demand Linux container".to_owned(),
-        tier: ComputeTier::Container,
+        tier: compute_ops::provider_tier(has_container),
         priority: 60,
         admission: ProviderAdmission::Open,
-        capabilities: capabilities(),
+        capabilities: compute_ops::provider_capabilities(has_container),
+        container_capabilities: compute_ops::provider_container_capabilities(has_container),
         status_detail: None,
     }
 }
@@ -103,20 +92,60 @@ async fn call_void<Req: Serialize>(
     Ok(())
 }
 
-async fn handle_ensure(env: &Env, req: ComputeEnsureReq) -> Result<Payload, KernelError> {
-    let generation = container_cf::status_info(env, &req.session_id)
-        .await
-        .ok()
-        .and_then(|info| info.generation);
-    Payload::json(&ComputeEnsureRes {
-        session_id: req.session_id,
-        provider_id: PROVIDER_ID.to_owned(),
-        service: SERVICE.to_owned(),
-        tier: ComputeTier::Container,
-        generation,
-        capabilities: capabilities(),
-        detail: None,
+async fn handle_ensure(
+    env: &Env,
+    ctx: &Context,
+    req: ComputeEnsureReq,
+) -> Result<Payload, KernelError> {
+    let has_container = container_cf::has_container_binding(env);
+    let sid = req.session_id.clone();
+    let owner = compute_ops::resolve_ensure_owner(
+        ctx,
+        &sid,
+        compute_ops::requires_container_wake(&req),
+        || {
+            let promote_sid = sid.clone();
+            async move {
+                call_void(
+                    ctx,
+                    services::WORKSPACE,
+                    "promote",
+                    &ComputeSessionReq {
+                        session_id: promote_sid,
+                    },
+                )
+                .await
+            }
+        },
+    )
+    .await?;
+    let already_container = owner == compute_ops::WorkspaceOwner::Container;
+    let effective_req = if already_container {
+        ComputeEnsureReq {
+            min_tier: Some(ComputeTier::Container),
+            ..req
+        }
+    } else {
+        req
+    };
+    let res = compute_ops::ensure_session(effective_req, has_container, |sid| async move {
+        if !already_container {
+            call_void(
+                ctx,
+                services::WORKSPACE,
+                "promote",
+                &ComputeSessionReq {
+                    session_id: sid.clone(),
+                },
+            )
+            .await?;
+        }
+        container_cf::ensure_awake(env, &sid)
+            .await
+            .map_err(|err| KernelError::plugin(&err.code, err.message))
     })
+    .await?;
+    Payload::json(&res)
 }
 
 async fn handle_invoke(ctx: &Context, req: InvokeToolReq) -> Result<Payload, KernelError> {
@@ -134,6 +163,7 @@ async fn handle_clear(
             .await
             .map_err(|err| KernelError::plugin(&err.code, err.message))?;
     }
+    compute_ops::clear_session_promoted(ctx, &req.session_id).await?;
     compute_ops::clear_session_vfs(ctx, &req.session_id).await?;
     Payload::json(&Value::Null)
 }
@@ -143,6 +173,10 @@ async fn handle_changes(
     ctx: &Context,
     req: ComputeSessionReq,
 ) -> Result<Payload, KernelError> {
+    if compute_ops::is_session_promoted(ctx, &req.session_id).await? {
+        let container_changes = container_cf::fetch_changes_waking(env, &req.session_id).await?;
+        return Payload::json(&container_changes);
+    }
     if let Ok(Some(container_changes)) = container_cf::fetch_changes(env, &req.session_id).await {
         return Payload::json(&container_changes);
     }
@@ -195,6 +229,14 @@ async fn handle_import_workspace(
     ctx: &Context,
     req: WorkspaceImportReq,
 ) -> Result<Payload, KernelError> {
+    if compute_ops::workspace_owner(ctx, &req.session_id).await? != compute_ops::WorkspaceOwner::Vfs
+    {
+        tracing::info!(
+            session_id = %req.session_id,
+            "ignoring baseline workspace import for already-promoted session"
+        );
+        return Payload::json(&json!({ "ok": true, "ignored": true }));
+    }
     for (path, content) in req.files {
         call_void(
             ctx,
@@ -231,14 +273,27 @@ async fn handle_import_workspace(
 }
 
 async fn handle_status(env: &Env, req: ComputeSessionReq) -> Result<Payload, KernelError> {
-    let (status, generation, workspace_id) = match container_cf::status_info(env, &req.session_id).await
-    {
-        Ok(info) => (info.status, info.generation, info.workspace_id),
-        Err(_) => (container_cf::status(env, &req.session_id).await, None, None),
-    };
+    let (status, deployment, generation, workspace_id) =
+        match container_cf::status_info(env, &req.session_id).await {
+            Ok(info) => (
+                info.status,
+                info.deployment,
+                info.generation,
+                info.workspace_id,
+            ),
+            Err(_) => (
+                container_cf::status(env, &req.session_id).await,
+                None,
+                None,
+                None,
+            ),
+        };
     let mut val = serde_json::to_value(&status)
         .map_err(|e| KernelError::Serialization(e.to_string()))?;
     if let Some(obj) = val.as_object_mut() {
+        if let Some(dep) = deployment {
+            obj.insert("deployment".to_owned(), Value::String(dep.to_owned()));
+        }
         if let Some(gen_id) = generation {
             obj.insert("generation".to_owned(), Value::String(gen_id));
         }
@@ -257,7 +312,7 @@ async fn dispatch(
     let ctx = plugin.context()?;
     match method {
         "capacity" => Payload::json(&capacity_res()),
-        "ensure" => handle_ensure(&plugin.env, input.parse_json()?).await,
+        "ensure" => handle_ensure(&plugin.env, &ctx, input.parse_json()?).await,
         "invoke_tool" => handle_invoke(&ctx, input.parse_json()?).await,
         "status" => handle_status(&plugin.env, input.parse_json()?).await,
         "sleep" => {
@@ -283,6 +338,7 @@ impl PluginInstance for ComputeCfPlugin {
             version: VERSION.to_owned(),
             provides: vec![SERVICE.to_owned()],
             requires: vec![
+                services::STORAGE.to_owned(),
                 services::COMPUTE.to_owned(),
                 services::WORKSPACE.to_owned(),
                 services::CODEMODE.to_owned(),
@@ -298,8 +354,9 @@ impl PluginInstance for ComputeCfPlugin {
         Box::pin(async move {
             ctx.provide_service(SERVICE)?;
             *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
+            let has_container = container_cf::has_container_binding(&self.env);
             let req = RegisterComputeProviderReq {
-                provider: provider_descriptor(),
+                provider: provider_descriptor(has_container),
             };
             call_void(&ctx, services::COMPUTE, "register", &req).await
         })

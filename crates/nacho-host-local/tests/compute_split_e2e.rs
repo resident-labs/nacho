@@ -126,6 +126,7 @@ fn remote_compute_caps() -> Vec<ComputeCapability> {
         ComputeCapability::WorkspaceFiles,
         ComputeCapability::Shell,
         ComputeCapability::CodeExec,
+        ComputeCapability::CodeExecJs,
     ]
 }
 
@@ -149,6 +150,7 @@ impl MockRemoteCompute {
                     service: "service.compute.remote-mock".to_owned(),
                     tier: ComputeTier::Container,
                     generation: Some("remote-gen-1".to_owned()),
+                    workspace_id: None,
                     capabilities: remote_compute_caps(),
                     detail: None,
                 })
@@ -215,6 +217,7 @@ impl PluginInstance for MockRemoteCompute {
                     priority: 100,
                     admission: ProviderAdmission::Open,
                     capabilities: remote_compute_caps(),
+                    container_capabilities: None,
                     status_detail: None,
                 },
             };

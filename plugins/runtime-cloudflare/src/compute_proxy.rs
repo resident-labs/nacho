@@ -16,9 +16,10 @@ const POOL_SESSION: &str = "_pool";
 pub(crate) async fn register_providers<H: Host>(
     host: &H,
     config: &CloudflareConfig,
+    container_supported: bool,
 ) -> Result<(), HostError> {
     let req = RegisterComputeProviderReq {
-        provider: cloudflare_provider(config),
+        provider: cloudflare_provider(config, container_supported),
     };
     call_void(host, services::COMPUTE, "register", &req).await
 }
@@ -151,24 +152,60 @@ fn parse_compute_error(url: &str, status: u16, body: &str) -> HostError {
     HostError::new("cloudflare_http", msg)
 }
 
-fn cloudflare_provider(config: &CloudflareConfig) -> ComputeProvider {
+pub(crate) async fn probe_container_supported<H: Host>(
+    host: &H,
+    config: &CloudflareConfig,
+) -> bool {
+    let url = compute_endpoint(config, POOL_SESSION, "status");
+    let body = json!({ "session_id": POOL_SESSION });
+    match post_compute_json(host, config, &url, &body).await {
+        Ok(val) => parse_container_supported(&val),
+        Err(_) => false,
+    }
+}
+
+fn parse_container_supported(status: &Value) -> bool {
+    status.get("deployment").and_then(Value::as_str) == Some("container")
+}
+
+fn cloudflare_provider(config: &CloudflareConfig, container_supported: bool) -> ComputeProvider {
+    let mut capabilities = vec![
+        ComputeCapability::WorkspaceFiles,
+        ComputeCapability::Shell,
+        ComputeCapability::CodeExec,
+        ComputeCapability::CodeExecJs,
+        ComputeCapability::Hydrate,
+        ComputeCapability::Changes,
+    ];
+    let (tier, container_capabilities) = if container_supported {
+        capabilities.push(ComputeCapability::ExecStream);
+        capabilities.push(ComputeCapability::Sleep);
+        (
+            ComputeTier::Container,
+            Some(vec![
+                ComputeCapability::WorkspaceFiles,
+                ComputeCapability::Shell,
+                ComputeCapability::CodeExec,
+                ComputeCapability::Hydrate,
+                ComputeCapability::Changes,
+                ComputeCapability::ExecStream,
+                ComputeCapability::Sleep,
+            ]),
+        )
+    } else {
+        (ComputeTier::Isolate, None)
+    };
     ComputeProvider {
         id: COMPUTE_PROVIDER_ID.to_owned(),
         plugin_id: ID.to_owned(),
         service: COMPUTE_SERVICE.to_owned(),
         label: "Cloudflare".to_owned(),
         description: "Cloudflare Workers isolate and on-demand Linux container".to_owned(),
-        tier: ComputeTier::Container,
+        tier,
         priority: 60,
         admission: ProviderAdmission::Open,
-        capabilities: vec![
-            ComputeCapability::WorkspaceFiles,
-            ComputeCapability::Shell,
-            ComputeCapability::CodeExec,
-            ComputeCapability::Hydrate,
-            ComputeCapability::Changes,
-            ComputeCapability::Sleep,
-        ],
+        capabilities,
+        container_capabilities,
         status_detail: Some(format!("Cloudflare Workers ({})", config.account)),
     }
 }

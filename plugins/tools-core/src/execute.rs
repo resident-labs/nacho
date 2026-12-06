@@ -93,9 +93,10 @@ async fn compute_tool<H: Host>(
     let invoke_req = ComputeInvokeReq {
         request: request.clone(),
         min_tier: requested_min_tier(&request.arguments),
-        required_capabilities: builtin::required_capability(&request.tool_name)
-            .into_iter()
-            .collect(),
+        required_capabilities: builtin::required_capabilities_for_invoke(
+            &request.tool_name,
+            &request.arguments,
+        ),
     };
     match call_json(host, services::COMPUTE, "invoke_tool", &invoke_req).await {
         Ok(response) => Ok(response),

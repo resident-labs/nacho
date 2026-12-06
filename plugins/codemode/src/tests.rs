@@ -18,6 +18,7 @@ struct FakeHost {
     store: Mutex<BTreeMap<(String, String), Value>>,
     exec: Mutex<Option<ExecResult>>,
     workspace: Mutex<BTreeMap<String, String>>,
+    fail_kv_get: Mutex<bool>,
 }
 
 impl FakeHost {
@@ -33,6 +34,13 @@ impl FakeHost {
     }
 
     fn get(&self, input: Value) -> Result<Value, HostError> {
+        if *self
+            .fail_kv_get
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+        {
+            return Err(HostError::new("storage_error", "kv read failed"));
+        }
         let request: KvGetReq = decode(input)?;
         let key = (request.namespace, request.key);
         let value = self
@@ -259,4 +267,44 @@ fn tool_def_describes_code_exec() {
         definition["parameters"]["properties"]["backend"]["enum"],
         json!(["auto", "isolate", "container", "local_wasm"])
     );
+}
+
+#[test]
+fn get_hydration_propagates_storage_and_corrupt_record_errors() {
+    let host = FakeHost::default();
+    let absent = call(
+        &host,
+        services::WORKSPACE,
+        "get_hydration",
+        json!({ "session_id": "s1" }),
+    )
+    .ok();
+    assert_eq!(absent, Some(Value::Null));
+
+    host.store
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(
+            ("repo_hydration".to_owned(), "s1".to_owned()),
+            json!("not-a-hydration-object"),
+        );
+    let corrupt_err = call(
+        &host,
+        services::WORKSPACE,
+        "get_hydration",
+        json!({ "session_id": "s1" }),
+    );
+    assert!(matches!(corrupt_err, Err(err) if err.code == "invalid_hydration"));
+
+    *host
+        .fail_kv_get
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = true;
+    let storage_err = call(
+        &host,
+        services::WORKSPACE,
+        "get_hydration",
+        json!({ "session_id": "s1" }),
+    );
+    assert!(matches!(storage_err, Err(err) if err.code == "storage_error"));
 }

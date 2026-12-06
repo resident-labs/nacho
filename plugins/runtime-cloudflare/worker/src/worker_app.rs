@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use crate::{
     compute_cf, container_cf, exec_cf, http_cf, kernel_control_cf, storage_do, stream_cf,
+    workspace_router,
 };
 
 use llm::LlmNativePlugin;
 use nacho_accounts::AccountsNativePlugin;
-use nacho_codemode::CodeModeNativePlugin;
 use nacho_commands::CommandsNativePlugin;
 use nacho_compute_registry::ComputeRegistryNativePlugin;
 use nacho_contracts::agent::{ResumeReq, RunTurnReq};
@@ -16,7 +16,7 @@ use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::services;
 use nacho_contracts::session::GetEventsReq;
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
-use nacho_contracts::workspace::{SnapshotReq, WriteFileReq};
+use nacho_contracts::workspace::SnapshotReq;
 use nacho_durable_loop::DurableLoopNativePlugin;
 use nacho_github::GithubNativePlugin;
 use nacho_kernel::{Kernel, KernelError, Payload, PluginInstance};
@@ -48,7 +48,7 @@ use worker::{
 };
 
 pub use compute_cf::ComputeCfPlugin;
-pub use exec_cf::CfExecRouterPlugin;
+pub use exec_cf::CfSandboxBackend;
 pub use http_cf::CfHttpPlugin;
 pub use storage_do::DoSqliteStoragePlugin;
 use stream_cf::{CfStreamBridgePlugin, StreamHub, sse_frame};
@@ -120,13 +120,19 @@ fn error_response(error: &KernelError) -> worker::Result<Response> {
             let status = match code.as_str() {
                 "unknown_method" => 404,
                 "invalid_request" | "invalid_arguments" | "invalid_session_id" => 400,
-                "container_busy" | "clear_pending" => 409,
+                "container_busy"
+                | "clear_pending"
+                | "checkout_uninitialized"
+                | "js_unavailable_after_promotion"
+                | "promotion_in_progress" => 409,
                 "workspace_too_large" => 413,
                 "sleep_unsupported"
                 | "sleep_snapshot_failed"
                 | "sandbox_start_timeout"
                 | "workspace_restore_failed"
-                | "workspace_lost_unexpectedly" => 503,
+                | "workspace_lost_unexpectedly"
+                | "compute_unavailable"
+                | "container_unavailable" => 503,
                 _ => 500,
             };
             (status, json!({ "code": code, "error": message }))
@@ -286,7 +292,7 @@ async fn ensure_default_pool_policy(kernel: &Kernel) {
 pub struct NachoSessionDo {
     kernel: RefCell<Option<Kernel>>,
     compute_kernel: RefCell<Option<Kernel>>,
-    exec_router: Arc<CfExecRouterPlugin>,
+    sandbox: Arc<CfSandboxBackend>,
     hub: StreamHub,
     state: State,
     env: Env,
@@ -299,8 +305,9 @@ impl NachoSessionDo {
         let plugins: Vec<Arc<dyn PluginInstance>> = vec![
             Arc::new(storage),
             Arc::new(CfHttpPlugin::default()),
-            Arc::clone(&self.exec_router) as Arc<dyn PluginInstance>,
-            Arc::new(CodeModeNativePlugin::new()),
+            Arc::new(workspace_router::CfSandboxPlugin::new(Arc::clone(
+                &self.sandbox,
+            ))),
             Arc::new(ComputeRegistryNativePlugin::new()),
             Arc::new(ComputeCfPlugin::new(self.env.clone())),
         ];
@@ -329,8 +336,9 @@ impl NachoSessionDo {
         let plugins: Vec<Arc<dyn PluginInstance>> = vec![
             Arc::new(storage),
             Arc::new(CfHttpPlugin::default()),
-            Arc::clone(&self.exec_router) as Arc<dyn PluginInstance>,
-            Arc::new(CodeModeNativePlugin::new()),
+            Arc::new(workspace_router::CfSandboxPlugin::new(Arc::clone(
+                &self.sandbox,
+            ))),
             Arc::new(ComputeRegistryNativePlugin::new()),
             Arc::new(ComputeCfPlugin::new(self.env.clone())),
             Arc::new(bridge),
@@ -510,21 +518,14 @@ impl NachoSessionDo {
         req: &mut Request,
     ) -> Result<Response, KernelError> {
         let body: serde_json::Value = read_json(req).await?;
-        let mut count = 0_usize;
-        if let Some(files) = body.get("files").and_then(Value::as_object) {
-            for (path, content) in files {
-                if let Some(text) = content.as_str() {
-                    let write = WriteFileReq {
-                        session_id: session_id.to_owned(),
-                        path: path.clone(),
-                        content: text.to_owned(),
-                    };
-                    kernel
-                        .call_service(services::WORKSPACE, "write_file", Payload::json(&write)?)
-                        .await?;
-                    count += 1;
-                }
-            }
+        let (count, ignored) =
+            crate::compute_ops::sync_workspace_payload(kernel, session_id, &body).await?;
+        if ignored {
+            tracing::info!(
+                session_id,
+                "ignoring baseline project workspace sync for already-promoted session"
+            );
+            return json_response(&json!({ "synced": 0, "ignored": true }), 200);
         }
         json_response(&json!({ "synced": count }), 200)
     }
@@ -851,11 +852,11 @@ impl NachoSessionDo {
 impl DurableObject for NachoSessionDo {
     fn new(state: State, env: Env) -> Self {
         let hub = StreamHub::default();
-        let exec_router = Arc::new(CfExecRouterPlugin::new(env.clone(), hub.clone()));
+        let sandbox = Arc::new(CfSandboxBackend::new(env.clone(), hub.clone()));
         Self {
             kernel: RefCell::new(None),
             compute_kernel: RefCell::new(None),
-            exec_router,
+            sandbox,
             hub,
             state,
             env,

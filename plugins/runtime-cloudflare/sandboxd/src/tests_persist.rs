@@ -343,7 +343,8 @@ async fn freeze_lease_holds_past_eof_and_lifts_on_abort_or_expiry() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn unconditional_proc_quiescence_rejects_any_other_pid_unreadable_proc_and_disconnected_sse() {
-    let (dir, _state, app) = make_app(None);
+    let (dir, state, app) = make_app(None);
+    let _ = state.mark_hydrated().await;
     let fake_proc = dir.path().join("proc");
     fs::create_dir_all(fake_proc.join("99999")).unwrap_or_else(|_| unreachable!());
     fs::write(fake_proc.join("99999/stat"), "99999 (daemon) Z 1 99999 99999 0 -1\n")
@@ -495,6 +496,10 @@ async fn ws_exec_blocks_workspace_export_and_freeze_rejects_ws_exec() {
     use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMsg};
 
     let (_dir, addr, gen_id, app, server) = spawn_persist_server().await;
+    assert_eq!(
+        call_json(&app, Method::POST, "/hydrate", Some(json!({ "files": {} }))).await.0,
+        StatusCode::OK
+    );
     let (mut ws, _) = connect_async(build_ws_req(addr, &gen_id))
         .await
         .unwrap_or_else(|_| unreachable!());

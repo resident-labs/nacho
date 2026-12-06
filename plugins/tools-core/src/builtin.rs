@@ -1,6 +1,6 @@
 use nacho_contracts::compute::ComputeCapability;
 use nacho_contracts::llm::ToolDef;
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub(crate) const READ_FILE: &str = "read_file";
 pub(crate) const WRITE_FILE: &str = "write_file";
@@ -23,6 +23,33 @@ pub(crate) fn required_capability(name: &str) -> Option<ComputeCapability> {
         CODE_EXEC => Some(ComputeCapability::CodeExec),
         _ => None,
     }
+}
+
+fn is_js_code_exec(arguments: &Value) -> bool {
+    let lang = arguments
+        .get("language")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        lang.as_str(),
+        "" | "js" | "javascript" | "ts" | "typescript" | "nacho-script"
+    )
+}
+
+pub(crate) fn required_capabilities_for_invoke(
+    name: &str,
+    arguments: &Value,
+) -> Vec<ComputeCapability> {
+    if name == CODE_EXEC {
+        return if is_js_code_exec(arguments) {
+            vec![ComputeCapability::CodeExec, ComputeCapability::CodeExecJs]
+        } else {
+            vec![ComputeCapability::CodeExec]
+        };
+    }
+    required_capability(name).into_iter().collect()
 }
 
 pub(crate) fn definitions() -> Vec<ToolDef> {

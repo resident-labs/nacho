@@ -26,7 +26,8 @@ use crate::compute_proxy;
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::inventory;
 use crate::manifest::{
-    COMPUTE_SERVICE, CONFIG_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_ID, SERVICE,
+    COMPUTE_SERVICE, CONFIG_KEY, DEPLOYMENT_KEY, ID, INVENTORY_KEY, LOCAL, NAMESPACE, RUNTIME_ID,
+    SERVICE,
 };
 use crate::provision;
 use crate::store;
@@ -38,6 +39,20 @@ pub(crate) struct CloudflareConfig {
     pub worker_url: String,
     #[serde(default)]
     pub api_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub(crate) struct ObservedDeployment {
+    pub worker_url: String,
+    pub container_supported: bool,
+}
+
+async fn load_observed_container_supported<H: Host>(host: &H, worker_url: &str) -> bool {
+    store::get::<ObservedDeployment, _>(host, NAMESPACE, DEPLOYMENT_KEY)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|obs| obs.worker_url == worker_url && obs.container_supported)
 }
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
@@ -66,7 +81,8 @@ async fn mount_connected<H: Host>(host: &H, config: CloudflareConfig) -> Result<
         .ok()
         .flatten()
         .unwrap_or_else(|| inventory::baseline_inventory(&config));
-    compute_proxy::register_providers(host, &config).await?;
+    let container_supported = load_observed_container_supported(host, &config.worker_url).await;
+    compute_proxy::register_providers(host, &config, container_supported).await?;
     register_target_full(
         host,
         RuntimeReadiness::Ready,
@@ -266,12 +282,25 @@ async fn refresh_deployments<H: Host>(host: &H) -> Result<UiActionRes, HostError
             "Connect Cloudflare first to inspect deployments.".to_owned(),
         ));
     };
+    let container_supported = compute_proxy::probe_container_supported(host, &config).await;
     let inv = inventory::fetch_inventory(host, &config).await;
+    let Ok(current) = load_config(host).await else {
+        return Ok(done(json!({ "refreshed": false })));
+    };
+    if current.worker_url != config.worker_url {
+        return Ok(done(json!({ "refreshed": false })));
+    }
+    let observed = ObservedDeployment {
+        worker_url: current.worker_url.clone(),
+        container_supported,
+    };
+    let _ = store::put(host, NAMESPACE, DEPLOYMENT_KEY, &observed).await;
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
+    compute_proxy::register_providers(host, &current, container_supported).await?;
     register_target_full(
         host,
         RuntimeReadiness::Ready,
-        Some(format!("Connected ({})", config.account)),
+        Some(format!("Connected ({})", current.account)),
         None,
         Some(inv.clone()),
     )
@@ -440,9 +469,15 @@ async fn finish_sign_in<H: Host>(
     config: CloudflareConfig,
 ) -> Result<UiActionRes, HostError> {
     store::put(host, NAMESPACE, CONFIG_KEY, &config).await?;
+    let container_supported = compute_proxy::probe_container_supported(host, &config).await;
+    let observed = ObservedDeployment {
+        worker_url: config.worker_url.clone(),
+        container_supported,
+    };
+    let _ = store::put(host, NAMESPACE, DEPLOYMENT_KEY, &observed).await;
     let inv = inventory::baseline_inventory(&config);
     let _ = store::put(host, NAMESPACE, INVENTORY_KEY, &inv).await;
-    compute_proxy::register_providers(host, &config).await?;
+    compute_proxy::register_providers(host, &config, container_supported).await?;
     register_target_full(
         host,
         RuntimeReadiness::Ready,
@@ -467,7 +502,7 @@ async fn finish_sign_in<H: Host>(
 }
 
 async fn sign_out<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    for key in [CONFIG_KEY, INVENTORY_KEY] {
+    for key in [CONFIG_KEY, DEPLOYMENT_KEY, INVENTORY_KEY] {
         let del = KvDeleteReq {
             namespace: NAMESPACE.to_owned(),
             key: key.to_owned(),

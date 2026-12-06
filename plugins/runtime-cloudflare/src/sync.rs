@@ -373,9 +373,14 @@ async fn push_file_batches<H: Host>(
         if !batch.is_empty()
             && (batch.len() >= BATCH_MAX_FILES || batch_bytes + content.len() > BATCH_MAX_BYTES)
         {
-            if post_json::<_, _, Value>(host, config, &url, &json!({ "files": batch }))
-                .await
-                .is_ok()
+            if post_json::<_, _, Value>(
+                host,
+                config,
+                &url,
+                &json!({ "files": batch, "baseline": true }),
+            )
+            .await
+            .is_ok()
             {
                 pushed_any = true;
             }
@@ -387,9 +392,14 @@ async fn push_file_batches<H: Host>(
         batch.insert(path.clone(), content);
     }
     if !batch.is_empty()
-        && post_json::<_, _, Value>(host, config, &url, &json!({ "files": batch }))
-            .await
-            .is_ok()
+        && post_json::<_, _, Value>(
+            host,
+            config,
+            &url,
+            &json!({ "files": batch, "baseline": true }),
+        )
+        .await
+        .is_ok()
     {
         pushed_any = true;
     }

@@ -444,6 +444,23 @@ export async function downloadAndRestoreMetaSidecar(bucket, port, row) {
       "workspace metadata sidecar SHA-256 mismatch",
     );
   }
+  let parsedMeta;
+  try {
+    parsedMeta = JSON.parse(new TextDecoder().decode(bytes));
+  } catch (err) {
+    throw new LifecycleError(
+      503,
+      "workspace_restore_failed",
+      `workspace metadata sidecar invalid JSON: ${err?.message || err}`,
+    );
+  }
+  if (!parsedMeta || typeof parsedMeta.hydrated !== "boolean") {
+    throw new LifecycleError(
+      503,
+      "workspace_restore_failed",
+      "workspace metadata sidecar missing boolean hydrated field",
+    );
+  }
   const resp = await port.fetch(
     new Request("http://sandbox.internal/storage/meta?scope=workspace", {
       method: "POST",
@@ -462,6 +479,10 @@ export async function downloadAndRestoreMetaSidecar(bucket, port, row) {
       `sandboxd meta import returned ${resp.status}: ${detail}`,
     );
   }
+  try {
+    await resp.body?.cancel();
+  } catch (_) {}
+  return { hydrated: parsedMeta.hydrated };
 }
 
 export async function markSandboxRestoredEmpty(port) {

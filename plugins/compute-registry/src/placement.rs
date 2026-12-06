@@ -101,15 +101,6 @@ pub(crate) fn tier_config<'a>(
         .find(|tier| tier.provider_id == provider_id)
 }
 
-pub(crate) fn has_capabilities(
-    actual: &[ComputeCapability],
-    required: &[ComputeCapability],
-) -> bool {
-    required
-        .iter()
-        .all(|needed| actual.contains(needed))
-}
-
 pub(crate) fn count_active_pins(pins: &BTreeMap<String, ComputePin>, provider_id: &str) -> u32 {
     pins.values()
         .filter(|pin| pin.provider_id == provider_id)
@@ -157,9 +148,8 @@ fn is_eligible_static(
             return false;
         }
     }
-    provider.tier >= min_tier
-        && provider.admission == ProviderAdmission::Open
-        && has_capabilities(&provider.capabilities, &filter.req.required_capabilities)
+    provider.admission == ProviderAdmission::Open
+        && provider.supports_at_tier(Some(min_tier), &filter.req.required_capabilities)
 }
 
 async fn has_live_capacity<H: Host>(
@@ -225,7 +215,9 @@ fn pinned_capabilities(
     providers
         .get(&pin.provider_id)
         .filter(|provider| provider.admission != ProviderAdmission::Unavailable)
-        .map_or_else(Vec::new, |provider| provider.capabilities.clone())
+        .map_or_else(Vec::new, |provider| {
+            provider.capabilities_for_tier(pin.tier).to_vec()
+        })
 }
 
 pub(crate) async fn ensure_for_session<H: Host>(
@@ -250,13 +242,14 @@ async fn ensure_pinned<H: Host>(
     if provider.admission == ProviderAdmission::Unavailable {
         return Err(unavailable(&pin.provider_id));
     }
-    if req.min_tier.is_some_and(|min| pin.tier < min) {
+    let effective_tier = req.min_tier.map_or(pin.tier, |min| min.max(pin.tier));
+    if provider.tier < effective_tier {
         return Err(HostError::new(
             "compute_unavailable",
             format!("pinned provider {} is below required tier", pin.provider_id),
         ));
     }
-    if !has_capabilities(&provider.capabilities, &req.required_capabilities) {
+    if !provider.supports_at_tier(Some(effective_tier), &req.required_capabilities) {
         return Err(HostError::new(
             "compute_unavailable",
             format!(
@@ -307,16 +300,22 @@ async fn call_provider_ensure<H: Host>(
     req: &ComputeEnsureReq,
 ) -> Result<ComputeEnsureRes, HostError> {
     let response: ComputeEnsureRes = call_json(host, &pin.service, "ensure", req).await?;
-    if response.generation.is_some() && response.generation != pin.generation {
+    let next_tier = response.tier;
+    let next_generation = response
+        .generation
+        .clone()
+        .or_else(|| pin.generation.clone());
+    if next_tier != pin.tier || next_generation != pin.generation {
         let mut updated = pin.clone();
-        updated.generation = response.generation.clone();
+        updated.tier = next_tier;
+        updated.generation = next_generation;
         store::put_pin(host, &updated).await?;
     }
     Ok(ComputeEnsureRes {
         session_id: pin.session_id.clone(),
         provider_id: pin.provider_id.clone(),
         service: pin.service.clone(),
-        tier: pin.tier,
+        tier: next_tier,
         ..response
     })
 }

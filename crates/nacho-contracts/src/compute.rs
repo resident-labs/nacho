@@ -19,6 +19,7 @@ pub enum ComputeCapability {
     WorkspaceFiles,
     Shell,
     CodeExec,
+    CodeExecJs,
     Hydrate,
     Changes,
     Sleep,
@@ -49,7 +50,34 @@ pub struct ComputeProvider {
     #[serde(default)]
     pub capabilities: Vec<ComputeCapability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_capabilities: Option<Vec<ComputeCapability>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_detail: Option<String>,
+}
+
+impl ComputeProvider {
+    pub fn capabilities_for_tier(&self, tier: ComputeTier) -> &[ComputeCapability] {
+        match tier {
+            ComputeTier::Container => self
+                .container_capabilities
+                .as_deref()
+                .unwrap_or(&self.capabilities),
+            ComputeTier::Isolate => &self.capabilities,
+        }
+    }
+
+    pub fn supports_at_tier(
+        &self,
+        min_tier: Option<ComputeTier>,
+        required: &[ComputeCapability],
+    ) -> bool {
+        let effective_tier = min_tier.unwrap_or(ComputeTier::Isolate);
+        if self.tier < effective_tier {
+            return false;
+        }
+        let actual = self.capabilities_for_tier(effective_tier);
+        required.iter().all(|needed| actual.contains(needed))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +143,8 @@ pub struct ComputeEnsureRes {
     pub tier: ComputeTier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<ComputeCapability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

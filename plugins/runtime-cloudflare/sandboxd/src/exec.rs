@@ -53,10 +53,26 @@ fn busy_response() -> Response {
         .into_response()
 }
 
+fn uninitialized_response() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "ok": false,
+            "code": "checkout_uninitialized",
+            "error": "checkout_uninitialized",
+            "message": "Workspace checkout is not initialized; call /hydrate first"
+        })),
+    )
+        .into_response()
+}
+
 pub async fn exec_sync(State(state): State<AppState>, Json(req): Json<ExecReq>) -> Response {
     let Some(_writer_guard) = state.try_enter_writer() else {
         return busy_response();
     };
+    if !state.is_hydrated().await {
+        return uninitialized_response();
+    }
     let res = run_command(&state, &req, None).await;
     Json(res).into_response()
 }
@@ -65,6 +81,9 @@ pub async fn exec_stream(State(state): State<AppState>, Json(req): Json<ExecReq>
     let Some(writer_guard) = state.try_enter_writer() else {
         return busy_response();
     };
+    if !state.is_hydrated().await {
+        return uninitialized_response();
+    }
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     tokio::spawn(async move {
         let _guard = writer_guard;

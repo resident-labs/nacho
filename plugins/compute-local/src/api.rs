@@ -67,6 +67,7 @@ async fn ensure<H: Host>(host: &H, request: ComputeEnsureReq) -> Result<Value, H
         service: SERVICE.to_owned(),
         tier: ComputeTier::Container,
         generation: Some(PROVIDER_ID.to_owned()),
+        workspace_id: None,
         capabilities: capabilities(host).await,
         detail: None,
     })
@@ -103,6 +104,7 @@ async fn capabilities<H: Host>(_host: &H) -> Vec<ComputeCapability> {
         ComputeCapability::WorkspaceFiles,
         ComputeCapability::Shell,
         ComputeCapability::CodeExec,
+        ComputeCapability::CodeExecJs,
     ]
 }
 
@@ -117,6 +119,7 @@ async fn provider<H: Host>(host: &H) -> ComputeProvider {
         priority: 100,
         admission: ProviderAdmission::Open,
         capabilities: capabilities(host).await,
+        container_capabilities: None,
         status_detail: None,
     }
 }

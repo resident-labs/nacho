@@ -334,9 +334,16 @@ async fn import_workspace(state: &AppState, empty: bool, body: Body) -> Response
         );
     }
     if empty {
+        let workspace_id = state.mark_restored().await;
         return (
             StatusCode::OK,
-            Json(json!({ "ok": true, "scope": "workspace", "bytes": 0 })),
+            Json(json!({
+                "ok": true,
+                "scope": "workspace",
+                "bytes": 0,
+                "hydrated": true,
+                "workspace_id": workspace_id,
+            })),
         )
             .into_response();
     }
@@ -353,9 +360,16 @@ async fn import_workspace(state: &AppState, empty: bool, body: Body) -> Response
             return error_response(status, &msg);
         }
     };
+    let workspace_id = state.mark_restored().await;
     (
         StatusCode::OK,
-        Json(json!({ "ok": true, "scope": "workspace", "bytes": bytes })),
+        Json(json!({
+            "ok": true,
+            "scope": "workspace",
+            "bytes": bytes,
+            "hydrated": true,
+            "workspace_id": workspace_id,
+        })),
     )
         .into_response()
 }
