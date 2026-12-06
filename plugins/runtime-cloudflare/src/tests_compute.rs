@@ -507,14 +507,13 @@ fn workbench_reads_awake_dirty_pre_pin_workspace_without_allocating() {
     assert!(urls.iter().all(|url| !url.contains("/ensure")));
 }
 
-#[test]
-fn credential_bearing_remote_url_is_omitted_from_compute_hydration() {
+fn assert_remote_url_omitted(session_id: &str, origin_url: &str, secret: &str) {
     let host = with_config();
     seed_global_project(&host);
     host.session_projects
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert("s-cred".to_owned(), "p-global".to_owned());
+        .insert(session_id.to_owned(), "p-global".to_owned());
     {
         let mut shells = host
             .shell_responses
@@ -523,9 +522,7 @@ fn credential_bearing_remote_url_is_omitted_from_compute_hydration() {
         shells.push_back(shell_ok("def5678\n--\n"));
         shells.push_back(shell_ok("def5678901234567890\n"));
         shells.push_back(shell_ok("main\n"));
-        shells.push_back(shell_ok(
-            "https://x-access-token:sentinel-secret@github.com/owner/repo.git\n",
-        ));
+        shells.push_back(shell_ok(&format!("{origin_url}\n")));
         shells.push_back(shell_ok(""));
         shells.push_back(shell_ok(""));
         shells.push_back(shell_ok(""));
@@ -537,18 +534,32 @@ fn credential_bearing_remote_url_is_omitted_from_compute_hydration() {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         responses.push_back(ok_json_response(json!({ "ok": true })));
-        responses.push_back(cf_ensure_response("s-cred"));
+        responses.push_back(cf_ensure_response(session_id));
     }
     dispatch_compute(
         &host,
         COMPUTE_SERVICE,
         "ensure",
-        json!({ "session_id": "s-cred", "required_capabilities": [] }),
+        json!({ "session_id": session_id, "required_capabilities": [] }),
     )
     .expect("ensure");
     let reqs = host.http_requests();
     let raw_body = reqs[0]["body"].as_str().expect("import body");
-    assert!(!raw_body.contains("sentinel-secret"));
+    assert!(!raw_body.contains(secret));
     let import_body: Value = serde_json::from_str(raw_body).expect("import json");
     assert!(import_body["hydration"]["remote_url"].is_null());
+}
+
+#[test]
+fn credential_bearing_remote_url_is_omitted_from_compute_hydration() {
+    assert_remote_url_omitted(
+        "s-cred",
+        "https://x-access-token:sentinel-secret@github.com/owner/repo.git",
+        "sentinel-secret",
+    );
+    assert_remote_url_omitted(
+        "s-query",
+        "https://github.com/owner/repo.git?token=sentinel-query-secret",
+        "sentinel-query-secret",
+    );
 }

@@ -257,7 +257,7 @@ fn sanitize_remote_url(raw: &str) -> Option<String> {
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || rest.contains(['?', '#']) {
         return None;
     }
     Some(trimmed.to_owned())
