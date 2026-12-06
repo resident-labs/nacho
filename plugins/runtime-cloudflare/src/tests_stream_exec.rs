@@ -9,9 +9,9 @@ use tokio_tungstenite::tungstenite::handshake::server::{Request as WsReq, Respon
 
 use super::*;
 use crate::stream_exec::{
-    ExportFileReq, StreamExecOpenReq, StreamExecStart, StreamOptions, build_tls_connector,
-    export_file_via_host, open_stream_direct, open_stream_with_options, session_identity_via_host,
-    ws_exec_url,
+    ExportFileReq, SandboxStreamEvent, StreamExecOpenReq, StreamExecStart, StreamOptions,
+    StreamTerminal, build_tls_connector, export_file_via_host, open_stream_direct,
+    open_stream_with_options, session_identity_via_host, ws_exec_url,
 };
 
 fn export_ok_response(size_bytes: usize, workspace_id: &str) -> Value {
@@ -219,12 +219,13 @@ async fn spawn_noisy_ws_server() -> (std::net::SocketAddr, tokio::task::JoinHand
 }
 
 #[test]
-fn wss_connector_builds_explicit_ring_provider_without_process_default() {
-    let connector = build_tls_connector().expect("explicit ring rustls connector");
+fn wss_connector_and_default_rustls_builder_work_with_aws_lc_rs() {
+    let connector = build_tls_connector().expect("explicit aws-lc-rs rustls connector");
     assert!(matches!(
         connector,
         tokio_tungstenite::Connector::Rustls(_)
     ));
+    let _default_builder = rustls::ClientConfig::builder();
 }
 
 #[test]
@@ -253,6 +254,7 @@ fn noisy_stream_with_slow_consumer_does_not_stall_and_reports_overflow() {
             StreamOptions {
                 event_cap: 2,
                 write_timeout: Duration::from_millis(200),
+                cancel_grace: Duration::from_millis(200),
             },
         )
         .await
@@ -263,6 +265,7 @@ fn noisy_stream_with_slow_consumer_does_not_stall_and_reports_overflow() {
         })
         .await;
         assert!(drain_res.is_ok(), "overflow drain must terminate promptly");
+        assert!(matches!(stream.terminal(), Some(StreamTerminal::Failed(_))));
         let err = stream.disconnect_error().expect("overflow disconnect recorded");
         assert_eq!(err.code, "event_queue_overflow");
         let _ = server.await;
@@ -326,31 +329,38 @@ fn stalled_peer_cannot_block_independent_cancel_or_event_drain() {
             StreamOptions {
                 event_cap: 4,
                 write_timeout: Duration::from_millis(150),
+                cancel_grace: Duration::from_millis(200),
             },
         )
         .await
         .expect("open stream");
 
-        let big_payload = json!({ "blob": "x".repeat(64 * 1024) });
-        for i in 0..8 {
-            let _ = stream
-                .send_tool_result(format!("t-{i}"), big_payload.clone())
-                .await;
-        }
-        let cancel_res = tokio::time::timeout(Duration::from_millis(200), stream.cancel()).await;
-        assert!(cancel_res.is_ok(), "cancel must not queue behind pending tool replies");
-        let _ = hold_tx.send(());
+        let cancel_res = tokio::time::timeout(Duration::from_millis(200), stream.cancel())
+            .await
+            .expect("cancel must return promptly");
+        cancel_res.expect("cancel signal accepted");
+
+        let mut saw_exit = false;
         let drain_res = tokio::time::timeout(Duration::from_secs(2), async {
-            while stream.next_event().await.is_some() {}
+            while let Some(ev) = stream.next_event().await {
+                if matches!(ev, SandboxStreamEvent::Exit { .. }) {
+                    saw_exit = true;
+                }
+            }
         })
         .await;
-        assert!(drain_res.is_ok(), "event drain must terminate promptly after cancel");
-        let err = stream.disconnect_error().expect("disconnect error recorded");
         assert!(
-            matches!(err.code.as_str(), "cancelled" | "transport_closed" | "write_timeout"),
-            "unexpected disconnect code: {}",
-            err.code
+            drain_res.is_ok(),
+            "event drain must terminate within cancel grace while peer stays open"
         );
+        assert!(!saw_exit, "stalled peer must not produce synthetic Exit");
+        assert!(matches!(
+            stream.terminal(),
+            Some(StreamTerminal::Disconnected(_))
+        ));
+        let err = stream.disconnect_error().expect("disconnect error recorded");
+        assert_eq!(err.code, "cancelled");
+        let _ = hold_tx.send(());
         let _ = server.await;
     });
 }

@@ -342,7 +342,7 @@ async fn ws_exec_leader_exit_still_supervises_and_kills_descendants() {
         .await
         .unwrap_or_else(|_| unreachable!());
     let cmd_pipe = format!(
-        "(trap '' TERM; echo $$ > {}; echo READY; sleep 30) &",
+        "sh -c 'trap \"\" TERM; echo $$ > {}; echo READY; exec sleep 30' &",
         pid_pipe.display()
     );
     ws1.send(Message::Text(
@@ -372,8 +372,8 @@ async fn ws_exec_leader_exit_still_supervises_and_kills_descendants() {
         .await
         .unwrap_or_else(|_| unreachable!());
     let cmd_detached = format!(
-        "(trap '' TERM; echo $$ > {}; sleep 30) >/dev/null 2>&1 & echo DONE",
-        pid_detached.display()
+        "sh -c 'trap \"\" TERM; echo $$ > {p}; exec sleep 30' >/dev/null 2>&1 & while [ ! -s {p} ]; do sleep 0.01; done; echo DONE",
+        p = pid_detached.display()
     );
     ws2.send(Message::Text(json!({ "command": cmd_detached }).to_string().into()))
         .await
@@ -392,6 +392,82 @@ async fn ws_exec_leader_exit_still_supervises_and_kills_descendants() {
     assert!(res2.is_ok());
     assert_eq!(exit2, Some(0));
     assert_pid_terminated(&pid_detached).await;
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_exec_delivers_exit_after_draining_full_stdout_burst() {
+    let (_dir, addr, gen_id, server) = spawn_test_server().await;
+    let (mut ws, _) = connect_async(ws_request(addr, Some(&gen_id)))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let script = "python3 -c 'import sys; [print(f\"burst-{i}\", flush=True) for i in range(220)]'";
+    ws.send(Message::Text(json!({ "command": script }).to_string().into()))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let mut stdout = String::new();
+    let mut exit_code = None;
+    let drained = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+            match val["type"].as_str() {
+                Some("stdout") => stdout.push_str(val["chunk"].as_str().unwrap_or_default()),
+                Some("exit") => {
+                    exit_code = val["code"].as_i64();
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(drained.is_ok(), "draining burst must deliver Exit");
+    assert_eq!(exit_code, Some(0));
+    assert!(stdout.contains("burst-0"));
+    assert!(stdout.contains("burst-219"));
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_exec_oversized_ipc_failure_terminates_immediately() {
+    let (_dir, addr, gen_id, server) = spawn_test_server().await;
+    let (mut ws, _) = connect_async(ws_request(addr, Some(&gen_id)))
+        .await
+        .unwrap_or_else(|_| unreachable!());
+    let script = concat!(
+        "python3 -c 'import os, socket, time; ",
+        "s = socket.fromfd(int(os.environ[\"NACHO_TOOL_FD\"]), socket.AF_UNIX, socket.SOCK_STREAM); ",
+        "s.sendall((b\"x\" * (1024 * 1024 + 64)) + b\"\\n\"); ",
+        "time.sleep(30)'"
+    );
+    ws.send(Message::Text(
+        json!({ "command": script, "timeout_ms": 30000 })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap_or_else(|_| unreachable!());
+
+    let mut saw_exit = false;
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(text) = msg {
+                let val: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+                if val["type"] == "exit" {
+                    saw_exit = true;
+                }
+            } else if matches!(msg, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "retained IPC failure must terminate run immediately");
+    assert!(!saw_exit, "IPC failure must not emit synthetic Exit");
     server.abort();
 }
 

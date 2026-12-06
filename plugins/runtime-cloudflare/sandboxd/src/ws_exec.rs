@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::state::AppState;
 
@@ -29,9 +29,18 @@ const PGID_POLL_MS: u64 = 25;
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_TOOL_LINE_BYTES: usize = 1024 * 1024;
 const MAX_TOOL_PENDING: usize = 64;
-const EVENT_CHANNEL_CAP: usize = 128;
+const OUTPUT_CHANNEL_CAP: usize = 128;
+const CONTROL_CHANNEL_CAP: usize = 64;
 const STREAM_READ_BUF: usize = 4096;
 const TOOL_IPC_FD: i32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunTerminal {
+    Exit(i32),
+    Cancelled,
+    Failed,
+    Disconnected,
+}
 
 #[derive(Debug, Deserialize)]
 struct WsStartMsg {
@@ -99,21 +108,33 @@ struct SpawnedRun {
     child: Child,
     pgid: Option<i32>,
     ipc_res_tx: mpsc::Sender<IpcToolRes>,
-    ipc_failed: Arc<Notify>,
     ipc_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 struct ChildPipes {
     stdout_done: Option<tokio::task::JoinHandle<()>>,
     stderr_done: Option<tokio::task::JoinHandle<()>>,
-    stdout_rx: Option<tokio::sync::oneshot::Receiver<()>>,
-    stderr_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    stdout_rx: Option<oneshot::Receiver<()>>,
+    stderr_rx: Option<oneshot::Receiver<()>>,
 }
 
 struct RunIo {
     pending: PendingSet,
     out_tx: mpsc::Sender<WsOutMsg>,
-    writer_failed: Arc<Notify>,
+    ctrl_tx: mpsc::Sender<WsOutMsg>,
+    terminal_tx: watch::Sender<Option<RunTerminal>>,
+    terminal_rx: watch::Receiver<Option<RunTerminal>>,
+}
+
+fn set_terminal_once(tx: &watch::Sender<Option<RunTerminal>>, terminal: RunTerminal) {
+    let _ = tx.send_if_modified(|slot| {
+        if slot.is_some() {
+            false
+        } else {
+            *slot = Some(terminal);
+            true
+        }
+    });
 }
 
 pub async fn exec_ws(
@@ -158,35 +179,96 @@ pub async fn exec_ws(
     resp
 }
 
+async fn write_ws_msg(
+    ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    msg: &WsOutMsg,
+) -> bool {
+    let Ok(text) = serde_json::to_string(msg) else {
+        return true;
+    };
+    if text.len() > MAX_WS_FRAME_BYTES {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(Message::Text(text.into()))).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn run_ws_writer(
+    mut ws_tx: futures_util::stream::SplitSink<WebSocket, Message>,
+    mut out_rx: mpsc::Receiver<WsOutMsg>,
+    mut ctrl_rx: mpsc::Receiver<WsOutMsg>,
+    exit_rx: oneshot::Receiver<i32>,
+    terminal_tx: watch::Sender<Option<RunTerminal>>,
+) {
+    let mut out_open = true;
+    let mut ctrl_open = true;
+    let mut failed = false;
+    while out_open || ctrl_open {
+        let next_msg = tokio::select! {
+            biased;
+            msg = ctrl_rx.recv(), if ctrl_open => {
+                if msg.is_none() { ctrl_open = false; }
+                msg
+            }
+            msg = out_rx.recv(), if out_open => {
+                if msg.is_none() { out_open = false; }
+                msg
+            }
+        };
+        if let Some(msg) = next_msg
+            && !write_ws_msg(&mut ws_tx, &msg).await
+        {
+            set_terminal_once(&terminal_tx, RunTerminal::Disconnected);
+            failed = true;
+            break;
+        }
+    }
+    if !failed
+        && let Ok(code) = exit_rx.await
+    {
+        let _ = write_ws_msg(&mut ws_tx, &WsOutMsg::Exit { code }).await;
+    }
+    let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.close()).await;
+}
+
 async fn handle_ws_connection(socket: WebSocket, state: AppState) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let Some(start) = read_start_frame(&mut ws_rx).await else {
         let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.close()).await;
         return;
     };
-    let (out_tx, mut out_rx) = mpsc::channel::<WsOutMsg>(EVENT_CHANNEL_CAP);
-    let writer_failed = Arc::new(Notify::new());
-    let writer_failed_tx = Arc::clone(&writer_failed);
-    let writer_task = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            let Ok(text) = serde_json::to_string(&msg) else {
-                continue;
-            };
-            if text.len() > MAX_WS_FRAME_BYTES {
-                writer_failed_tx.notify_waiters();
-                break;
-            }
-            let sent =
-                tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.send(Message::Text(text.into())))
-                    .await;
-            if !matches!(sent, Ok(Ok(()))) {
-                writer_failed_tx.notify_waiters();
-                break;
-            }
+    let (out_tx, out_rx) = mpsc::channel::<WsOutMsg>(OUTPUT_CHANNEL_CAP);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<WsOutMsg>(CONTROL_CHANNEL_CAP);
+    let (exit_tx, exit_rx) = oneshot::channel::<i32>();
+    let (terminal_tx, terminal_rx) = watch::channel::<Option<RunTerminal>>(None);
+    let writer_task = tokio::spawn(run_ws_writer(
+        ws_tx,
+        out_rx,
+        ctrl_rx,
+        exit_rx,
+        terminal_tx.clone(),
+    ));
+    let io = RunIo {
+        pending: Arc::new(Mutex::new(HashSet::new())),
+        out_tx,
+        ctrl_tx,
+        terminal_tx,
+        terminal_rx,
+    };
+    let terminal = run_ws_command(&state, start, ws_rx, io).await;
+    match terminal {
+        RunTerminal::Exit(code) => {
+            let _ = exit_tx.send(code);
         }
-        let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, ws_tx.close()).await;
-    });
-    run_ws_command(&state, start, ws_rx, out_tx, writer_failed).await;
+        RunTerminal::Cancelled => {
+            let _ = exit_tx.send(130);
+        }
+        RunTerminal::Failed | RunTerminal::Disconnected => {
+            drop(exit_tx);
+        }
+    }
     let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, writer_task).await;
 }
 
@@ -219,41 +301,29 @@ async fn run_ws_command(
     state: &AppState,
     start: WsStartMsg,
     ws_rx: futures_util::stream::SplitStream<WebSocket>,
-    out_tx: mpsc::Sender<WsOutMsg>,
-    writer_failed: Arc<Notify>,
-) {
+    mut io: RunIo,
+) -> RunTerminal {
     let cwd = resolve_cwd(&state.workspace_dir, &start.cwd);
     let _ = std::fs::create_dir_all(&cwd);
-    let pending: PendingSet = Arc::new(Mutex::new(HashSet::new()));
-    let spawned = match spawn_command(state, &start, &cwd, &pending, &out_tx) {
+    let spawned = match spawn_command(state, &start, &cwd, &io) {
         Ok(run) => run,
         Err(err) => {
-            let _ = out_tx.try_send(WsOutMsg::Stderr { chunk: err });
-            let _ = out_tx.try_send(WsOutMsg::Exit { code: 127 });
-            return;
+            let _ = io.out_tx.try_send(WsOutMsg::Stderr { chunk: err });
+            return RunTerminal::Exit(127);
         }
     };
-    let io = RunIo {
-        pending: Arc::clone(&pending),
-        out_tx: out_tx.clone(),
-        writer_failed,
-    };
-    let outcome = drive_child(spawned, start.timeout_ms, ws_rx, &io).await;
-    pending.lock().await.clear();
-    if let Some(code) = outcome {
-        let _ = out_tx.try_send(WsOutMsg::Exit { code });
-    }
+    let terminal = drive_child(spawned, start.timeout_ms, ws_rx, &mut io).await;
+    io.pending.lock().await.clear();
+    terminal
 }
 
 fn spawn_command(
     state: &AppState,
     start: &WsStartMsg,
     cwd: &Path,
-    pending: &PendingSet,
-    out_tx: &mpsc::Sender<WsOutMsg>,
+    io: &RunIo,
 ) -> Result<SpawnedRun, String> {
     let (ipc_res_tx, ipc_res_rx) = mpsc::channel::<IpcToolRes>(MAX_TOOL_PENDING);
-    let ipc_failed = Arc::new(Notify::new());
     #[cfg(unix)]
     {
         let (host_std, child_std) = std::os::unix::net::UnixStream::pair()
@@ -274,27 +344,26 @@ fn spawn_command(
         let (read_half, write_half) = host_stream.into_split();
         let reader_task = tokio::spawn(serve_ipc_reader(
             read_half,
-            Arc::clone(pending),
-            out_tx.clone(),
+            Arc::clone(&io.pending),
+            io.ctrl_tx.clone(),
             ipc_res_tx.clone(),
-            Arc::clone(&ipc_failed),
+            io.terminal_tx.clone(),
         ));
         let writer_task = tokio::spawn(serve_ipc_writer(
             write_half,
             ipc_res_rx,
-            Arc::clone(&ipc_failed),
+            io.terminal_tx.clone(),
         ));
         Ok(SpawnedRun {
             child,
             pgid,
             ipc_res_tx,
-            ipc_failed,
             ipc_tasks: vec![reader_task, writer_task],
         })
     }
     #[cfg(not(unix))]
     {
-        let _ = (pending, out_tx, ipc_res_rx);
+        let _ = (io, ipc_res_rx);
         let mut cmd = build_ws_command(state, start, cwd);
         let child = cmd
             .spawn()
@@ -303,7 +372,6 @@ fn spawn_command(
             child,
             pgid: None,
             ipc_res_tx,
-            ipc_failed,
             ipc_tasks: Vec::new(),
         })
     }
@@ -360,7 +428,7 @@ fn attach_unix_ipc(cmd: &mut Command, child_std: &std::os::unix::net::UnixStream
 fn spawn_child_pipes(child: &mut Child, out_tx: &mpsc::Sender<WsOutMsg>) -> ChildPipes {
     let (stdout_done, stdout_rx) = match child.stdout.take() {
         Some(stream) => {
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (tx, rx) = oneshot::channel();
             let handle = tokio::spawn(pump_output(stream, false, out_tx.clone(), tx));
             (Some(handle), Some(rx))
         }
@@ -368,7 +436,7 @@ fn spawn_child_pipes(child: &mut Child, out_tx: &mpsc::Sender<WsOutMsg>) -> Chil
     };
     let (stderr_done, stderr_rx) = match child.stderr.take() {
         Some(stream) => {
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (tx, rx) = oneshot::channel();
             let handle = tokio::spawn(pump_output(stream, true, out_tx.clone(), tx));
             (Some(handle), Some(rx))
         }
@@ -386,15 +454,15 @@ async fn drive_child(
     mut run: SpawnedRun,
     timeout_ms: Option<u64>,
     ws_rx: futures_util::stream::SplitStream<WebSocket>,
-    io: &RunIo,
-) -> Option<i32> {
+    io: &mut RunIo,
+) -> RunTerminal {
     let mut pipes = spawn_child_pipes(&mut run.child, &io.out_tx);
     let limit = Duration::from_millis(
         timeout_ms
             .unwrap_or(DEFAULT_TIMEOUT_MS)
             .clamp(1_000, MAX_TIMEOUT_MS),
     );
-    let outcome = supervise_run(&mut run, &mut pipes, limit, ws_rx, io).await;
+    let terminal = supervise_run(&mut run, &mut pipes, limit, ws_rx, io).await;
     for task in &run.ipc_tasks {
         task.abort();
     }
@@ -405,10 +473,10 @@ async fn drive_child(
         task.abort();
     }
     terminate_process_group(&mut run.child, run.pgid).await;
-    outcome
+    terminal
 }
 
-async fn await_optional_rx(rx: &mut Option<tokio::sync::oneshot::Receiver<()>>) {
+async fn await_optional_rx(rx: &mut Option<oneshot::Receiver<()>>) {
     match rx {
         Some(receiver) => {
             let _ = receiver.await;
@@ -431,16 +499,26 @@ async fn supervise_run(
     pipes: &mut ChildPipes,
     limit: Duration,
     mut ws_rx: futures_util::stream::SplitStream<WebSocket>,
-    io: &RunIo,
-) -> Option<i32> {
+    io: &mut RunIo,
+) -> RunTerminal {
     let sleep = tokio::time::sleep(limit);
     tokio::pin!(sleep);
     let mut leader_exit: Option<i32> = None;
     loop {
-        if leader_exit.is_some() && pipes.stdout_rx.is_none() && pipes.stderr_rx.is_none() {
-            return leader_exit;
+        if let Some(code) = leader_exit
+            && pipes.stdout_rx.is_none()
+            && pipes.stderr_rx.is_none()
+        {
+            set_terminal_once(&io.terminal_tx, RunTerminal::Exit(code));
+            return io.terminal_rx.borrow().unwrap_or(RunTerminal::Exit(code));
         }
         tokio::select! {
+            biased;
+            Ok(Some(term)) = async {
+                io.terminal_rx.wait_for(Option::is_some).await.map(|v| *v)
+            } => {
+                return term;
+            }
             code = wait_leader(&mut run.child, leader_exit.is_some()) => {
                 leader_exit = code;
             }
@@ -450,19 +528,20 @@ async fn supervise_run(
                 let _ = io.out_tx.try_send(WsOutMsg::Stderr {
                     chunk: format!("command timed out after {}ms\n", limit.as_millis()),
                 });
-                return Some(124);
-            }
-            () = run.ipc_failed.notified() => {
-                return None;
-            }
-            () = io.writer_failed.notified() => {
-                return None;
+                set_terminal_once(&io.terminal_tx, RunTerminal::Exit(124));
+                return io.terminal_rx.borrow().unwrap_or(RunTerminal::Exit(124));
             }
             frame = ws_rx.next() => {
                 match handle_incoming_frame(frame, &io.pending, &run.ipc_res_tx).await {
                     FrameAction::Continue => {}
-                    FrameAction::Cancel => return Some(130),
-                    FrameAction::Disconnected => return None,
+                    FrameAction::Cancel => {
+                        set_terminal_once(&io.terminal_tx, RunTerminal::Cancelled);
+                        return io.terminal_rx.borrow().unwrap_or(RunTerminal::Cancelled);
+                    }
+                    FrameAction::Disconnected => {
+                        set_terminal_once(&io.terminal_tx, RunTerminal::Disconnected);
+                        return io.terminal_rx.borrow().unwrap_or(RunTerminal::Disconnected);
+                    }
                 }
             }
         }
@@ -512,7 +591,7 @@ async fn pump_output<R: AsyncRead + Unpin>(
     mut reader: R,
     is_stderr: bool,
     out_tx: mpsc::Sender<WsOutMsg>,
-    done: tokio::sync::oneshot::Sender<()>,
+    done: oneshot::Sender<()>,
 ) {
     let mut buf = [0_u8; STREAM_READ_BUF];
     loop {
@@ -538,30 +617,30 @@ async fn pump_output<R: AsyncRead + Unpin>(
 async fn serve_ipc_reader(
     read_half: tokio::net::unix::OwnedReadHalf,
     pending: PendingSet,
-    out_tx: mpsc::Sender<WsOutMsg>,
+    ctrl_tx: mpsc::Sender<WsOutMsg>,
     ipc_res_tx: mpsc::Sender<IpcToolRes>,
-    ipc_failed: Arc<Notify>,
+    terminal_tx: watch::Sender<Option<RunTerminal>>,
 ) {
     let mut reader = BufReader::new(read_half);
     let mut line_buf = Vec::new();
     loop {
         line_buf.clear();
         let Ok(n) = read_bounded_line(&mut reader, &mut line_buf, MAX_TOOL_LINE_BYTES).await else {
-            ipc_failed.notify_waiters();
+            set_terminal_once(&terminal_tx, RunTerminal::Failed);
             break;
         };
         if n == 0 {
             break;
         }
         let Ok(line) = std::str::from_utf8(&line_buf) else {
-            ipc_failed.notify_waiters();
+            set_terminal_once(&terminal_tx, RunTerminal::Failed);
             break;
         };
         let Ok(req) = serde_json::from_str::<IpcToolReq>(line.trim()) else {
             continue;
         };
-        if !dispatch_ipc_req(req, &pending, &out_tx, &ipc_res_tx).await {
-            ipc_failed.notify_waiters();
+        if !dispatch_ipc_req(req, &pending, &ctrl_tx, &ipc_res_tx).await {
+            set_terminal_once(&terminal_tx, RunTerminal::Failed);
             break;
         }
     }
@@ -571,7 +650,7 @@ async fn serve_ipc_reader(
 async fn dispatch_ipc_req(
     req: IpcToolReq,
     pending: &PendingSet,
-    out_tx: &mpsc::Sender<WsOutMsg>,
+    ctrl_tx: &mpsc::Sender<WsOutMsg>,
     ipc_res_tx: &mpsc::Sender<IpcToolRes>,
 ) -> bool {
     let admitted = {
@@ -602,7 +681,7 @@ async fn dispatch_ipc_req(
         method: req.method,
         params: req.params,
     };
-    if out_tx.try_send(out_msg).is_err() {
+    if ctrl_tx.try_send(out_msg).is_err() {
         pending.lock().await.remove(&req.id);
         return false;
     }
@@ -613,7 +692,7 @@ async fn dispatch_ipc_req(
 async fn serve_ipc_writer(
     mut write_half: tokio::net::unix::OwnedWriteHalf,
     mut ipc_res_rx: mpsc::Receiver<IpcToolRes>,
-    ipc_failed: Arc<Notify>,
+    terminal_tx: watch::Sender<Option<RunTerminal>>,
 ) {
     while let Some(reply) = ipc_res_rx.recv().await {
         let Ok(mut line) = serde_json::to_string(&reply) else {
@@ -626,7 +705,7 @@ async fn serve_ipc_writer(
         })
         .await;
         if !matches!(wrote, Ok(Ok(()))) {
-            ipc_failed.notify_waiters();
+            set_terminal_once(&terminal_tx, RunTerminal::Failed);
             break;
         }
     }

@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -12,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -30,6 +29,7 @@ const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const START_SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(1);
 const CANCEL_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 const CLOSE_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -139,10 +139,19 @@ pub enum HostStreamCommand {
     Cancel,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamTerminal {
+    Exit(i32),
+    Cancelled,
+    Failed(StreamExecError),
+    Disconnected(StreamExecError),
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct StreamOptions {
     pub event_cap: usize,
     pub write_timeout: Duration,
+    pub cancel_grace: Duration,
 }
 
 impl Default for StreamOptions {
@@ -150,6 +159,7 @@ impl Default for StreamOptions {
         Self {
             event_cap: DEFAULT_EVENT_CHANNEL_CAP,
             write_timeout: DEFAULT_WRITE_TIMEOUT,
+            cancel_grace: DEFAULT_CANCEL_GRACE,
         }
     }
 }
@@ -160,9 +170,9 @@ pub struct SandboxExecStream {
     generation: String,
     cmd_tx: mpsc::Sender<String>,
     evt_rx: mpsc::Receiver<SandboxStreamEvent>,
-    cancelled: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
-    disconnect_error: Arc<Mutex<Option<StreamExecError>>>,
+    cancel_tx: watch::Sender<bool>,
+    terminal_rx: watch::Receiver<Option<StreamTerminal>>,
+    exit_yielded: bool,
     pump: tokio::task::JoinHandle<()>,
 }
 
@@ -179,15 +189,32 @@ impl SandboxExecStream {
         &self.generation
     }
 
+    pub fn terminal(&self) -> Option<StreamTerminal> {
+        self.terminal_rx.borrow().clone()
+    }
+
     pub fn disconnect_error(&self) -> Option<StreamExecError> {
-        self.disconnect_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        match self.terminal_rx.borrow().clone() {
+            Some(StreamTerminal::Failed(err) | StreamTerminal::Disconnected(err)) => Some(err),
+            Some(StreamTerminal::Cancelled) => Some(StreamExecError::new(
+                "cancelled",
+                "sandbox exec stream cancelled",
+            )),
+            Some(StreamTerminal::Exit(_)) | None => None,
+        }
     }
 
     pub async fn next_event(&mut self) -> Option<SandboxStreamEvent> {
-        self.evt_rx.recv().await
+        if let Some(ev) = self.evt_rx.recv().await {
+            return Some(ev);
+        }
+        if !self.exit_yielded
+            && let Some(StreamTerminal::Exit(code)) = self.terminal_rx.borrow().clone()
+        {
+            self.exit_yielded = true;
+            return Some(SandboxStreamEvent::Exit { code });
+        }
+        None
     }
 
     pub async fn send_tool_result(&self, id: String, result: Value) -> Result<(), StreamExecError> {
@@ -209,8 +236,7 @@ impl SandboxExecStream {
     }
 
     pub async fn cancel(&self) -> Result<(), StreamExecError> {
-        self.cancelled.store(true, Ordering::Release);
-        self.cancel_notify.notify_waiters();
+        let _ = self.cancel_tx.send(true);
         if self.pump.is_finished() {
             return Err(StreamExecError::new(
                 "sandbox_stream_closed",
@@ -221,8 +247,7 @@ impl SandboxExecStream {
     }
 
     pub fn close(self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.cancel_notify.notify_waiters();
+        let _ = self.cancel_tx.send(true);
         self.pump.abort();
     }
 
@@ -239,8 +264,7 @@ impl SandboxExecStream {
             .try_send(encoded)
             .map_err(|err| match err {
                 TrySendError::Full(_) => {
-                    self.cancelled.store(true, Ordering::Release);
-                    self.cancel_notify.notify_waiters();
+                    let _ = self.cancel_tx.send(true);
                     StreamExecError::new(
                         "command_queue_full",
                         "control command queue saturated; closing transport",
@@ -255,8 +279,7 @@ impl SandboxExecStream {
 
 impl Drop for SandboxExecStream {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.cancel_notify.notify_waiters();
+        let _ = self.cancel_tx.send(true);
         self.pump.abort();
     }
 }
@@ -285,8 +308,7 @@ pub(crate) fn build_tls_connector() -> Result<Connector, StreamExecError> {
     for cert in loaded.certs {
         let _ = roots.add(cert);
     }
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| StreamExecError::new("tls_config", err.to_string()))?
@@ -599,18 +621,17 @@ pub(crate) async fn open_stream_with_options(
         .map_err(|err| StreamExecError::new("sandbox_ws_send", err.to_string()))?;
     let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
     let (evt_tx, evt_rx) = mpsc::channel(opts.event_cap.max(1));
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let cancel_notify = Arc::new(Notify::new());
-    let disconnect_error = Arc::new(Mutex::new(None));
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (terminal_tx, terminal_rx) = watch::channel(None);
     let pump = tokio::spawn(pump_socket(
         socket,
         cmd_rx,
         evt_tx,
         PumpControl {
-            cancelled: Arc::clone(&cancelled),
-            cancel_notify: Arc::clone(&cancel_notify),
-            disconnect_error: Arc::clone(&disconnect_error),
+            cancel_rx,
+            terminal_tx,
             write_timeout: opts.write_timeout,
+            cancel_grace: opts.cancel_grace,
         },
     ));
     Ok(SandboxExecStream {
@@ -619,31 +640,37 @@ pub(crate) async fn open_stream_with_options(
         generation: expected_gen.to_owned(),
         cmd_tx,
         evt_rx,
-        cancelled,
-        cancel_notify,
-        disconnect_error,
+        cancel_tx,
+        terminal_rx,
+        exit_yielded: false,
         pump,
     })
 }
 
 struct PumpControl {
-    cancelled: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
-    disconnect_error: Arc<Mutex<Option<StreamExecError>>>,
+    cancel_rx: watch::Receiver<bool>,
+    terminal_tx: watch::Sender<Option<StreamTerminal>>,
     write_timeout: Duration,
+    cancel_grace: Duration,
 }
 
-fn record_disconnect(slot: &Arc<Mutex<Option<StreamExecError>>>, code: &str, message: &str) {
-    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        *guard = Some(StreamExecError::new(code, message));
-    }
+fn set_terminal_once(tx: &watch::Sender<Option<StreamTerminal>>, terminal: StreamTerminal) {
+    let _ = tx.send_if_modified(|slot| {
+        if slot.is_some() {
+            false
+        } else {
+            *slot = Some(terminal);
+            true
+        }
+    });
 }
 
-async fn send_cancel_or_drop(
+async fn handle_cancel_grace(
     ws_tx: &mut futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
+    ws_rx: &mut futures_util::stream::SplitStream<WebSocketStream<MaybeTlsStream<TcpStream>>>,
+    evt_tx: &mpsc::Sender<SandboxStreamEvent>,
     ctrl: &PumpControl,
-) -> bool {
+) {
     let cancel_json = serde_json::to_string(&HostStreamCommand::Cancel)
         .unwrap_or_else(|_| "{\"type\":\"cancel\"}".to_owned());
     let sent = tokio::time::timeout(
@@ -652,49 +679,94 @@ async fn send_cancel_or_drop(
     )
     .await;
     if !matches!(sent, Ok(Ok(()))) {
-        record_disconnect(
-            &ctrl.disconnect_error,
-            "cancelled",
-            "cancel interrupted stalled transport",
+        set_terminal_once(
+            &ctrl.terminal_tx,
+            StreamTerminal::Disconnected(StreamExecError::new(
+                "cancelled",
+                "cancel interrupted stalled transport",
+            )),
         );
-        return false;
+        return;
     }
-    true
+    let deadline = tokio::time::Instant::now() + ctrl.cancel_grace;
+    while ctrl.terminal_tx.borrow().is_none() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match tokio::time::timeout(deadline - now, ws_rx.next()).await {
+            Ok(frame) => {
+                if !deliver_ws_frame(frame, ws_tx, evt_tx, ctrl).await {
+                    return;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if ctrl.terminal_tx.borrow().is_none() {
+        set_terminal_once(
+            &ctrl.terminal_tx,
+            StreamTerminal::Disconnected(StreamExecError::new(
+                "cancelled",
+                "remote did not acknowledge cancel within grace period",
+            )),
+        );
+        let _ = tokio::time::timeout(CLOSE_SEND_TIMEOUT, ws_tx.close()).await;
+    }
 }
 
 async fn send_command_bounded(
     ws_tx: &mut futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
     encoded: String,
-    ctrl: &PumpControl,
-) -> bool {
+    ctrl: &mut PumpControl,
+) -> SendOutcome {
     let send_fut = tokio::time::timeout(
         ctrl.write_timeout,
         ws_tx.send(Message::Text(encoded.into())),
     );
     tokio::select! {
         biased;
-        () = ctrl.cancel_notify.notified() => {
-            record_disconnect(
-                &ctrl.disconnect_error,
-                "cancelled",
-                "cancel interrupted pending write",
+        Ok(_) = ctrl.cancel_rx.wait_for(|&c| c) => {
+            set_terminal_once(
+                &ctrl.terminal_tx,
+                StreamTerminal::Disconnected(StreamExecError::new(
+                    "cancelled",
+                    "cancel interrupted pending write",
+                )),
             );
-            false
+            SendOutcome::Stop
         }
         res = send_fut => {
             match res {
-                Ok(Ok(())) => true,
+                Ok(Ok(())) => SendOutcome::Continue,
                 Ok(Err(_)) => {
-                    record_disconnect(&ctrl.disconnect_error, "transport_closed", "failed to send control frame");
-                    false
+                    set_terminal_once(
+                        &ctrl.terminal_tx,
+                        StreamTerminal::Disconnected(StreamExecError::new(
+                            "transport_closed",
+                            "failed to send control frame",
+                        )),
+                    );
+                    SendOutcome::Stop
                 }
                 Err(_) => {
-                    record_disconnect(&ctrl.disconnect_error, "write_timeout", "timed out writing control frame");
-                    false
+                    set_terminal_once(
+                        &ctrl.terminal_tx,
+                        StreamTerminal::Disconnected(StreamExecError::new(
+                            "write_timeout",
+                            "timed out writing control frame",
+                        )),
+                    );
+                    SendOutcome::Stop
                 }
             }
         }
     }
+}
+
+enum SendOutcome {
+    Continue,
+    Stop,
 }
 
 async fn deliver_ws_frame(
@@ -702,23 +774,25 @@ async fn deliver_ws_frame(
     ws_tx: &mut futures_util::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>,
     evt_tx: &mpsc::Sender<SandboxStreamEvent>,
     ctrl: &PumpControl,
-    saw_exit: &mut bool,
 ) -> bool {
     match frame {
         Some(Ok(Message::Text(text))) => {
             let Ok(event) = serde_json::from_str::<SandboxStreamEvent>(text.as_str()) else {
                 return true;
             };
-            if matches!(event, SandboxStreamEvent::Exit { .. }) {
-                *saw_exit = true;
+            if let SandboxStreamEvent::Exit { code } = event {
+                set_terminal_once(&ctrl.terminal_tx, StreamTerminal::Exit(code));
+                return false;
             }
             match evt_tx.try_send(event) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_)) => {
-                    record_disconnect(
-                        &ctrl.disconnect_error,
-                        "event_queue_overflow",
-                        "sandbox event queue overflowed; closing transport",
+                    set_terminal_once(
+                        &ctrl.terminal_tx,
+                        StreamTerminal::Failed(StreamExecError::new(
+                            "event_queue_overflow",
+                            "sandbox event queue overflowed; closing transport",
+                        )),
                     );
                     let _ = tokio::time::timeout(
                         CLOSE_SEND_TIMEOUT,
@@ -738,56 +812,48 @@ async fn deliver_ws_frame(
             }
         }
         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-            if !*saw_exit {
-                record_disconnect(
-                    &ctrl.disconnect_error,
+            set_terminal_once(
+                &ctrl.terminal_tx,
+                StreamTerminal::Disconnected(StreamExecError::new(
                     "transport_closed",
                     "sandbox exec stream disconnected before exit",
-                );
-            }
+                )),
+            );
             false
         }
         Some(Ok(_)) => true,
     }
 }
 
-async fn wait_cancel(ctrl: &PumpControl, cancel_sent: bool) {
-    if cancel_sent {
-        std::future::pending::<()>().await;
-    } else if !ctrl.cancelled.load(Ordering::Acquire) {
-        ctrl.cancel_notify.notified().await;
-    }
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) -> bool {
+    rx.wait_for(|&c| c).await.is_ok()
 }
 
 async fn pump_socket(
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     mut cmd_rx: mpsc::Receiver<String>,
     evt_tx: mpsc::Sender<SandboxStreamEvent>,
-    ctrl: PumpControl,
+    mut ctrl: PumpControl,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let mut saw_exit = false;
-    let mut cancel_sent = false;
     loop {
         tokio::select! {
             biased;
-            () = wait_cancel(&ctrl, cancel_sent) => {
-                cancel_sent = true;
-                if !send_cancel_or_drop(&mut ws_tx, &ctrl).await {
-                    break;
-                }
+            true = wait_cancelled(&mut ctrl.cancel_rx) => {
+                handle_cancel_grace(&mut ws_tx, &mut ws_rx, &evt_tx, &ctrl).await;
+                break;
             }
             cmd = cmd_rx.recv() => {
                 let Some(encoded) = cmd else {
                     let _ = tokio::time::timeout(CLOSE_SEND_TIMEOUT, ws_tx.close()).await;
                     break;
                 };
-                if !send_command_bounded(&mut ws_tx, encoded, &ctrl).await {
+                if matches!(send_command_bounded(&mut ws_tx, encoded, &mut ctrl).await, SendOutcome::Stop) {
                     break;
                 }
             }
             frame = ws_rx.next() => {
-                if !deliver_ws_frame(frame, &mut ws_tx, &evt_tx, &ctrl, &mut saw_exit).await {
+                if !deliver_ws_frame(frame, &mut ws_tx, &evt_tx, &ctrl).await {
                     break;
                 }
             }
