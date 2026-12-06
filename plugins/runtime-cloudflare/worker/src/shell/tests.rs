@@ -27,6 +27,7 @@ fn req(code: &str, files: Vec<(&str, &str)>) -> ExecRequest {
             .collect(),
         backend: ExecBackendHint::Auto,
         timeout_ms: 15_000,
+        cwd: None,
         hydration: None,
     }
 }

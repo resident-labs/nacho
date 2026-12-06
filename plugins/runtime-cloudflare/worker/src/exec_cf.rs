@@ -9,6 +9,7 @@ use serde::Serialize;
 use wasm_bindgen::JsValue;
 use worker::{Env, Headers, Method, Request, RequestInit};
 
+use crate::compute_ops;
 use crate::container_cf::{
     self, CONTAINER_BACKEND, ExecContext, await_js, call_js, is_available, js_message,
     lookup_binding,
@@ -203,13 +204,18 @@ impl CfExecRouterPlugin {
             .unwrap_or_default()
     }
 
-    fn save_session_ctx(&self, session_id: &str, outcome: &shell::ShellRunOutcome) {
+    fn save_session_ctx(
+        &self,
+        session_id: &str,
+        requested_cwd: Option<&str>,
+        outcome: &shell::ShellRunOutcome,
+    ) {
         let mut guard = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = guard.entry(session_id.to_owned()).or_default();
-        entry.cwd = outcome.cwd.clone();
+        entry.cwd = compute_ops::next_session_cwd(&entry.cwd, requested_cwd, &outcome.cwd);
         entry.env = outcome.env.clone();
         for path in outcome.result.file_changes.keys() {
             entry.pending_deletes.remove(path);
@@ -299,7 +305,12 @@ impl CfExecRouterPlugin {
                 CONTAINER_BACKEND,
             ));
         }
-        let (cwd, env_vars, pending_deletes, synced_hashes) = self.session_ctx(&req.session_id);
+        let (session_cwd, env_vars, pending_deletes, synced_hashes) =
+            self.session_ctx(&req.session_id);
+        let cwd = match compute_ops::resolve_container_cwd(&session_cwd, req.cwd.as_deref()) {
+            Ok(cwd) => cwd,
+            Err(err) => return Ok(error_exec_result(err, CONTAINER_BACKEND)),
+        };
         let exec_ctx = ExecContext {
             cwd: &cwd,
             env_vars: &env_vars,
@@ -336,7 +347,15 @@ impl CfExecRouterPlugin {
                 backend_used: "cf-shell".to_owned(),
             });
         }
-        let (cwd, env_vars, _, _) = self.session_ctx(&req.session_id);
+        let (session_cwd, env_vars, _, _) = self.session_ctx(&req.session_id);
+        let cwd = match compute_ops::resolve_isolate_cwd(
+            &session_cwd,
+            req.cwd.as_deref(),
+            &req.workspace_files,
+        ) {
+            Ok(cwd) => cwd,
+            Err(err) => return Ok(error_exec_result(err, "cf-shell")),
+        };
         let abort_on_missing = req.backend == ExecBackendHint::Auto;
         let outcome = shell::run_stateful(&req, cwd, env_vars, abort_on_missing).await;
         if outcome.missing_command.is_some()
@@ -345,7 +364,7 @@ impl CfExecRouterPlugin {
         {
             return self.run_container(&req).await;
         }
-        self.save_session_ctx(&req.session_id, &outcome);
+        self.save_session_ctx(&req.session_id, req.cwd.as_deref(), &outcome);
         Ok(outcome.result)
     }
 }
