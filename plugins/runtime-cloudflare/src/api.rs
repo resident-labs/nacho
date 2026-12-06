@@ -174,7 +174,24 @@ async fn get_session_compute<H: Host>(
         .await
 }
 
+fn validate_session_segment(session_id: &str) -> Result<(), HostError> {
+    if session_id.is_empty()
+        || session_id == "."
+        || session_id == ".."
+        || session_id
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%'))
+    {
+        return Err(HostError::new(
+            "invalid_session_id",
+            "session_id must be a single unambiguous path segment",
+        ));
+    }
+    Ok(())
+}
+
 async fn unpin_compute<H: Host>(host: &H, req: ComputeSessionReq) -> Result<Value, HostError> {
+    validate_session_segment(&req.session_id)?;
     let config = load_config(host).await?;
     let url = compute_proxy::compute_endpoint(&config, &req.session_id, "unpin_session");
     let payload = encode(&req)?;

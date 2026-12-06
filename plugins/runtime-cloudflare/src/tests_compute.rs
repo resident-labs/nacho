@@ -611,3 +611,47 @@ fn unpin_compute_proxies_to_do_compute_endpoint_and_propagates_errors() {
     .expect_err("unpin fail");
     assert_eq!(err.code, "clear_failed");
 }
+
+#[test]
+fn unpin_compute_validates_session_id_path_segment_before_http() {
+    for bad in [
+        "",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "a?x=1",
+        "a#frag",
+        "a%2fb",
+        "a\nb",
+        "a\0b",
+    ] {
+        let host = with_http(Value::Null);
+        let err = dispatch_compute(
+            &host,
+            crate::manifest::SERVICE,
+            "unpin_compute",
+            json!({ "session_id": bad }),
+        )
+        .expect_err("bad session_id");
+        assert_eq!(err.code, "invalid_session_id", "case {bad:?}");
+        assert!(host.http_requests().is_empty(), "sent HTTP for {bad:?}");
+    }
+
+    let valid_id = "ses_01M94HS9V0B33B7TGSA79NJ1VX.v1";
+    let host = with_http(Value::Null);
+    let res = dispatch_compute(
+        &host,
+        crate::manifest::SERVICE,
+        "unpin_compute",
+        json!({ "session_id": valid_id }),
+    )
+    .expect("valid opaque id");
+    assert_eq!(res, Value::Null);
+    let reqs = host.http_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0]["url"].as_str(),
+        Some(format!("{}/compute/sessions/{valid_id}/unpin_session", worker_url()).as_str())
+    );
+}

@@ -169,17 +169,35 @@ async fn unpin_compute<H: Host>(
             format!("thread {} has no bound runtime", request.session_id),
         ));
     };
-    let (runtimes, _) = snapshot(host).await?;
-    let target = runtimes
-        .into_iter()
-        .find(|target| target.id == runtime_id)
-        .ok_or_else(|| {
-            HostError::new(
-                "runtime_unavailable",
-                format!("bound runtime {runtime_id} is not active"),
-            )
-        })?;
+    let target = resolve_exact_active_target(host, &runtime_id, "runtime_unavailable").await?;
     forward(host, &target.service, METHOD_UNPIN_COMPUTE, &request).await
+}
+
+async fn resolve_exact_active_target<H: Host>(
+    host: &H,
+    runtime_id: &str,
+    unavailable_code: &str,
+) -> Result<RuntimeTarget, HostError> {
+    let mut targets = load_targets(host).await?;
+    let Some(target) = targets.remove(runtime_id) else {
+        return Err(HostError::new(
+            unavailable_code,
+            format!("bound runtime {runtime_id} is not registered"),
+        ));
+    };
+    let Some(active) = active_plugins(host).await else {
+        return Err(HostError::new(
+            unavailable_code,
+            "kernel control status is unavailable or malformed",
+        ));
+    };
+    if !active.contains(&target.plugin_id) {
+        return Err(HostError::new(
+            unavailable_code,
+            format!("bound runtime {runtime_id} is not active"),
+        ));
+    }
+    Ok(target)
 }
 
 async fn forward_turn_call<H, Req>(

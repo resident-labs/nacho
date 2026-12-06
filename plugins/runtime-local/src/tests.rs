@@ -216,6 +216,10 @@ fn native_manifest_matches_local_contract() {
     assert_eq!(manifest.provides, vec![SERVICE.to_owned()]);
     assert_eq!(
         manifest.requires,
-        vec![services::RUNTIMES.to_owned(), services::LOOP.to_owned()]
+        vec![
+            services::RUNTIMES.to_owned(),
+            services::LOOP.to_owned(),
+            services::COMPUTE.to_owned(),
+        ]
     );
 }

@@ -77,3 +77,34 @@ fn unpin_compute_fails_closed_when_unbound_or_disabled_or_provider_errors() {
         .expect_err("clear error");
     assert_eq!(clear_err.code, "clear_failed");
 }
+
+#[test]
+fn unpin_compute_fails_closed_when_kernel_status_missing_or_malformed() {
+    let missing_status = with_kernel(None);
+    register_standard_pair(&missing_status);
+    let _ = ok(
+        &missing_status,
+        "set_thread_runtime",
+        json!({ "session_id": "s1", "runtime_id": "local" }),
+    );
+    let err = call(&missing_status, "unpin_compute", json!({ "session_id": "s1" }))
+        .expect_err("missing kernel status");
+    assert_eq!(err.code, "runtime_unavailable");
+    assert!(!missing_status.calls().iter().any(|c| c.ends_with(".unpin_compute")));
+
+    let malformed_status = with_kernel(Some(json!({ "unexpected": true })));
+    register_standard_pair(&malformed_status);
+    let _ = ok(
+        &malformed_status,
+        "set_thread_runtime",
+        json!({ "session_id": "s2", "runtime_id": "local" }),
+    );
+    let err = call(
+        &malformed_status,
+        "unpin_compute",
+        json!({ "session_id": "s2" }),
+    )
+    .expect_err("malformed kernel status");
+    assert_eq!(err.code, "runtime_unavailable");
+    assert!(!malformed_status.calls().iter().any(|c| c.ends_with(".unpin_compute")));
+}
