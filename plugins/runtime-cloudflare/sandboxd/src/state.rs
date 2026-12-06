@@ -229,15 +229,39 @@ impl AppState {
         id
     }
 
+    pub async fn mark_restored(&self) -> String {
+        let id = new_unique_id("ws", &WORKSPACE_SEQ);
+        let mut guard = self.inner.write().await;
+        guard.hydrated = true;
+        guard.workspace_id = Some(id.clone());
+        guard.baseline_hashes.clear();
+        id
+    }
+
+    pub async fn initialized_workspace_id(&self) -> Option<String> {
+        let guard = self.inner.read().await;
+        if guard.hydrated {
+            guard.workspace_id.clone()
+        } else {
+            None
+        }
+    }
+
     pub async fn workspace_id(&self) -> Option<String> {
         self.inner.read().await.workspace_id.clone()
     }
 
     pub async fn restore_meta(&self, hydrated: bool, baseline_hashes: BTreeMap<String, u64>) {
-        let workspace_id = hydrated.then(|| new_unique_id("ws", &WORKSPACE_SEQ));
         let mut guard = self.inner.write().await;
-        guard.hydrated = hydrated;
-        guard.workspace_id = workspace_id;
+        if hydrated {
+            guard.hydrated = true;
+            if guard.workspace_id.is_none() {
+                guard.workspace_id = Some(new_unique_id("ws", &WORKSPACE_SEQ));
+            }
+        } else {
+            guard.hydrated = false;
+            guard.workspace_id = None;
+        }
         guard.baseline_hashes = baseline_hashes;
     }
 

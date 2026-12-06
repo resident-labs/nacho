@@ -250,7 +250,7 @@ async fn ensure_pinned<H: Host>(
     if provider.admission == ProviderAdmission::Unavailable {
         return Err(unavailable(&pin.provider_id));
     }
-    if req.min_tier.is_some_and(|min| pin.tier < min) {
+    if req.min_tier.is_some_and(|min| provider.tier < min) {
         return Err(HostError::new(
             "compute_unavailable",
             format!("pinned provider {} is below required tier", pin.provider_id),
@@ -307,16 +307,22 @@ async fn call_provider_ensure<H: Host>(
     req: &ComputeEnsureReq,
 ) -> Result<ComputeEnsureRes, HostError> {
     let response: ComputeEnsureRes = call_json(host, &pin.service, "ensure", req).await?;
-    if response.generation.is_some() && response.generation != pin.generation {
+    let next_tier = response.tier;
+    let next_generation = response
+        .generation
+        .clone()
+        .or_else(|| pin.generation.clone());
+    if next_tier != pin.tier || next_generation != pin.generation {
         let mut updated = pin.clone();
-        updated.generation = response.generation.clone();
+        updated.tier = next_tier;
+        updated.generation = next_generation;
         store::put_pin(host, &updated).await?;
     }
     Ok(ComputeEnsureRes {
         session_id: pin.session_id.clone(),
         provider_id: pin.provider_id.clone(),
         service: pin.service.clone(),
-        tier: pin.tier,
+        tier: next_tier,
         ..response
     })
 }

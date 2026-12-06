@@ -203,6 +203,452 @@ async fn health_returns_unique_per_boot_generation() {
     assert_ne!(gen1, gen2);
 }
 
+#[tokio::test]
+async fn concurrent_hydrate_with_different_seeds_initializes_once_with_same_identity() {
+    let (dir, app) = new_test_app();
+    let (_, health) = call_json(&app, Method::GET, "/health", None).await;
+    let expected_gen = health["generation"].as_str().unwrap_or_default().to_owned();
+    assert!(!expected_gen.is_empty());
+
+    let app_a = app.clone();
+    let app_b = app.clone();
+    let req_a = json!({ "files": { "seed.txt": "from-a", "only-a.txt": "a" } });
+    let req_b = json!({ "files": { "seed.txt": "from-b", "only-b.txt": "b" } });
+
+    let ((st_a, res_a), (st_b, res_b)) = tokio::join!(
+        call_json(&app_a, Method::POST, "/hydrate", Some(req_a)),
+        call_json(&app_b, Method::POST, "/hydrate", Some(req_b)),
+    );
+    assert_eq!(st_a, StatusCode::OK);
+    assert_eq!(st_b, StatusCode::OK);
+    assert_eq!(res_a["ok"], json!(true));
+    assert_eq!(res_b["ok"], json!(true));
+    assert_eq!(res_a["hydrated"], json!(true));
+    assert_eq!(res_b["hydrated"], json!(true));
+    assert_eq!(res_a["generation"], json!(expected_gen));
+    assert_eq!(res_b["generation"], json!(expected_gen));
+    let ws_a = res_a["workspace_id"].as_str().unwrap_or_default();
+    let ws_b = res_b["workspace_id"].as_str().unwrap_or_default();
+    assert!(!ws_a.is_empty());
+    assert_eq!(ws_a, ws_b);
+
+    let written_a = res_a["files_written"].as_u64().unwrap_or(99);
+    let written_b = res_b["files_written"].as_u64().unwrap_or(99);
+    assert_eq!(written_a + written_b, 2);
+    assert!(written_a == 0 || written_b == 0);
+
+    let ws = dir.path().join("workspace");
+    let seed = std::fs::read_to_string(ws.join("seed.txt")).unwrap_or_default();
+    if written_a == 2 {
+        assert_eq!(seed, "from-a");
+        assert!(ws.join("only-a.txt").exists());
+        assert!(!ws.join("only-b.txt").exists());
+    } else {
+        assert_eq!(seed, "from-b");
+        assert!(ws.join("only-b.txt").exists());
+        assert!(!ws.join("only-a.txt").exists());
+    }
+}
+
+#[tokio::test]
+async fn hydrate_after_edit_preserves_workspace_and_identity() {
+    let (dir, app) = new_test_app();
+    let (_, health) = call_json(&app, Method::GET, "/health", None).await;
+    let expected_gen = health["generation"].as_str().unwrap_or_default().to_owned();
+    let (st1, first) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({ "files": { "prep.txt": "from-vfs" } })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(first["generation"], json!(expected_gen));
+    let ws_id = first["workspace_id"].as_str().unwrap_or_default().to_owned();
+    assert!(!ws_id.is_empty());
+
+    let ws = dir.path().join("workspace");
+    std::fs::write(ws.join("prep.txt"), "edited-in-container").unwrap_or_else(|_| unreachable!());
+
+    let (st2, second) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({ "files": { "prep.txt": "stale-vfs", "extra.txt": "nope" } })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(second["hydrated"], json!(true));
+    assert_eq!(second["files_written"], json!(0));
+    assert_eq!(second["generation"], json!(expected_gen));
+    assert_eq!(second["workspace_id"], json!(ws_id));
+    assert_eq!(
+        std::fs::read_to_string(ws.join("prep.txt")).unwrap_or_default(),
+        "edited-in-container"
+    );
+    assert!(!ws.join("extra.txt").exists());
+}
+
+#[tokio::test]
+async fn hydrate_after_empty_restore_with_meta_preserves_workspace_and_identity() {
+    let (dir_empty, app_empty) = new_test_app();
+    let (_, health_empty) = call_json(&app_empty, Method::GET, "/health", None).await;
+    let expected_empty_gen = health_empty["generation"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let (st_imp, imp_res) = call_json(
+        &app_empty,
+        Method::POST,
+        "/storage/import?scope=workspace&empty=1",
+        None,
+    )
+    .await;
+    assert_eq!(st_imp, StatusCode::OK);
+    let restored_ws_id = imp_res["workspace_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(!restored_ws_id.is_empty());
+
+    let (st_meta, meta_res) = call_json(
+        &app_empty,
+        Method::POST,
+        "/storage/meta?scope=workspace",
+        Some(json!({ "version": 1, "hydrated": true, "baseline_hashes": {} })),
+    )
+    .await;
+    assert_eq!(st_meta, StatusCode::OK);
+    assert_eq!(meta_res["hydrated"], json!(true));
+    assert_eq!(meta_res["workspace_id"], json!(restored_ws_id));
+
+    let (st_h, after_empty) = call_json(
+        &app_empty,
+        Method::POST,
+        "/hydrate",
+        Some(json!({ "files": { "stale.txt": "should-not-write" } })),
+    )
+    .await;
+    assert_eq!(st_h, StatusCode::OK);
+    assert_eq!(after_empty["hydrated"], json!(true));
+    assert_eq!(after_empty["files_written"], json!(0));
+    assert_eq!(after_empty["generation"], json!(expected_empty_gen));
+    assert_eq!(after_empty["workspace_id"], json!(restored_ws_id));
+    assert!(!dir_empty.path().join("workspace/stale.txt").exists());
+}
+
+#[tokio::test]
+async fn uninitialized_meta_restore_stays_retryable_on_next_hydrate() {
+    let (dir, app) = new_test_app();
+    let (st_imp, _) = call_json(
+        &app,
+        Method::POST,
+        "/storage/import?scope=workspace&empty=1",
+        None,
+    )
+    .await;
+    assert_eq!(st_imp, StatusCode::OK);
+    let (st_meta, meta_res) = call_json(
+        &app,
+        Method::POST,
+        "/storage/meta?scope=workspace",
+        Some(json!({ "version": 1, "hydrated": false, "baseline_hashes": {} })),
+    )
+    .await;
+    assert_eq!(st_meta, StatusCode::OK);
+    assert_eq!(meta_res["hydrated"], json!(false));
+    assert!(meta_res["workspace_id"].is_null());
+
+    let (st_retry, retry_res) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({ "files": { "recovered.txt": "retry-ok" } })),
+    )
+    .await;
+    assert_eq!(st_retry, StatusCode::OK);
+    assert_eq!(retry_res["hydrated"], json!(true));
+    assert_eq!(retry_res["files_written"], json!(1));
+    assert!(
+        retry_res["workspace_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("workspace/recovered.txt")).unwrap_or_default(),
+        "retry-ok"
+    );
+}
+
+#[tokio::test]
+async fn losing_exec_pending_delete_sync_preserves_direct_workspace_edits() {
+    let (dir, app) = new_test_app();
+    let (st1, _) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({ "files": { "keep.txt": "v1", "remove.txt": "old" } })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+
+    let ws = dir.path().join("workspace");
+    std::fs::write(ws.join("keep.txt"), "direct-edit").unwrap_or_else(|_| unreachable!());
+
+    let (st2, noop_hydrate) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({ "files": { "keep.txt": "v1" }, "deleted_files": ["remove.txt"] })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(noop_hydrate["files_written"], json!(0));
+    assert_eq!(noop_hydrate["files_deleted"], json!(0));
+
+    let (st_sync, sync_res) = call_json(
+        &app,
+        Method::POST,
+        "/sync",
+        Some(json!({ "files": {}, "deleted_files": ["remove.txt"] })),
+    )
+    .await;
+    assert_eq!(st_sync, StatusCode::OK);
+    assert_eq!(sync_res["files_written"], json!(0));
+    assert_eq!(sync_res["files_deleted"], json!(1));
+    assert!(!ws.join("remove.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(ws.join("keep.txt")).unwrap_or_default(),
+        "direct-edit"
+    );
+}
+
+#[tokio::test]
+async fn exec_endpoints_refuse_uninitialized_checkout_until_hydrated() {
+    let (_dir, app) = new_test_app();
+    let (st_sync, res_sync) = call_json(
+        &app,
+        Method::POST,
+        "/exec",
+        Some(json!({ "command": "echo hi" })),
+    )
+    .await;
+    assert_eq!(st_sync, StatusCode::CONFLICT);
+    assert_eq!(res_sync["code"], json!("checkout_uninitialized"));
+
+    let (st_stream, res_stream) = call_json(
+        &app,
+        Method::POST,
+        "/exec/stream",
+        Some(json!({ "command": "echo hi" })),
+    )
+    .await;
+    assert_eq!(st_stream, StatusCode::CONFLICT);
+    assert_eq!(res_stream["code"], json!("checkout_uninitialized"));
+
+    let (st_hyd, _) = call_json(
+        &app,
+        Method::POST,
+        "/hydrate",
+        Some(json!({ "files": { "ok.txt": "ready" } })),
+    )
+    .await;
+    assert_eq!(st_hyd, StatusCode::OK);
+
+    let (st_after, res_after) = call_json(
+        &app,
+        Method::POST,
+        "/exec",
+        Some(json!({ "command": "cat ok.txt" })),
+    )
+    .await;
+    assert_eq!(st_after, StatusCode::OK);
+    assert_eq!(res_after["exit_code"], json!(0));
+    assert_eq!(res_after["stdout"], json!("ready"));
+}
+
+#[tokio::test]
+async fn file_tools_write_and_shell_edits_coexist_without_clobber() {
+    let (_dir, app) = new_test_app();
+    let (st_uninit, res_uninit) = call_json(
+        &app,
+        Method::POST,
+        "/files/read",
+        Some(json!({ "path": "app.txt" })),
+    )
+    .await;
+    assert_eq!(st_uninit, StatusCode::CONFLICT);
+    assert_eq!(res_uninit["code"], json!("checkout_uninitialized"));
+
+    assert_eq!(
+        call_json(&app, Method::POST, "/hydrate", Some(json!({ "files": {} })))
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let (st_w, _) = call_json(
+        &app,
+        Method::POST,
+        "/files/write",
+        Some(json!({ "path": "app.txt", "content": "hello\nworld" })),
+    )
+    .await;
+    assert_eq!(st_w, StatusCode::OK);
+
+    let (_, exec1) = call_json(
+        &app,
+        Method::POST,
+        "/exec",
+        Some(json!({ "command": "cat app.txt && printf 'shell-edit' > shell.txt" })),
+    )
+    .await;
+    assert_eq!(exec1["exit_code"], json!(0));
+    assert_eq!(exec1["stdout"], json!("hello\nworld"));
+
+    assert_eq!(
+        call_json(
+            &app,
+            Method::POST,
+            "/files/write",
+            Some(json!({ "path": "other.txt", "content": "other-data" })),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, read_shell) = call_json(
+        &app,
+        Method::POST,
+        "/files/read",
+        Some(json!({ "path": "shell.txt" })),
+    )
+    .await;
+    assert_eq!(read_shell["content"], json!("shell-edit"));
+}
+
+#[tokio::test]
+async fn file_tools_edit_list_search_and_delete_work_on_live_checkout() {
+    let (_dir, app) = new_test_app();
+    assert_eq!(
+        call_json(
+            &app,
+            Method::POST,
+            "/hydrate",
+            Some(json!({ "files": { "app.txt": "hello\nworld", "other.txt": "remove-me" } })),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    assert_eq!(
+        call_json(
+            &app,
+            Method::POST,
+            "/files/edit",
+            Some(json!({ "path": "app.txt", "old_text": "world", "new_text": "nacho" })),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, exec2) = call_json(
+        &app,
+        Method::POST,
+        "/exec",
+        Some(json!({ "command": "cat app.txt" })),
+    )
+    .await;
+    assert_eq!(exec2["stdout"], json!("hello\nnacho"));
+
+    let (_, list_res) = call_json(&app, Method::POST, "/files/list", Some(json!({}))).await;
+    assert_eq!(list_res["files"], json!(["app.txt", "other.txt"]));
+
+    let (_, search_res) = call_json(
+        &app,
+        Method::POST,
+        "/files/search",
+        Some(json!({ "query": "nacho" })),
+    )
+    .await;
+    assert_eq!(search_res["hits"][0]["path"], json!("app.txt"));
+
+    assert_eq!(
+        call_json(
+            &app,
+            Method::POST,
+            "/files/delete",
+            Some(json!({ "path": "other.txt" })),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, exec3) = call_json(
+        &app,
+        Method::POST,
+        "/exec",
+        Some(json!({ "command": "[ ! -e other.txt ] && echo gone" })),
+    )
+    .await;
+    assert_eq!(exec3["stdout"], json!("gone\n"));
+}
+
+#[tokio::test]
+async fn file_read_preserves_trailing_newline_and_crlf_across_edits() {
+    let (_dir, app) = new_test_app();
+    assert_eq!(
+        call_json(
+            &app,
+            Method::POST,
+            "/hydrate",
+            Some(json!({ "files": { "lf.txt": "old\n", "crlf.txt": "a\r\nb\r\n" } })),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let (_, read_lf) = call_json(
+        &app,
+        Method::POST,
+        "/files/read",
+        Some(json!({ "path": "lf.txt" })),
+    )
+    .await;
+    assert_eq!(read_lf["content"], json!("old\n"));
+
+    assert_eq!(
+        call_json(
+            &app,
+            Method::POST,
+            "/files/edit",
+            Some(json!({ "path": "lf.txt", "old_text": "old", "new_text": "new" })),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (_, read_edited) = call_json(
+        &app,
+        Method::POST,
+        "/files/read",
+        Some(json!({ "path": "lf.txt" })),
+    )
+    .await;
+    assert_eq!(read_edited["content"], json!("new\n"));
+
+    let (_, read_crlf) = call_json(
+        &app,
+        Method::POST,
+        "/files/read",
+        Some(json!({ "path": "crlf.txt" })),
+    )
+    .await;
+    assert_eq!(read_crlf["content"], json!("a\r\nb\r\n"));
+}
+
 #[path = "tests_export.rs"]
 mod tests_export;
 

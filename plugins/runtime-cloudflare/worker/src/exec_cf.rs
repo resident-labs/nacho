@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use js_sys::{Array, Object, Reflect};
-use nacho_contracts::exec::{ExecBackendHint, ExecRequest, ExecResult};
-use nacho_contracts::services;
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use nacho_contracts::exec::{ExecRequest, ExecResult, RepoHydration};
+use nacho_kernel::{BoxFuture, KernelError};
 use serde::Serialize;
+use serde_json::{Value, json};
 use wasm_bindgen::JsValue;
 use worker::{Env, Headers, Method, Request, RequestInit};
 
@@ -14,11 +14,10 @@ use crate::container_cf::{
     self, CONTAINER_BACKEND, ExecContext, await_js, call_js, is_available, js_message,
     lookup_binding,
 };
-use crate::shell;
+use crate::shell::ShellRunOutcome;
 use crate::stream_cf::StreamHub;
+use crate::workspace_router::SandboxBackend;
 
-const PLUGIN_ID: &str = "nacho.cf.exec";
-const VERSION: &str = "0.2.0";
 const LOADER_BINDING: &str = "LOADER";
 const ISOLATE_BACKEND: &str = "cf-isolate";
 const COMPATIBILITY_DATE: &str = "2026-11-01";
@@ -76,11 +75,9 @@ export default {
 struct SessionShellCtx {
     cwd: String,
     env: BTreeMap<String, String>,
-    pending_deletes: BTreeSet<String>,
-    synced_hashes: BTreeMap<String, u64>,
 }
 
-pub struct CfExecRouterPlugin {
+pub struct CfSandboxBackend {
     env: Env,
     hub: StreamHub,
     sessions: Mutex<BTreeMap<String, SessionShellCtx>>,
@@ -144,20 +141,6 @@ fn parse_result(text: &str, backend: &str) -> Result<ExecResult, KernelError> {
     serde_json::from_value(value).map_err(json_failure)
 }
 
-fn is_shell(language: &str) -> bool {
-    matches!(
-        language.trim().to_ascii_lowercase().as_str(),
-        "shell" | "sh" | "bash" | "zsh"
-    )
-}
-
-fn is_javascript(language: &str) -> bool {
-    matches!(
-        language.trim().to_ascii_lowercase().as_str(),
-        "" | "js" | "javascript" | "ts" | "typescript" | "nacho-script"
-    )
-}
-
 fn error_exec_result(stderr: String, backend: &str) -> ExecResult {
     ExecResult {
         stdout: String::new(),
@@ -169,85 +152,12 @@ fn error_exec_result(stderr: String, backend: &str) -> ExecResult {
     }
 }
 
-impl CfExecRouterPlugin {
+impl CfSandboxBackend {
     pub fn new(env: Env, hub: StreamHub) -> Self {
         Self {
             env,
             hub,
             sessions: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    fn session_ctx(
-        &self,
-        session_id: &str,
-    ) -> (
-        String,
-        BTreeMap<String, String>,
-        Vec<String>,
-        BTreeMap<String, u64>,
-    ) {
-        let guard = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .get(session_id)
-            .map(|ctx| {
-                (
-                    ctx.cwd.clone(),
-                    ctx.env.clone(),
-                    ctx.pending_deletes.iter().cloned().collect(),
-                    ctx.synced_hashes.clone(),
-                )
-            })
-            .unwrap_or_default()
-    }
-
-    fn save_session_ctx(
-        &self,
-        session_id: &str,
-        requested_cwd: Option<&str>,
-        outcome: &shell::ShellRunOutcome,
-    ) {
-        let mut guard = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.entry(session_id.to_owned()).or_default();
-        entry.cwd = compute_ops::next_session_cwd(&entry.cwd, requested_cwd, &outcome.cwd);
-        entry.env = outcome.env.clone();
-        for path in outcome.result.file_changes.keys() {
-            entry.pending_deletes.remove(path);
-        }
-        for path in &outcome.result.deleted_files {
-            entry.pending_deletes.insert(path.clone());
-        }
-    }
-
-    fn record_container_sync(
-        &self,
-        session_id: &str,
-        workspace_files: &BTreeMap<String, String>,
-        res: &ExecResult,
-    ) {
-        let mut guard = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.entry(session_id.to_owned()).or_default();
-        entry.pending_deletes.clear();
-        entry.synced_hashes = workspace_files
-            .iter()
-            .map(|(k, v)| (k.clone(), container_cf::content_hash(v)))
-            .collect();
-        for (path, content) in &res.file_changes {
-            entry
-                .synced_hashes
-                .insert(path.clone(), container_cf::content_hash(content));
-        }
-        for path in &res.deleted_files {
-            entry.synced_hashes.remove(path);
         }
     }
 
@@ -305,8 +215,7 @@ impl CfExecRouterPlugin {
                 CONTAINER_BACKEND,
             ));
         }
-        let (session_cwd, env_vars, pending_deletes, synced_hashes) =
-            self.session_ctx(&req.session_id);
+        let (session_cwd, env_vars) = self.session_shell_ctx(&req.session_id);
         let cwd = match compute_ops::resolve_container_cwd(&session_cwd, req.cwd.as_deref()) {
             Ok(cwd) => cwd,
             Err(err) => return Ok(error_exec_result(err, CONTAINER_BACKEND)),
@@ -314,118 +223,188 @@ impl CfExecRouterPlugin {
         let exec_ctx = ExecContext {
             cwd: &cwd,
             env_vars: &env_vars,
-            pending_deletes: &pending_deletes,
-            synced_hashes: &synced_hashes,
         };
         match container_cf::exec_streaming(&self.env, &self.hub, req, &exec_ctx).await {
-            Ok(res) => {
-                self.record_container_sync(&req.session_id, &req.workspace_files, &res);
-                Ok(res)
-            }
+            Ok(res) => Ok(res),
             Err(err) => Ok(error_exec_result(err, CONTAINER_BACKEND)),
         }
     }
-
-    async fn run_shell_tiered(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
-        if req.backend == ExecBackendHint::Container {
-            return self.run_container(&req).await;
-        }
-        if req.backend == ExecBackendHint::Auto
-            && let Some(missing) = shell::command_needs_container(&req.code)
-        {
-            if is_available(&self.env, &req.session_id).await {
-                return self.run_container(&req).await;
-            }
-            return Ok(ExecResult {
-                stdout: String::new(),
-                stderr: format!(
-                    "cf-shell: {missing}: requires full Linux container (not yet attached to this Worker). Available in zero-container isolate: ls, cd, pwd, find, cat, head, tail, wc, grep, sed, awk, jq, sort, uniq, cut, tr, diff, xargs, test, printf, basename, dirname, realpath, stat, touch, rm, cp, mv, mkdir, echo, tee, seq, export, env, curl; or use code_exec with JavaScript."
-                ),
-                exit_code: 127,
-                file_changes: BTreeMap::new(),
-                deleted_files: Vec::new(),
-                backend_used: "cf-shell".to_owned(),
-            });
-        }
-        let (session_cwd, env_vars, _, _) = self.session_ctx(&req.session_id);
-        let cwd = match compute_ops::resolve_isolate_cwd(
-            &session_cwd,
-            req.cwd.as_deref(),
-            &req.workspace_files,
-        ) {
-            Ok(cwd) => cwd,
-            Err(err) => return Ok(error_exec_result(err, "cf-shell")),
-        };
-        let abort_on_missing = req.backend == ExecBackendHint::Auto;
-        let outcome = shell::run_stateful(&req, cwd, env_vars, abort_on_missing).await;
-        if outcome.missing_command.is_some()
-            && req.backend == ExecBackendHint::Auto
-            && is_available(&self.env, &req.session_id).await
-        {
-            return self.run_container(&req).await;
-        }
-        self.save_session_ctx(&req.session_id, req.cwd.as_deref(), &outcome);
-        Ok(outcome.result)
-    }
 }
 
-async fn dispatch(
-    plugin: &CfExecRouterPlugin,
-    method: &str,
-    input: Payload,
-) -> Result<Payload, KernelError> {
-    match method {
-        "exec" => {
-            let req: ExecRequest = input.parse_json()?;
-            let result = if req.backend == ExecBackendHint::Container {
-                plugin.run_container(&req).await?
-            } else if is_shell(&req.language) {
-                plugin.run_shell_tiered(req).await?
-            } else if is_javascript(&req.language) {
-                plugin.run_isolate(req).await?
-            } else {
-                let lang = req.language;
-                error_exec_result(
-                    format!(
-                        "Cloudflare sandbox runs JavaScript (language: \"js\") via code_exec or POSIX shell commands via run_command. Unsupported language: {lang}"
-                    ),
-                    ISOLATE_BACKEND,
-                )
-            };
-            Payload::json(&result)
-        }
-        other => Err(KernelError::plugin("unknown_method", other)),
-    }
-}
-
-impl PluginInstance for CfExecRouterPlugin {
-    fn describe(&self) -> Manifest {
-        Manifest {
-            id: PLUGIN_ID.to_owned(),
-            version: VERSION.to_owned(),
-            provides: vec![services::EXEC.to_owned()],
-            requires: Vec::new(),
-        }
-    }
-
-    fn mount<'a>(
+impl SandboxBackend for CfSandboxBackend {
+    fn read_file<'a>(
         &'a self,
-        ctx: Context,
-        _config: Payload,
+        session_id: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, KernelError>> {
+        Box::pin(async move {
+            let (status, text) = container_cf::post_container_json(
+                &self.env,
+                session_id,
+                "/files/read",
+                &json!({ "path": path }),
+            )
+            .await?;
+            if status == 404 {
+                return Ok(None);
+            }
+            let val = container_cf::parse_container_ok_json(status, &text)?;
+            Ok(val
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::to_owned))
+        })
+    }
+
+    fn write_file<'a>(
+        &'a self,
+        session_id: &'a str,
+        path: &'a str,
+        content: &'a str,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            ctx.provide_service(services::EXEC)?;
-            tracing::debug!(plugin = PLUGIN_ID, "mounted");
+            let (status, text) = container_cf::post_container_json(
+                &self.env,
+                session_id,
+                "/files/write",
+                &json!({ "path": path, "content": content }),
+            )
+            .await?;
+            let _ = container_cf::parse_container_ok_json(status, &text)?;
             Ok(())
         })
     }
 
-    fn invoke_service<'a>(
+    fn delete_file<'a>(
         &'a self,
-        _service: &'a str,
-        method: &'a str,
-        input: Payload,
-    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
-        Box::pin(dispatch(self, method, input))
+        session_id: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            let (status, text) = container_cf::post_container_json(
+                &self.env,
+                session_id,
+                "/files/delete",
+                &json!({ "path": path }),
+            )
+            .await?;
+            let _ = container_cf::parse_container_ok_json(status, &text)?;
+            Ok(())
+        })
+    }
+
+    fn list_files<'a>(
+        &'a self,
+        session_id: &'a str,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<String>, KernelError>> {
+        Box::pin(async move {
+            let (status, text) = container_cf::post_container_json(
+                &self.env,
+                session_id,
+                "/files/list",
+                &json!({ "path": prefix }),
+            )
+            .await?;
+            let val = container_cf::parse_container_ok_json(status, &text)?;
+            Ok(val
+                .get("files")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default())
+        })
+    }
+
+    fn snapshot<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, String>, KernelError>> {
+        Box::pin(async move {
+            let (status, text) = container_cf::post_container_json(
+                &self.env,
+                session_id,
+                "/files/snapshot",
+                &json!({}),
+            )
+            .await?;
+            let val = container_cf::parse_container_ok_json(status, &text)?;
+            let mut out = BTreeMap::new();
+            if let Some(map) = val.get("files").and_then(Value::as_object) {
+                for (k, v) in map {
+                    if let Some(s) = v.as_str() {
+                        out.insert(k.clone(), s.to_owned());
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn promote_checkout<'a>(
+        &'a self,
+        session_id: &'a str,
+        files: BTreeMap<String, String>,
+        hydration: Option<RepoHydration>,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            if container_cf::needs_ensure_hydration(&self.env, session_id)
+                .await
+                .map_err(|err| KernelError::plugin(&err.code, err.message))?
+            {
+                container_cf::hydrate_for_ensure(&self.env, session_id, files, hydration)
+                    .await
+                    .map_err(|err| KernelError::plugin(&err.code, err.message))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn is_container_available<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(is_available(&self.env, session_id))
+    }
+
+    fn exec_container<'a>(
+        &'a self,
+        req: &'a ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecResult, KernelError>> {
+        Box::pin(self.run_container(req))
+    }
+
+    fn exec_isolate_js<'a>(
+        &'a self,
+        req: ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecResult, KernelError>> {
+        Box::pin(self.run_isolate(req))
+    }
+
+    fn session_shell_ctx(&self, session_id: &str) -> (String, BTreeMap<String, String>) {
+        let guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .get(session_id)
+            .map(|ctx| (ctx.cwd.clone(), ctx.env.clone()))
+            .unwrap_or_default()
+    }
+
+    fn save_session_shell_ctx(
+        &self,
+        session_id: &str,
+        requested_cwd: Option<&str>,
+        outcome: &ShellRunOutcome,
+    ) {
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = guard.entry(session_id.to_owned()).or_default();
+        entry.cwd = compute_ops::next_session_cwd(&entry.cwd, requested_cwd, &outcome.cwd);
+        entry.env = outcome.env.clone();
     }
 }

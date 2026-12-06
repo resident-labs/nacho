@@ -15,5 +15,6 @@ pub(crate) const REQUIRES: [&str; 4] = [
 ];
 pub(crate) const NAMESPACE: &str = "runtime_cf";
 pub(crate) const CONFIG_KEY: &str = "config";
+pub(crate) const DEPLOYMENT_KEY: &str = "deployment";
 pub(crate) const INVENTORY_KEY: &str = "inventory";
 pub(crate) const LOCAL: &str = "local";

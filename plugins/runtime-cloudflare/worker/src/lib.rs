@@ -15,9 +15,12 @@ mod storage_do;
 #[cfg(target_arch = "wasm32")]
 mod stream_cf;
 #[cfg(test)]
+mod tests_ensure;
+#[cfg(test)]
 mod tests_unpin;
 #[cfg(target_arch = "wasm32")]
 mod worker_app;
+mod workspace_router;
 
 #[cfg(target_arch = "wasm32")]
 pub use worker_app::*;

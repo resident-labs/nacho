@@ -17,6 +17,7 @@ import {
 
 export { LifecycleError, sha256Hex };
 
+export const MAX_HYDRATE_RESPONSE_BYTES = 64 * 1024;
 const SANDBOX_PORT = 8080;
 export const SLEEP_AFTER_MS = 10 * 60 * 1000;
 export const PLATFORM_GRACE_MS = 5 * 60 * 1000;
@@ -59,6 +60,48 @@ function normalizeCloseCode(code) {
   return code;
 }
 
+async function readCappedText(response, maxBytes = MAX_HYDRATE_RESPONSE_BYTES) {
+  if (!response.body) {
+    return { text: "", truncated: false, bytesRead: 0 };
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let total = 0;
+  let truncated = false;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      if (total + value.byteLength > maxBytes) {
+        const remaining = maxBytes - total;
+        if (remaining > 0) {
+          text += decoder.decode(value.subarray(0, remaining), { stream: false });
+          total += remaining;
+        }
+        truncated = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      text += decoder.decode(value, { stream: true });
+      total += value.byteLength;
+    }
+    if (!truncated) {
+      text += decoder.decode();
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch (_) {}
+  }
+  return { text, truncated, bytesRead: total };
+}
+
 function errorJsonResponse(status, code, message) {
   return Response.json({ ok: false, code, error: message }, { status });
 }
@@ -78,6 +121,7 @@ export function createSandboxContainer(BaseClass) {
     constructor(ctx, env) {
       super(ctx, env);
       this.hydrated = false;
+      this.hydratedGeneration = null;
       this.generation = null;
       this.workspaceId = null;
       this.inFlight = 0;
@@ -372,6 +416,7 @@ export function createSandboxContainer(BaseClass) {
         this.generation = health.generation;
         this.workspaceId = extractWorkspaceId(health);
         this.hydrated = Boolean(health.hydrated);
+        this.hydratedGeneration = this.hydrated ? health.generation : null;
         return { kind: "admitted", row: adopted, health };
       }
       if (row.clear_pending) {
@@ -389,6 +434,7 @@ export function createSandboxContainer(BaseClass) {
           this.generation = null;
           this.workspaceId = null;
           this.hydrated = false;
+      this.hydratedGeneration = null;
           throw new LifecycleError(
             503,
             "workspace_lost_unexpectedly",
@@ -402,6 +448,7 @@ export function createSandboxContainer(BaseClass) {
           this.generation = null;
           this.workspaceId = null;
           this.hydrated = false;
+      this.hydratedGeneration = null;
           throw new LifecycleError(
             503,
             "workspace_health_check_failed",
@@ -412,6 +459,7 @@ export function createSandboxContainer(BaseClass) {
           this.generation = null;
           this.workspaceId = null;
           this.hydrated = false;
+      this.hydratedGeneration = null;
           throw new LifecycleError(
             503,
             "workspace_lost_unexpectedly",
@@ -421,6 +469,7 @@ export function createSandboxContainer(BaseClass) {
         this.generation = health.generation;
         this.workspaceId = extractWorkspaceId(health);
         this.hydrated = Boolean(health.hydrated);
+        this.hydratedGeneration = this.hydrated ? health.generation : null;
         return { kind: "admitted", row, health };
       }
       return { kind: "sleeping", row, health: null };
@@ -441,6 +490,7 @@ export function createSandboxContainer(BaseClass) {
       this.generation = null;
       this.workspaceId = null;
       this.hydrated = false;
+      this.hydratedGeneration = null;
       const cleared = { ...row, restore_pending: false };
       this.writeLifecycleRow(cleared);
       return cleared;
@@ -579,6 +629,7 @@ export function createSandboxContainer(BaseClass) {
       this.writeLifecycleRow({ ...baseRow, restore_pending: true });
       try {
         this.hydrated = false;
+      this.hydratedGeneration = null;
         this.generation = null;
         this.workspaceId = null;
         const health = await this.startAndWaitReady(container);
@@ -588,14 +639,19 @@ export function createSandboxContainer(BaseClass) {
         await restoreScopeBestEffort(bucket, port, persistKey(baseRow.session_id), "persist");
         if (baseRow.snapshot_kind === "present") {
           await streamWorkspaceImportFromR2(bucket, port, baseRow);
-          await downloadAndRestoreMetaSidecar(bucket, port, baseRow);
-          this.hydrated = true;
+          const metaRes = await downloadAndRestoreMetaSidecar(bucket, port, baseRow);
+          this.hydrated = metaRes.hydrated;
+          this.hydratedGeneration = this.hydrated ? health.generation : null;
+          this.workspaceId = null;
         } else if (baseRow.snapshot_kind === "empty") {
           await markSandboxRestoredEmpty(port);
-          await downloadAndRestoreMetaSidecar(bucket, port, baseRow);
-          this.hydrated = true;
+          const metaRes = await downloadAndRestoreMetaSidecar(bucket, port, baseRow);
+          this.hydrated = metaRes.hydrated;
+          this.hydratedGeneration = this.hydrated ? health.generation : null;
+          this.workspaceId = null;
         } else {
           this.hydrated = false;
+          this.hydratedGeneration = null;
         }
         const admittedRow = {
           ...baseRow,
@@ -621,6 +677,7 @@ export function createSandboxContainer(BaseClass) {
         this.generation = null;
         this.workspaceId = null;
         this.hydrated = false;
+        this.hydratedGeneration = null;
         if (destroyed) {
           this.writeLifecycleRow({ ...baseRow, restore_pending: false });
         }
@@ -692,6 +749,7 @@ export function createSandboxContainer(BaseClass) {
           );
         }
         this.hydrated = false;
+      this.hydratedGeneration = null;
         this.generation = null;
         this.workspaceId = null;
         try {
@@ -904,6 +962,7 @@ export function createSandboxContainer(BaseClass) {
         }
         frozenInSandbox = false;
         this.hydrated = false;
+      this.hydratedGeneration = null;
         this.generation = null;
         this.workspaceId = null;
         try {
@@ -1044,6 +1103,7 @@ export function createSandboxContainer(BaseClass) {
       });
       await this.clearPreUpgradeRetry();
       this.hydrated = false;
+      this.hydratedGeneration = null;
       this.generation = null;
       this.workspaceId = null;
       try {
@@ -1269,6 +1329,7 @@ export function createSandboxContainer(BaseClass) {
       const container = this.ctx.container;
       if (!container) {
         return Response.json({
+          deployment: "isolate_only",
           state: "isolate_only",
           instance_size: null,
           hydrated: false,
@@ -1334,9 +1395,11 @@ export function createSandboxContainer(BaseClass) {
       }
       const errTag = warningTags.length > 0 ? ` · ${warningTags.join(" · ")}` : "";
       return Response.json({
+        deployment: "container",
         state: effectiveAwake ? "awake" : "sleeping",
         instance_size: this.instanceSize(),
-        hydrated: effectiveAwake && liveHydrated,
+        hydrated: effectiveAwake && (liveHydrated || (liveGen !== null && this.hydratedGeneration === liveGen)),
+        hydrated_generation: effectiveAwake && liveGen !== null && this.hydratedGeneration === liveGen ? liveGen : null,
         generation: effectiveAwake ? liveGen : null,
         workspace_id: effectiveAwake ? liveWorkspaceId : null,
         r2_enabled: Boolean(this.r2Bucket()),
@@ -1425,17 +1488,7 @@ export function createSandboxContainer(BaseClass) {
       let ticker = null;
       let handedToStream = false;
       try {
-        const { container, row } = await this.ensureRunning();
-        if (
-          url.pathname === "/hydrate" &&
-          (row.snapshot_kind === "present" || row.snapshot_kind === "empty" || this.hydrated)
-        ) {
-          return errorJsonResponse(
-            409,
-            "already_restored",
-            "workspace already initialized from snapshot; apply deltas via /sync",
-          );
-        }
+        const { container } = await this.ensureRunning();
         const port = container.getTcpPort(SANDBOX_PORT);
         const targetUrl = `http://sandbox.internal${url.pathname}${url.search}`;
         const headers = new Headers(request.headers);
@@ -1450,11 +1503,51 @@ export function createSandboxContainer(BaseClass) {
         ticker = setInterval(() => {
           void this.renewTimeout(container);
         }, RENEW_INTERVAL_MS);
-        const response = await port.fetch(proxied);
-        if (url.pathname === "/hydrate" && response.ok) {
-          this.hydrated = true;
-        } else if (url.pathname === "/reset" && response.ok) {
+        let response = await port.fetch(proxied);
+        if (url.pathname === "/hydrate") {
+          const { text, truncated } = await readCappedText(response, MAX_HYDRATE_RESPONSE_BYTES);
+          if (response.ok) {
+            this.hydrated = true;
+            this.hydratedGeneration = this.generation;
+            if (!truncated) {
+              try {
+                const wsId = extractWorkspaceId(JSON.parse(text));
+                if (wsId) {
+                  this.workspaceId = wsId;
+                }
+              } catch (_) {}
+            }
+            if (truncated) {
+              response = Response.json(
+                {
+                  ok: true,
+                  truncated: true,
+                  generation: this.generation,
+                  workspace_id: this.workspaceId,
+                },
+                { status: response.status },
+              );
+            } else {
+              const contentType = response.headers.get("content-type");
+              response = new Response(text, {
+                status: response.status,
+                statusText: response.statusText,
+                headers: contentType ? { "content-type": contentType } : {},
+              });
+            }
+          } else {
+            const body = truncated ? `${text}\n...[truncated]` : text;
+            const contentType = response.headers.get("content-type");
+            response = new Response(body, {
+              status: response.status,
+              statusText: response.statusText,
+              headers: !truncated && contentType ? { "content-type": contentType } : { "content-type": "text/plain; charset=utf-8" },
+            });
+          }
+        }
+        if (url.pathname === "/reset" && response.ok) {
           this.hydrated = false;
+          this.hydratedGeneration = null;
           this.workspaceId = null;
         }
         if (url.pathname === "/exec/stream" && response.body) {

@@ -1,0 +1,502 @@
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use nacho_codemode::CodeModeNativePlugin;
+use nacho_contracts::compute::ComputeSessionReq;
+use nacho_contracts::exec::{
+    CodeModeRunReq, CodeModeRunRes, ExecBackendHint, ExecRequest, ExecResult, RepoHydration,
+};
+use nacho_contracts::services;
+use nacho_contracts::workspace::{
+    DeleteFileReq, ListFilesReq, ListFilesRes, ReadFileReq, ReadFileRes, SnapshotReq, SnapshotRes,
+    WriteFileReq,
+};
+use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use serde_json::{Value, json};
+
+use crate::compute_ops;
+use crate::shell::{self, ShellRunOutcome};
+
+const PLUGIN_ID: &str = "nacho.cf.sandbox";
+const VERSION: &str = "0.1.0";
+const DEFAULT_CONTAINER_TIMEOUT_MS: u64 = 180_000;
+const NEEDS_CONTAINER_CODE: &str = "needs_container";
+
+pub trait SandboxBackend: Send + Sync + 'static {
+    fn read_file<'a>(
+        &'a self,
+        session_id: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, KernelError>>;
+
+    fn write_file<'a>(
+        &'a self,
+        session_id: &'a str,
+        path: &'a str,
+        content: &'a str,
+    ) -> BoxFuture<'a, Result<(), KernelError>>;
+
+    fn delete_file<'a>(
+        &'a self,
+        session_id: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<(), KernelError>>;
+
+    fn list_files<'a>(
+        &'a self,
+        session_id: &'a str,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<String>, KernelError>>;
+
+    fn snapshot<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, String>, KernelError>>;
+
+    fn promote_checkout<'a>(
+        &'a self,
+        session_id: &'a str,
+        files: BTreeMap<String, String>,
+        hydration: Option<RepoHydration>,
+    ) -> BoxFuture<'a, Result<(), KernelError>>;
+
+    fn is_container_available<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, bool>;
+
+    fn exec_container<'a>(
+        &'a self,
+        req: &'a ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecResult, KernelError>>;
+
+    fn exec_isolate_js<'a>(
+        &'a self,
+        req: ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecResult, KernelError>>;
+
+    fn session_shell_ctx(&self, session_id: &str) -> (String, BTreeMap<String, String>);
+
+    fn save_session_shell_ctx(
+        &self,
+        session_id: &str,
+        requested_cwd: Option<&str>,
+        outcome: &ShellRunOutcome,
+    );
+}
+
+impl<B: SandboxBackend> SandboxBackend for Arc<B> {
+    fn read_file<'a>(
+        &'a self,
+        session_id: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, KernelError>> {
+        (**self).read_file(session_id, path)
+    }
+
+    fn write_file<'a>(
+        &'a self,
+        session_id: &'a str,
+        path: &'a str,
+        content: &'a str,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        (**self).write_file(session_id, path, content)
+    }
+
+    fn delete_file<'a>(
+        &'a self,
+        session_id: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        (**self).delete_file(session_id, path)
+    }
+
+    fn list_files<'a>(
+        &'a self,
+        session_id: &'a str,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<String>, KernelError>> {
+        (**self).list_files(session_id, prefix)
+    }
+
+    fn snapshot<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, String>, KernelError>> {
+        (**self).snapshot(session_id)
+    }
+
+    fn promote_checkout<'a>(
+        &'a self,
+        session_id: &'a str,
+        files: BTreeMap<String, String>,
+        hydration: Option<RepoHydration>,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        (**self).promote_checkout(session_id, files, hydration)
+    }
+
+    fn is_container_available<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, bool> {
+        (**self).is_container_available(session_id)
+    }
+
+    fn exec_container<'a>(
+        &'a self,
+        req: &'a ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecResult, KernelError>> {
+        (**self).exec_container(req)
+    }
+
+    fn exec_isolate_js<'a>(
+        &'a self,
+        req: ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecResult, KernelError>> {
+        (**self).exec_isolate_js(req)
+    }
+
+    fn session_shell_ctx(&self, session_id: &str) -> (String, BTreeMap<String, String>) {
+        (**self).session_shell_ctx(session_id)
+    }
+
+    fn save_session_shell_ctx(
+        &self,
+        session_id: &str,
+        requested_cwd: Option<&str>,
+        outcome: &ShellRunOutcome,
+    ) {
+        (**self).save_session_shell_ctx(session_id, requested_cwd, outcome);
+    }
+}
+
+pub struct CfSandboxPlugin<B: SandboxBackend> {
+    inner: CodeModeNativePlugin,
+    backend: B,
+    ctx: Mutex<Option<Context>>,
+}
+
+impl<B: SandboxBackend> CfSandboxPlugin<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            inner: CodeModeNativePlugin::new(),
+            backend,
+            ctx: Mutex::new(None),
+        }
+    }
+
+    fn context(&self) -> Result<Context, KernelError> {
+        self.ctx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| KernelError::plugin("not_mounted", "cf sandbox is not mounted"))
+    }
+
+    async fn promote(&self, ctx: &Context, session_id: &str) -> Result<(), KernelError> {
+        if compute_ops::is_session_promoted(ctx, session_id).await? {
+            return Ok(());
+        }
+        let snap_req = Payload::json(&SnapshotReq {
+            session_id: session_id.to_owned(),
+        })?;
+        let snap: SnapshotRes = self
+            .inner
+            .invoke_service(services::WORKSPACE, "snapshot", snap_req)
+            .await?
+            .parse_json()?;
+        let hyd_req = Payload::json(&SnapshotReq {
+            session_id: session_id.to_owned(),
+        })?;
+        let hydration: Option<RepoHydration> = self
+            .inner
+            .invoke_service(services::WORKSPACE, "get_hydration", hyd_req)
+            .await?
+            .parse_json()?;
+        self.backend
+            .promote_checkout(session_id, snap.files, hydration)
+            .await?;
+        compute_ops::mark_session_promoted(ctx, session_id).await
+    }
+}
+
+fn is_shell(language: &str) -> bool {
+    matches!(
+        language.trim().to_ascii_lowercase().as_str(),
+        "shell" | "sh" | "bash" | "zsh"
+    )
+}
+
+fn error_exec_result(stderr: String, backend: &str) -> ExecResult {
+    ExecResult {
+        stdout: String::new(),
+        stderr,
+        exit_code: 1,
+        file_changes: BTreeMap::new(),
+        deleted_files: Vec::new(),
+        backend_used: backend.to_owned(),
+    }
+}
+
+fn missing_cmd_result(missing: &str) -> ExecResult {
+    ExecResult {
+        stdout: String::new(),
+        stderr: format!(
+            "cf-shell: {missing}: requires full Linux container (not yet attached to this Worker). Available in zero-container isolate: ls, cd, pwd, find, cat, head, tail, wc, grep, sed, awk, jq, sort, uniq, cut, tr, diff, xargs, test, printf, basename, dirname, realpath, stat, touch, rm, cp, mv, mkdir, echo, tee, seq, export, env, curl; or use code_exec with JavaScript."
+        ),
+        exit_code: 127,
+        file_changes: BTreeMap::new(),
+        deleted_files: Vec::new(),
+        backend_used: "cf-shell".to_owned(),
+    }
+}
+
+fn extract_session_id(input: &Payload) -> Option<String> {
+    let val: Value = input.parse_json().ok()?;
+    val.get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+}
+
+async fn dispatch_promoted_workspace<B: SandboxBackend>(
+    plugin: &CfSandboxPlugin<B>,
+    method: &str,
+    input: Payload,
+) -> Result<Payload, KernelError> {
+    match method {
+        "read_file" => {
+            let req: ReadFileReq = input.parse_json()?;
+            let content = plugin.backend.read_file(&req.session_id, &req.path).await?;
+            Payload::json(&ReadFileRes { content })
+        }
+        "write_file" => {
+            let req: WriteFileReq = input.parse_json()?;
+            plugin
+                .backend
+                .write_file(&req.session_id, &req.path, &req.content)
+                .await?;
+            Payload::json(&Value::Null)
+        }
+        "delete_file" => {
+            let req: DeleteFileReq = input.parse_json()?;
+            plugin
+                .backend
+                .delete_file(&req.session_id, &req.path)
+                .await?;
+            Payload::json(&Value::Null)
+        }
+        "list_files" => {
+            let req: ListFilesReq = input.parse_json()?;
+            let files = plugin
+                .backend
+                .list_files(&req.session_id, &req.prefix)
+                .await?;
+            Payload::json(&ListFilesRes { files })
+        }
+        "snapshot" => {
+            let req: SnapshotReq = input.parse_json()?;
+            let files = plugin.backend.snapshot(&req.session_id).await?;
+            Payload::json(&SnapshotRes { files })
+        }
+        "file_sizes" => {
+            let req: SnapshotReq = input.parse_json()?;
+            let files = plugin.backend.snapshot(&req.session_id).await?;
+            let sizes: BTreeMap<String, usize> =
+                files.into_iter().map(|(k, v)| (k, v.len())).collect();
+            Payload::json(&json!({ "files": sizes }))
+        }
+        "set_hydration" | "get_hydration" => {
+            plugin
+                .inner
+                .invoke_service(services::WORKSPACE, method, input)
+                .await
+        }
+        other => Err(KernelError::plugin("unknown_method", other)),
+    }
+}
+
+async fn run_promoted_codemode<B: SandboxBackend>(
+    plugin: &CfSandboxPlugin<B>,
+    req: CodeModeRunReq,
+) -> Result<Payload, KernelError> {
+    if compute_ops::is_javascript_language(&req.language) {
+        return Err(compute_ops::js_unavailable_after_promotion_err());
+    }
+    let exec_req = ExecRequest {
+        session_id: req.session_id,
+        code: req.code,
+        language: req.language,
+        workspace_files: BTreeMap::new(),
+        backend: ExecBackendHint::Container,
+        timeout_ms: req.timeout_ms.unwrap_or(DEFAULT_CONTAINER_TIMEOUT_MS),
+        cwd: req.cwd,
+        hydration: None,
+    };
+    let result = plugin.backend.exec_container(&exec_req).await?;
+    Payload::json(&CodeModeRunRes {
+        stdout: result.stdout,
+        stderr: result.stderr,
+        exit_code: result.exit_code,
+        files_modified: result.file_changes.into_keys().collect(),
+        files_deleted: result.deleted_files,
+        backend_used: result.backend_used,
+    })
+}
+
+fn is_needs_container_err(err: &KernelError) -> bool {
+    match err {
+        KernelError::Plugin { code, message } => {
+            code == NEEDS_CONTAINER_CODE
+                || (code == "kernel" && message.contains("[needs_container]"))
+        }
+        _ => false,
+    }
+}
+
+async fn dispatch_codemode_run<B: SandboxBackend>(
+    plugin: &CfSandboxPlugin<B>,
+    ctx: &Context,
+    input: Payload,
+) -> Result<Payload, KernelError> {
+    let req: CodeModeRunReq = input.parse_json()?;
+    if compute_ops::is_session_promoted(ctx, &req.session_id).await? {
+        return run_promoted_codemode(plugin, req).await;
+    }
+    if req.backend == ExecBackendHint::Container {
+        plugin.promote(ctx, &req.session_id).await?;
+        return run_promoted_codemode(plugin, req).await;
+    }
+    match plugin
+        .inner
+        .invoke_service(services::CODEMODE, "run", Payload::json(&req)?)
+        .await
+    {
+        Ok(out) => Ok(out),
+        Err(err) if is_needs_container_err(&err) => {
+            plugin.promote(ctx, &req.session_id).await?;
+            run_promoted_codemode(plugin, req).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn run_isolate_shell<B: SandboxBackend>(
+    plugin: &CfSandboxPlugin<B>,
+    req: ExecRequest,
+) -> Result<ExecResult, KernelError> {
+    if req.backend == ExecBackendHint::Auto
+        && let Some(missing) = shell::command_needs_container(&req.code)
+    {
+        if plugin.backend.is_container_available(&req.session_id).await {
+            return Err(KernelError::plugin(NEEDS_CONTAINER_CODE, missing));
+        }
+        return Ok(missing_cmd_result(&missing));
+    }
+    let (session_cwd, env_vars) = plugin.backend.session_shell_ctx(&req.session_id);
+    let cwd = match compute_ops::resolve_isolate_cwd(
+        &session_cwd,
+        req.cwd.as_deref(),
+        &req.workspace_files,
+    ) {
+        Ok(cwd) => cwd,
+        Err(err) => return Ok(error_exec_result(err, "cf-shell")),
+    };
+    let abort_on_missing = req.backend == ExecBackendHint::Auto;
+    let outcome = shell::run_stateful(&req, cwd, env_vars, abort_on_missing).await;
+    if let Some(missing) = outcome.missing_command.as_deref()
+        && req.backend == ExecBackendHint::Auto
+        && plugin.backend.is_container_available(&req.session_id).await
+    {
+        return Err(KernelError::plugin(NEEDS_CONTAINER_CODE, missing));
+    }
+    plugin
+        .backend
+        .save_session_shell_ctx(&req.session_id, req.cwd.as_deref(), &outcome);
+    Ok(outcome.result)
+}
+
+async fn dispatch_exec<B: SandboxBackend>(
+    plugin: &CfSandboxPlugin<B>,
+    ctx: &Context,
+    method: &str,
+    input: Payload,
+) -> Result<Payload, KernelError> {
+    if method != "exec" {
+        return Err(KernelError::plugin("unknown_method", method));
+    }
+    let req: ExecRequest = input.parse_json()?;
+    let promoted = compute_ops::is_session_promoted(ctx, &req.session_id).await?;
+    if promoted && compute_ops::is_javascript_language(&req.language) {
+        return Err(compute_ops::js_unavailable_after_promotion_err());
+    }
+    let result = if promoted || req.backend == ExecBackendHint::Container {
+        if !promoted {
+            plugin.promote(ctx, &req.session_id).await?;
+        }
+        plugin.backend.exec_container(&req).await?
+    } else if is_shell(&req.language) {
+        run_isolate_shell(plugin, req).await?
+    } else if compute_ops::is_javascript_language(&req.language) {
+        plugin.backend.exec_isolate_js(req).await?
+    } else {
+        let lang = req.language;
+        error_exec_result(
+            format!(
+                "Cloudflare sandbox runs JavaScript (language: \"js\") via code_exec or POSIX shell commands via run_command. Unsupported language: {lang}"
+            ),
+            "cf-isolate",
+        )
+    };
+    Payload::json(&result)
+}
+
+impl<B: SandboxBackend> PluginInstance for CfSandboxPlugin<B> {
+    fn describe(&self) -> Manifest {
+        Manifest {
+            id: PLUGIN_ID.to_owned(),
+            version: VERSION.to_owned(),
+            provides: vec![
+                services::WORKSPACE.to_owned(),
+                services::CODEMODE.to_owned(),
+                services::EXEC.to_owned(),
+            ],
+            requires: vec![services::STORAGE.to_owned()],
+        }
+    }
+
+    fn mount<'a>(
+        &'a self,
+        ctx: Context,
+        config: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            ctx.provide_service(services::EXEC)?;
+            *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx.clone());
+            self.inner.mount(ctx, config).await
+        })
+    }
+
+    fn invoke_service<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        Box::pin(async move {
+            let ctx = self.context()?;
+            if service == services::EXEC {
+                return dispatch_exec(self, &ctx, method, input).await;
+            }
+            if service == services::WORKSPACE && method == "promote" {
+                let req: ComputeSessionReq = input.parse_json()?;
+                self.promote(&ctx, &req.session_id).await?;
+                return Payload::json(&Value::Null);
+            }
+            if service == services::CODEMODE && method == "run" {
+                return dispatch_codemode_run(self, &ctx, input).await;
+            }
+            if service == services::WORKSPACE
+                && let Some(session_id) = extract_session_id(&input)
+                && compute_ops::is_session_promoted(&ctx, &session_id).await?
+            {
+                return dispatch_promoted_workspace(self, method, input).await;
+            }
+            self.inner.invoke_service(service, method, input).await
+        })
+    }
+}

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import {
+  MAX_HYDRATE_RESPONSE_BYTES,
   MAX_INACTIVITY_TIMEOUT_MS,
   MAX_SLEEP_RETRIES,
   PLATFORM_GRACE_MS,
@@ -190,11 +191,54 @@ function createFakeContainer() {
             });
           }
           if (url.pathname === "/hydrate") {
+            if (state.failHydrate) {
+              return Response.json(
+                { ok: false, hydrated: false, workspace_id: null, warning: "git clone failed" },
+                { status: 422 },
+              );
+            }
+            if (state.hydrated && state.workspaceId) {
+              return Response.json({
+                ok: true,
+                hydrated: true,
+                files_written: 0,
+                files_deleted: 0,
+                generation: state.generation,
+                workspace_id: state.workspaceId,
+              });
+            }
             state.hydrateCount += 1;
             wsSeq += 1;
             state.hydrated = true;
             state.workspaceId = `ws-${wsSeq}`;
-            return Response.json({ ok: true, hydrated: true, workspace_id: state.workspaceId });
+            const body = await req.json().catch(() => ({}));
+            if (body && body.files) {
+              state.hydratedFiles = { ...body.files };
+            }
+            return Response.json({
+              ok: true,
+              hydrated: true,
+              files_written: body && body.files ? Object.keys(body.files).length : 0,
+              files_deleted: 0,
+              generation: state.generation,
+              workspace_id: state.workspaceId,
+            });
+          }
+          if (url.pathname === "/files/read") {
+            const body = await req.json();
+            const content = state.hydratedFiles ? state.hydratedFiles[body.path] : undefined;
+            if (content === undefined) {
+              return Response.json({ ok: false, code: "not_found" }, { status: 404 });
+            }
+            return Response.json({
+              ok: true,
+              content,
+              total_lines: content.split("\n").length,
+            });
+          }
+          if (url.pathname === "/files/list") {
+            const files = state.hydratedFiles ? Object.keys(state.hydratedFiles).sort() : [];
+            return Response.json({ ok: true, files });
           }
           if (url.pathname === "/files/export") {
             if (state.onFileExport) {
@@ -258,7 +302,10 @@ function createFakeContainer() {
               if (state.metaExportOverride) {
                 return state.metaExportOverride();
               }
-              const raw = JSON.stringify(state.workspaceMeta);
+              const raw = JSON.stringify({
+                ...state.workspaceMeta,
+                hydrated: state.hydrated,
+              });
               const bytes = new TextEncoder().encode(raw);
               return new Response(bytes, {
                 status: 200,
@@ -272,7 +319,17 @@ function createFakeContainer() {
             state.metaImportCount += 1;
             state.workspaceMeta = JSON.parse(await req.text());
             state.hydrated = Boolean(state.workspaceMeta.hydrated);
-            return Response.json({ ok: true, hydrated: state.hydrated });
+            if (!state.hydrated) {
+              state.workspaceId = null;
+            } else if (!state.workspaceId) {
+              wsSeq += 1;
+              state.workspaceId = `ws-${wsSeq}`;
+            }
+            return Response.json({
+              ok: true,
+              hydrated: state.hydrated,
+              workspace_id: state.workspaceId,
+            });
           }
           if (url.pathname === "/storage/export") {
             const scope = url.searchParams.get("scope");
@@ -312,17 +369,26 @@ function createFakeContainer() {
             }
             if (url.searchParams.get("empty") === "1") {
               state.emptyImportCount += 1;
+              wsSeq += 1;
               state.hydrated = true;
+              state.workspaceId = `ws-${wsSeq}`;
               state.workspaceEmpty = true;
               state.workspacePayload = new Uint8Array(0);
-              return Response.json({ ok: true, hydrated: true });
+              return Response.json({ ok: true, hydrated: true, workspace_id: state.workspaceId });
             }
             state.importCount += 1;
             const bytes = await readAllBytes(req.body);
+            wsSeq += 1;
             state.workspacePayload = bytes;
             state.workspaceEmpty = false;
             state.hydrated = true;
-            return Response.json({ ok: true, bytes: bytes.byteLength, hydrated: true });
+            state.workspaceId = `ws-${wsSeq}`;
+            return Response.json({
+              ok: true,
+              bytes: bytes.byteLength,
+              hydrated: true,
+              workspace_id: state.workspaceId,
+            });
           }
           if (url.pathname === "/exec") {
             if (state.onExec) await state.onExec();
@@ -462,9 +528,16 @@ test("manual and alarm sleep, authoritative /hydrate guard, coalesced wakes, and
   assert.equal(h.container.state.lastExpectedGeneration, firstGen);
   assert.equal(h.container.running, false);
 
-  const staleHydrate = await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
-  assert.equal(staleHydrate.status, 409);
-  assert.equal((await staleHydrate.json()).code, "already_restored");
+  const staleHydrate = await h.doInstance.fetch(
+    makeReq("/hydrate", { method: "POST", body: { files: { "stale.txt": "nope" } } }),
+  );
+  assert.equal(staleHydrate.status, 200);
+  const staleBody = await staleHydrate.json();
+  assert.equal(staleBody.ok, true);
+  assert.equal(staleBody.hydrated, true);
+  assert.equal(staleBody.files_written, 0);
+  assert.equal(staleBody.generation, h.container.state.generation);
+  assert.equal(staleBody.workspace_id, h.container.state.workspaceId);
   assert.equal(h.container.state.hydrateCount, 1);
 
   const syncResp = await h.doInstance.fetch(
@@ -1335,4 +1408,255 @@ test("destroy failure after readiness timeout is reported and not swallowed", as
   assert.ok(h.container.state.destroyCount >= 1);
   const row = h.sqlStorage.exec("SELECT restore_pending FROM workspace_lifecycle WHERE id = 1").toArray()[0];
   assert.equal(row.restore_pending, 1);
+});
+
+test("GET /health wakes and admits new or sleeping containers while /__sandbox/status stays read-only", async () => {
+  const h = createHarness();
+
+  const initialStatus = await h.doInstance.fetch(makeReq("/__sandbox/status"));
+  assert.equal(initialStatus.status, 200);
+  const initialBody = await initialStatus.json();
+  assert.equal(initialBody.deployment, "container");
+  assert.equal(initialBody.state, "sleeping");
+  assert.equal(initialBody.generation, null);
+  assert.equal(h.container.state.startCount, 0);
+
+  const firstWake = await h.doInstance.fetch(makeReq("/health"));
+  assert.equal(firstWake.status, 200);
+  const firstHealth = await firstWake.json();
+  assert.equal(firstHealth.ok, true);
+  assert.equal(firstHealth.generation, "boot-gen-1");
+  assert.equal(h.container.state.startCount, 1);
+  assert.equal(h.container.running, true);
+
+  const sleepResp = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(sleepResp.status, 200);
+  assert.equal(h.container.running, false);
+
+  const sleepingStatus = await h.doInstance.fetch(makeReq("/__sandbox/status"));
+  assert.equal(sleepingStatus.status, 200);
+  const sleepingBody = await sleepingStatus.json();
+  assert.equal(sleepingBody.state, "sleeping");
+  assert.equal(sleepingBody.generation, null);
+  assert.equal(h.container.state.startCount, 1);
+
+  const secondWake = await h.doInstance.fetch(makeReq("/health"));
+  assert.equal(secondWake.status, 200);
+  const secondHealth = await secondWake.json();
+  assert.equal(secondHealth.ok, true);
+  assert.equal(secondHealth.generation, "boot-gen-2");
+  assert.equal(h.container.state.startCount, 2);
+  assert.equal(h.container.running, true);
+});
+
+test("hydrated_generation tracks single hydration per generation and R2 restore prevents VFS overwrite", async () => {
+  const h = createHarness();
+
+  const coldStatus = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+  assert.equal(coldStatus.hydrated, false);
+  assert.equal(coldStatus.hydrated_generation, null);
+  assert.equal(coldStatus.snapshot_kind, "absent");
+
+  const hydrateResp = await h.doInstance.fetch(
+    makeReq("/hydrate", { method: "POST", body: { files: { "prep.txt": "from-vfs" } } }),
+  );
+  assert.equal(hydrateResp.status, 200);
+  const firstReceipt = await hydrateResp.json();
+  assert.equal(firstReceipt.generation, "boot-gen-1");
+  assert.ok(firstReceipt.workspace_id);
+  const afterHydrate = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+  assert.equal(afterHydrate.hydrated, true);
+  assert.equal(afterHydrate.hydrated_generation, "boot-gen-1");
+  assert.equal(afterHydrate.generation, "boot-gen-1");
+
+  const secondHydrate = await h.doInstance.fetch(
+    makeReq("/hydrate", { method: "POST", body: { files: { "prep.txt": "stale-vfs" } } }),
+  );
+  assert.equal(secondHydrate.status, 200);
+  const secondReceipt = await secondHydrate.json();
+  assert.equal(secondReceipt.hydrated, true);
+  assert.equal(secondReceipt.files_written, 0);
+  assert.equal(secondReceipt.generation, firstReceipt.generation);
+  assert.equal(secondReceipt.workspace_id, firstReceipt.workspace_id);
+  assert.equal(h.container.state.hydrateCount, 1);
+  assert.deepEqual(h.container.state.hydratedFiles, { "prep.txt": "from-vfs" });
+
+  const sleepResp = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(sleepResp.status, 200);
+
+  const restoredWake = await h.doInstance.fetch(makeReq("/health"));
+  assert.equal(restoredWake.status, 200);
+  const restoredHealth = await restoredWake.json();
+  const restoredStatus = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+  assert.equal(restoredStatus.hydrated, true);
+  assert.equal(restoredStatus.hydrated_generation, "boot-gen-2");
+  assert.equal(restoredStatus.generation, "boot-gen-2");
+  assert.ok(restoredStatus.snapshot_kind === "present" || restoredStatus.snapshot_kind === "empty");
+
+  const hydrateAfterRestore = await h.doInstance.fetch(
+    makeReq("/hydrate", { method: "POST", body: { files: { "prep.txt": "post-restore-stale" } } }),
+  );
+  assert.equal(hydrateAfterRestore.status, 200);
+  const postRestoreReceipt = await hydrateAfterRestore.json();
+  assert.equal(postRestoreReceipt.hydrated, true);
+  assert.equal(postRestoreReceipt.files_written, 0);
+  assert.equal(postRestoreReceipt.generation, restoredHealth.generation);
+  assert.equal(postRestoreReceipt.workspace_id, restoredHealth.workspace_id);
+  assert.equal(h.container.state.hydrateCount, 1);
+  assert.deepEqual(h.container.state.hydratedFiles, { "prep.txt": "from-vfs" });
+});
+
+test("container /hydrate response reader enforces 64 KiB cap and truncates oversized error stderr", async () => {
+  assert.equal(MAX_HYDRATE_RESPONSE_BYTES, 64 * 1024);
+  const h = createHarness();
+  let chunksPulled = 0;
+  let cancelled = false;
+  const origGetTcpPort = h.container.getTcpPort.bind(h.container);
+  h.container.getTcpPort = () => {
+    const port = origGetTcpPort();
+    return {
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/hydrate") {
+          const chunk = new TextEncoder().encode("E".repeat(16 * 1024));
+          const stream = new ReadableStream({
+            pull(controller) {
+              chunksPulled += 1;
+              if (chunksPulled > 20) {
+                controller.close();
+                return;
+              }
+              controller.enqueue(chunk);
+            },
+            cancel() {
+              cancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 500,
+            headers: { "content-type": "text/plain" },
+          });
+        }
+        return port.fetch(req);
+      },
+    };
+  };
+
+  const errResp = await h.doInstance.fetch(
+    makeReq("/hydrate", { method: "POST", body: { files: { "prep.txt": "v1" } } }),
+  );
+  assert.equal(errResp.status, 500);
+  const errBody = await errResp.text();
+  assert.ok(errBody.endsWith("\n...[truncated]"));
+  assert.ok(Buffer.byteLength(errBody, "utf8") <= MAX_HYDRATE_RESPONSE_BYTES + 32);
+  assert.equal(cancelled, true);
+  assert.ok(chunksPulled <= 6, `expected early stream cancel, got ${chunksPulled} chunks`);
+
+  let okCancelled = false;
+  let okChunks = 0;
+  h.container.getTcpPort = () => {
+    const port = origGetTcpPort();
+    return {
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/hydrate") {
+          const chunk = new TextEncoder().encode("W".repeat(16 * 1024));
+          const stream = new ReadableStream({
+            pull(controller) {
+              okChunks += 1;
+              if (okChunks > 20) {
+                controller.close();
+                return;
+              }
+              controller.enqueue(chunk);
+            },
+            cancel() {
+              okCancelled = true;
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return port.fetch(req);
+      },
+    };
+  };
+
+  const okResp = await h.doInstance.fetch(
+    makeReq("/hydrate", { method: "POST", body: { files: { "prep.txt": "v1" } } }),
+  );
+  assert.equal(okResp.status, 200);
+  const okBody = await okResp.json();
+  assert.equal(okBody.ok, true);
+  assert.equal(okBody.truncated, true);
+  assert.equal(okCancelled, true);
+  assert.ok(okChunks <= 6);
+});
+
+test("failed first hydrate followed by sleep and restore stays unhydrated and retryable", async () => {
+  const h = createHarness();
+  h.container.state.workspaceEmpty = true;
+  h.container.state.failHydrate = true;
+
+  const failedResp = await h.doInstance.fetch(
+    makeReq("/hydrate", { method: "POST", body: { remote_url: "https://invalid.example/repo.git" } }),
+  );
+  assert.equal(failedResp.status, 422);
+  const statusAfterFail = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+  assert.equal(statusAfterFail.hydrated, false);
+  assert.equal(statusAfterFail.workspace_id, null);
+
+  const sleepResp = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(sleepResp.status, 200);
+  assert.equal(h.container.running, false);
+
+  const wakeResp = await h.doInstance.fetch(makeReq("/health"));
+  assert.equal(wakeResp.status, 200);
+  const wakeHealth = await wakeResp.json();
+  assert.equal(wakeHealth.hydrated, false);
+  assert.equal(wakeHealth.workspace_id, null);
+
+  const statusAfterRestore = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+  assert.equal(statusAfterRestore.state, "awake");
+  assert.equal(statusAfterRestore.hydrated, false);
+  assert.equal(statusAfterRestore.hydrated_generation, null);
+  assert.equal(statusAfterRestore.workspace_id, null);
+
+  h.container.state.failHydrate = false;
+  const retryResp = await h.doInstance.fetch(
+    makeReq("/hydrate", { method: "POST", body: { files: { "recovered.txt": "ok" } } }),
+  );
+  assert.equal(retryResp.status, 200);
+  const retryBody = await retryResp.json();
+  assert.equal(retryBody.ok, true);
+  assert.equal(retryBody.hydrated, true);
+  assert.equal(retryBody.generation, wakeHealth.generation);
+  assert.ok(retryBody.workspace_id);
+  assert.deepEqual(h.container.state.hydratedFiles, { "recovered.txt": "ok" });
+});
+
+test("promoted session file tools wake sleeping container and read restored files", async () => {
+  const h = createHarness();
+  const hydResp = await h.doInstance.fetch(
+    makeReq("/hydrate", { method: "POST", body: { files: { "restored.txt": "after-sleep" } } }),
+  );
+  assert.equal(hydResp.status, 200);
+  const sleepResp = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(sleepResp.status, 200);
+  assert.equal(h.container.running, false);
+
+  const readResp = await h.doInstance.fetch(
+    makeReq("/files/read", { method: "POST", body: { path: "restored.txt" } }),
+  );
+  assert.equal(readResp.status, 200);
+  assert.equal(h.container.running, true);
+  assert.equal((await readResp.json()).content, "after-sleep");
+
+  const listResp = await h.doInstance.fetch(
+    makeReq("/files/list", { method: "POST", body: {} }),
+  );
+  assert.equal(listResp.status, 200);
+  assert.deepEqual((await listResp.json()).files, ["restored.txt"]);
 });

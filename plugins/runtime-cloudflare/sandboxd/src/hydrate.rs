@@ -43,10 +43,29 @@ pub struct HydrateRes {
     pub hydrated: bool,
     pub files_written: usize,
     pub files_deleted: usize,
+    pub generation: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+}
+
+fn already_hydrated_response(
+    generation: String,
+    workspace_id: String,
+) -> (StatusCode, Json<HydrateRes>) {
+    (
+        StatusCode::OK,
+        Json(HydrateRes {
+            ok: true,
+            hydrated: true,
+            files_written: 0,
+            files_deleted: 0,
+            generation,
+            workspace_id: Some(workspace_id),
+            warning: None,
+        }),
+    )
 }
 
 fn has_git_source(req: &HydrateReq) -> bool {
@@ -67,6 +86,12 @@ pub async fn hydrate(
         return Err((StatusCode::CONFLICT, "container_busy".to_owned()));
     };
     let _ws_guard = state.workspace_lock.write().await;
+    if let Some(workspace_id) = state.initialized_workspace_id().await {
+        return Ok(already_hydrated_response(
+            state.generation.clone(),
+            workspace_id,
+        ));
+    }
     state.invalidate_workspace_id().await;
     fs::create_dir_all(&state.workspace_dir).map_err(internal_err)?;
     let requested_source = has_git_source(&req);
@@ -87,6 +112,7 @@ pub async fn hydrate(
                 hydrated: false,
                 files_written: written,
                 files_deleted: deleted,
+                generation: state.generation.clone(),
                 workspace_id: None,
                 warning,
             }),
@@ -103,6 +129,7 @@ pub async fn hydrate(
             hydrated: true,
             files_written: written,
             files_deleted: deleted,
+            generation: state.generation.clone(),
             workspace_id: Some(workspace_id),
             warning,
         }),
@@ -160,6 +187,9 @@ pub async fn sync(
         return Err((StatusCode::CONFLICT, "container_busy".to_owned()));
     };
     let _ws_guard = state.workspace_lock.write().await;
+    if !state.is_hydrated().await {
+        return Err((StatusCode::CONFLICT, "checkout_uninitialized".to_owned()));
+    }
     fs::create_dir_all(&state.workspace_dir).map_err(internal_err)?;
     let (written, deleted) = apply_overlay(&state.workspace_dir, &req.files, &req.deleted_files)
         .map_err(internal_err)?;
@@ -171,6 +201,7 @@ pub async fn sync(
         hydrated: state.is_hydrated().await,
         files_written: written,
         files_deleted: deleted,
+        generation: state.generation.clone(),
         workspace_id: state.workspace_id().await,
         warning: None,
     }))
@@ -188,6 +219,7 @@ pub async fn reset(State(state): State<AppState>) -> Result<Json<HydrateRes>, (S
         hydrated: false,
         files_written: 0,
         files_deleted: 0,
+        generation: state.generation.clone(),
         workspace_id: None,
         warning: None,
     }))

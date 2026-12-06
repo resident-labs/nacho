@@ -149,6 +149,7 @@ impl MockRemoteCompute {
                     service: "service.compute.remote-mock".to_owned(),
                     tier: ComputeTier::Container,
                     generation: Some("remote-gen-1".to_owned()),
+                    workspace_id: None,
                     capabilities: remote_compute_caps(),
                     detail: None,
                 })

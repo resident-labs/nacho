@@ -66,18 +66,25 @@ async fn set_hydration<H: Host>(host: &H, input: Value) -> Result<Value, HostErr
 
 async fn get_hydration<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: GetHydrationReq = decode(input)?;
-    let hydration = load_hydration(host, &request.session_id).await;
+    let hydration = load_hydration(host, &request.session_id).await?;
     encode(&hydration)
 }
 
-async fn load_hydration<H: Host>(host: &H, session_id: &str) -> Option<RepoHydration> {
+async fn load_hydration<H: Host>(
+    host: &H,
+    session_id: &str,
+) -> Result<Option<RepoHydration>, HostError> {
     let req = KvGetReq {
         namespace: HYDRATION_NAMESPACE.to_owned(),
         key: session_id.to_owned(),
     };
-    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await.ok()?;
-    let value = res.value?;
-    serde_json::from_value(value).ok()
+    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
+    let Some(value) = res.value else {
+        return Ok(None);
+    };
+    serde_json::from_value(value)
+        .map(Some)
+        .map_err(|err| HostError::new("invalid_hydration", err.to_string()))
 }
 
 fn effective_timeout_ms(backend: ExecBackendHint, requested: Option<u64>) -> u64 {
@@ -148,7 +155,7 @@ fn tool_def() -> Result<Value, HostError> {
 async fn run<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
     let request: CodeModeRunReq = decode(input)?;
     let workspace_files = vfs::snapshot(host, &request.session_id).await?;
-    let hydration = load_hydration(host, &request.session_id).await;
+    let hydration = load_hydration(host, &request.session_id).await?;
     let timeout_ms = effective_timeout_ms(request.backend, request.timeout_ms);
     let exec_request = ExecRequest {
         session_id: request.session_id.clone(),

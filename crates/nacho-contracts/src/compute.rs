@@ -115,6 +115,8 @@ pub struct ComputeEnsureRes {
     pub tier: ComputeTier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<ComputeCapability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

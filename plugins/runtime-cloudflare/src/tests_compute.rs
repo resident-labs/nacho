@@ -35,6 +35,13 @@ fn active_pin(session_id: &str, provider_id: &str) -> Value {
 #[test]
 fn mount_registers_and_sign_out_unregisters_cf_compute_provider() {
     let host = with_config();
+    host.store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            ("runtime_cf".to_owned(), "deployment".to_owned()),
+            json!({ "worker_url": worker_url(), "container_supported": true }),
+        );
     block_on(api::mount(&host)).expect("mount");
     let regs: Vec<RegisterComputeProviderReq> = host
         .compute_registered
@@ -50,7 +57,7 @@ fn mount_registers_and_sign_out_unregisters_cf_compute_provider() {
     assert_eq!(regs[0].provider.tier, ComputeTier::Container);
     assert_eq!(regs[0].provider.priority, 60);
     assert!(
-        !regs[0]
+        regs[0]
             .provider
             .capabilities
             .contains(&ComputeCapability::ExecStream)
@@ -58,6 +65,10 @@ fn mount_registers_and_sign_out_unregisters_cf_compute_provider() {
 
     let res = ui_action(&host, "sign_out");
     assert!(res.ok);
+    let store = host.store.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!store.contains_key(&("runtime_cf".to_owned(), "config".to_owned())));
+    assert!(!store.contains_key(&("runtime_cf".to_owned(), "deployment".to_owned())));
+    drop(store);
     let unregs = host
         .compute_unregistered
         .lock()
@@ -655,5 +666,175 @@ fn unpin_compute_validates_session_id_path_segment_before_http() {
     assert_eq!(
         reqs[0]["url"].as_str(),
         Some(format!("{}/compute/sessions/{valid_id}/unpin_session", worker_url()).as_str())
+    );
+}
+
+#[test]
+fn mount_defaults_unknown_or_isolate_config_to_isolate_without_probing() {
+    for deployment_entry in [
+        None,
+        Some(json!({ "worker_url": worker_url(), "container_supported": false })),
+        Some(json!({ "worker_url": "https://other.workers.dev", "container_supported": true })),
+    ] {
+        let host = with_config();
+        if let Some(val) = deployment_entry {
+            host.store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(("runtime_cf".to_owned(), "deployment".to_owned()), val);
+        }
+        block_on(api::mount(&host)).expect("mount");
+        assert!(host.http_requests().is_empty());
+        let regs: Vec<RegisterComputeProviderReq> = host
+            .compute_registered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .map(|val| decode(val).expect("register req"))
+            .collect();
+        assert_eq!(regs.len(), 1);
+        assert_eq!(regs[0].provider.tier, ComputeTier::Isolate);
+        assert!(
+            !regs[0]
+                .provider
+                .capabilities
+                .contains(&ComputeCapability::ExecStream)
+        );
+        assert!(
+            !regs[0]
+                .provider
+                .capabilities
+                .contains(&ComputeCapability::Sleep)
+        );
+    }
+}
+
+fn assert_refresh_case(http_status: u16, status_body: Value, expected_supported: bool) {
+    let host = with_config();
+    host.http_responses
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(json!({
+            "status": http_status,
+            "headers": {},
+            "body": status_body.to_string(),
+        }));
+    assert!(ui_action(&host, "refresh_deployments").ok);
+    let reqs = host.http_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0]["url"].as_str(),
+        Some(format!("{}/compute/sessions/_pool/status", worker_url()).as_str())
+    );
+    let observed = host
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&("runtime_cf".to_owned(), "deployment".to_owned()))
+        .cloned()
+        .expect("deployment entry");
+    assert_eq!(observed["container_supported"], json!(expected_supported));
+    assert_eq!(observed["worker_url"], json!(worker_url()));
+    let regs: Vec<RegisterComputeProviderReq> = host
+        .compute_registered
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .map(|val| decode(val).expect("register req"))
+        .collect();
+    assert_eq!(regs.len(), 1);
+    let expected_tier = if expected_supported {
+        ComputeTier::Container
+    } else {
+        ComputeTier::Isolate
+    };
+    assert_eq!(regs[0].provider.tier, expected_tier);
+    assert_eq!(
+        regs[0]
+            .provider
+            .capabilities
+            .contains(&ComputeCapability::ExecStream),
+        expected_supported
+    );
+    assert_eq!(
+        regs[0]
+            .provider
+            .capabilities
+            .contains(&ComputeCapability::Sleep),
+        expected_supported
+    );
+}
+
+#[test]
+fn refresh_deployments_probes_read_only_status_and_updates_host_capabilities() {
+    assert_refresh_case(
+        200,
+        json!({ "state": "isolate_only", "deployment": "isolate_only" }),
+        false,
+    );
+    assert_refresh_case(200, json!({ "state": "sleeping" }), false);
+    assert_refresh_case(500, json!({ "error": "boom" }), false);
+    assert_refresh_case(
+        200,
+        json!({ "state": "sleeping", "deployment": "container" }),
+        true,
+    );
+}
+
+struct SignOutDuringProbeHost {
+    inner: FakeHost,
+}
+
+impl crate::host::Host for SignOutDuringProbeHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> crate::host::HostFuture<'a, Result<Value, crate::host::HostError>> {
+        if service == nacho_contracts::services::HTTP && method == "request" {
+            self.inner
+                .store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&("runtime_cf".to_owned(), "config".to_owned()));
+        }
+        self.inner.call(service, method, input)
+    }
+
+    fn emit<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Value,
+    ) -> crate::host::HostFuture<'a, Result<(), crate::host::HostError>> {
+        self.inner.emit(topic, data)
+    }
+}
+
+#[test]
+fn sign_out_during_refresh_deployments_stays_signed_out() {
+    let host = SignOutDuringProbeHost {
+        inner: with_http(json!({ "state": "sleeping", "deployment": "container" })),
+    };
+    let out = block_on(api::dispatch(
+        &host,
+        crate::manifest::SERVICE,
+        "refresh_deployments",
+        json!({}),
+    ))
+    .expect("refresh");
+    assert_eq!(out["data"]["refreshed"], json!(false));
+    let store = host.inner.store.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!store.contains_key(&("runtime_cf".to_owned(), "config".to_owned())));
+    assert!(!store.contains_key(&("runtime_cf".to_owned(), "deployment".to_owned())));
+    drop(store);
+    assert!(
+        host.inner
+            .compute_registered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     );
 }

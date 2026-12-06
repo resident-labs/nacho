@@ -1,0 +1,818 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use nacho_compute_registry::ComputeRegistryNativePlugin;
+use nacho_contracts::compute::{ComputeCapability, ComputeEnsureReq, ComputeState, ComputeTier};
+use nacho_contracts::exec::{
+    CodeModeRunReq, CodeModeRunRes, ExecBackendHint, ExecRequest, ExecResult, RepoHydration,
+};
+use nacho_contracts::services;
+use nacho_contracts::storage::{
+    KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
+};
+use nacho_contracts::workspace::{ReadFileReq, ReadFileRes, WriteFileReq};
+use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
+use serde_json::{Value, json};
+
+use crate::compute_ops::{
+    CF_COMPUTE_SERVICE, HealthIdentity, clear_session_promoted, ensure_session,
+    is_session_promoted, is_session_promoted_kernel, mark_session_promoted, parse_deployment_kind,
+    parse_health_identity, provider_capabilities, provider_tier, requires_container_wake,
+    should_hydrate_on_ensure, sync_workspace_payload, unpin_session,
+};
+use crate::shell::ShellRunOutcome;
+use crate::workspace_router::{CfSandboxPlugin, SandboxBackend};
+
+fn run<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+            return out;
+        }
+    }
+}
+
+fn id(generation: &str, workspace_id: &str) -> HealthIdentity {
+    HealthIdentity {
+        generation: generation.to_owned(),
+        workspace_id: workspace_id.to_owned(),
+    }
+}
+
+#[test]
+fn parse_deployment_kind_requires_positive_typed_evidence() {
+    assert_eq!(
+        parse_deployment_kind(r#"{"deployment":"container","state":"sleeping"}"#),
+        Some("container")
+    );
+    assert_eq!(
+        parse_deployment_kind(r#"{"deployment":"isolate_only","state":"isolate_only"}"#),
+        Some("isolate_only")
+    );
+    assert_eq!(parse_deployment_kind(r#"{"state":"sleeping"}"#), None);
+    assert_eq!(parse_deployment_kind(r#"{"deployment":"unknown"}"#), None);
+    assert_eq!(parse_deployment_kind("not-json"), None);
+}
+
+#[test]
+fn parse_health_identity_requires_both_generation_and_workspace_id() {
+    let parsed = parse_health_identity(
+        r#"{"ok":true,"generation":" boot-gen-42 ","workspace_id":" ws-42 "}"#,
+    )
+    .unwrap();
+    assert_eq!(parsed, id("boot-gen-42", "ws-42"));
+    assert!(parse_health_identity(r#"{"ok":true,"generation":"boot-gen-42"}"#).is_err());
+    assert!(parse_health_identity(r#"{"ok":true,"workspace_id":"ws-42"}"#).is_err());
+    assert!(
+        parse_health_identity(r#"{"ok":true,"generation":"  ","workspace_id":"ws-42"}"#).is_err()
+    );
+    assert!(
+        parse_health_identity(r#"{"ok":true,"generation":"boot-gen-42","workspace_id":"  "}"#)
+            .is_err()
+    );
+    assert!(parse_health_identity("not-json").is_err());
+}
+
+#[test]
+fn provider_capabilities_and_tier_gate_exec_stream_on_container_binding() {
+    assert_eq!(provider_tier(false), ComputeTier::Isolate);
+    assert_eq!(provider_tier(true), ComputeTier::Container);
+
+    let isolate_caps = provider_capabilities(false);
+    assert!(isolate_caps.contains(&ComputeCapability::WorkspaceFiles));
+    assert!(!isolate_caps.contains(&ComputeCapability::ExecStream));
+    assert!(!isolate_caps.contains(&ComputeCapability::Sleep));
+
+    let container_caps = provider_capabilities(true);
+    assert!(container_caps.contains(&ComputeCapability::WorkspaceFiles));
+    assert!(container_caps.contains(&ComputeCapability::ExecStream));
+    assert!(container_caps.contains(&ComputeCapability::Sleep));
+}
+
+#[test]
+fn isolate_ensure_never_wakes_container_on_either_deployment() {
+    run(async {
+        let wakes = AtomicUsize::new(0);
+        let isolate_requests = vec![
+            ComputeEnsureReq {
+                session_id: "sess-1".to_owned(),
+                min_tier: None,
+                required_capabilities: vec![ComputeCapability::WorkspaceFiles],
+            },
+            ComputeEnsureReq {
+                session_id: "sess-1".to_owned(),
+                min_tier: Some(ComputeTier::Isolate),
+                required_capabilities: vec![ComputeCapability::Shell],
+            },
+            ComputeEnsureReq {
+                session_id: "sess-1".to_owned(),
+                min_tier: None,
+                required_capabilities: vec![ComputeCapability::CodeExec],
+            },
+        ];
+
+        for req in isolate_requests {
+            assert!(!requires_container_wake(&req));
+            for has_container in [true, false] {
+                let res = ensure_session(req.clone(), has_container, |_sid| async {
+                    wakes.fetch_add(1, Ordering::SeqCst);
+                    Ok(id("unexpected-wake", "ws-unexpected"))
+                })
+                .await
+                .unwrap();
+                assert_eq!(res.tier, ComputeTier::Isolate);
+                assert!(res.generation.is_none());
+                assert!(res.workspace_id.is_none());
+                assert!(!res.capabilities.contains(&ComputeCapability::ExecStream));
+            }
+        }
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+    });
+}
+
+#[test]
+fn container_ensure_hydrates_once_and_second_ensure_preserves_container_edits() {
+    run(async {
+        let vfs = BTreeMap::from([("prep.txt".to_owned(), "from-vfs".to_owned())]);
+        let container_files = Mutex::new(BTreeMap::<String, String>::new());
+        let hydrated_gen = Mutex::new(Option::<String>::None);
+        let hydrate_calls = AtomicUsize::new(0);
+
+        let run_ensure = || {
+            let req = ComputeEnsureReq {
+                session_id: "sess-2".to_owned(),
+                min_tier: Some(ComputeTier::Container),
+                required_capabilities: vec![ComputeCapability::ExecStream],
+            };
+            let vfs_ref = &vfs;
+            let files_ref = &container_files;
+            let hyd_ref = &hydrated_gen;
+            let calls_ref = &hydrate_calls;
+            async move {
+                ensure_session(req, true, |_sid| async move {
+                    let current_hyd = hyd_ref.lock().unwrap().clone();
+                    let state = if current_hyd.is_some() {
+                        ComputeState::Awake
+                    } else {
+                        ComputeState::Sleeping
+                    };
+                    if should_hydrate_on_ensure(
+                        state,
+                        current_hyd.is_some(),
+                        current_hyd.as_deref(),
+                        current_hyd.as_deref(),
+                    ) {
+                        calls_ref.fetch_add(1, Ordering::SeqCst);
+                        *files_ref.lock().unwrap() = vfs_ref.clone();
+                        *hyd_ref.lock().unwrap() = Some("boot-gen-1".to_owned());
+                    }
+                    let health = r#"{"ok":true,"generation":"boot-gen-1","workspace_id":"ws-1"}"#;
+                    parse_health_identity(health)
+                        .map_err(|err| KernelError::plugin("ensure_failed", err))
+                })
+                .await
+                .unwrap()
+            }
+        };
+
+        let first = run_ensure().await;
+        assert_eq!(first.tier, ComputeTier::Container);
+        assert_eq!(first.generation.as_deref(), Some("boot-gen-1"));
+        assert_eq!(first.workspace_id.as_deref(), Some("ws-1"));
+        assert_eq!(hydrate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            container_files.lock().unwrap().get("prep.txt").map(String::as_str),
+            Some("from-vfs")
+        );
+
+        container_files
+            .lock()
+            .unwrap()
+            .insert("prep.txt".to_owned(), "edited-in-container".to_owned());
+
+        let second = run_ensure().await;
+        assert_eq!(second.generation.as_deref(), Some("boot-gen-1"));
+        assert_eq!(second.workspace_id.as_deref(), Some("ws-1"));
+        assert_eq!(hydrate_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            container_files.lock().unwrap().get("prep.txt").map(String::as_str),
+            Some("edited-in-container")
+        );
+    });
+}
+
+#[test]
+fn container_or_stream_ensure_fails_closed_when_binding_missing_or_wake_errors() {
+    run(async {
+        let stream_req = ComputeEnsureReq {
+            session_id: "sess-3".to_owned(),
+            min_tier: None,
+            required_capabilities: vec![ComputeCapability::ExecStream],
+        };
+        let err = ensure_session(stream_req.clone(), false, |_sid| async {
+            Ok(id("should-not-run", "ws-nope"))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, KernelError::Plugin { ref code, .. } if code == "compute_unavailable"));
+
+        let hydration_err = ensure_session(stream_req.clone(), true, |_sid| async {
+            Err(KernelError::plugin("hydration_error", "get_hydration failed"))
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(hydration_err, KernelError::Plugin { ref code, .. } if code == "hydration_error")
+        );
+
+        let empty_ws_err = ensure_session(stream_req, true, |_sid| async {
+            Ok(id("boot-gen-1", "   "))
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(empty_ws_err, KernelError::Plugin { ref code, .. } if code == "ensure_failed")
+        );
+    });
+}
+
+#[derive(Default)]
+struct SharedKvStorage {
+    entries: Mutex<BTreeMap<(String, String), Value>>,
+}
+
+impl PluginInstance for SharedKvStorage {
+    fn describe(&self) -> Manifest {
+        Manifest {
+            id: "test.storage".to_owned(),
+            version: "0.1.0".to_owned(),
+            provides: vec![services::STORAGE.to_owned()],
+            requires: Vec::new(),
+        }
+    }
+
+    fn mount<'a>(
+        &'a self,
+        ctx: Context,
+        _config: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            ctx.provide_service(services::STORAGE)?;
+            Ok(())
+        })
+    }
+
+    fn invoke_service<'a>(
+        &'a self,
+        _service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        Box::pin(async move {
+            match method {
+                "kv_get" => {
+                    let req: KvGetReq = input.parse_json()?;
+                    let val = self
+                        .entries
+                        .lock()
+                        .unwrap()
+                        .get(&(req.namespace, req.key))
+                        .cloned();
+                    Payload::json(&KvGetRes { value: val })
+                }
+                "kv_put" => {
+                    let req: KvPutReq = input.parse_json()?;
+                    self.entries
+                        .lock()
+                        .unwrap()
+                        .insert((req.namespace, req.key), req.value);
+                    Payload::json(&json!({ "ok": true }))
+                }
+                "kv_delete" => {
+                    let req: KvDeleteReq = input.parse_json()?;
+                    self.entries
+                        .lock()
+                        .unwrap()
+                        .remove(&(req.namespace, req.key));
+                    Payload::json(&json!({ "ok": true }))
+                }
+                "kv_list" => {
+                    let req: KvListReq = input.parse_json()?;
+                    let entries = self
+                        .entries
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|((ns, k), _)| ns == &req.namespace && k.starts_with(&req.prefix))
+                        .map(|((_, k), v)| KvEntry {
+                            key: k.clone(),
+                            value: v.clone(),
+                        })
+                        .collect();
+                    Payload::json(&KvListRes { entries })
+                }
+                other => Err(KernelError::plugin("unknown_method", other)),
+            }
+        })
+    }
+}
+
+struct CaptureStorageCtx {
+    ctx: Mutex<Option<Context>>,
+}
+
+impl PluginInstance for CaptureStorageCtx {
+    fn describe(&self) -> Manifest {
+        Manifest {
+            id: "test.capture.storage".to_owned(),
+            version: "0.1.0".to_owned(),
+            provides: Vec::new(),
+            requires: vec![services::STORAGE.to_owned()],
+        }
+    }
+
+    fn mount<'a>(
+        &'a self,
+        ctx: Context,
+        _config: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            *self.ctx.lock().unwrap() = Some(ctx);
+            Ok(())
+        })
+    }
+}
+
+fn boot_ctx_with_storage(storage: Arc<SharedKvStorage>) -> Context {
+    let kernel = Kernel::new();
+    let cap = Arc::new(CaptureStorageCtx {
+        ctx: Mutex::new(None),
+    });
+    run(kernel.register_plugin(storage, Payload::empty())).unwrap();
+    run(kernel.register_plugin(cap.clone(), Payload::empty())).unwrap();
+    let out = cap.ctx.lock().unwrap().clone().unwrap();
+    out
+}
+
+#[test]
+fn promotion_flag_persists_across_kernels_and_clears_on_reset() {
+    run(async {
+        let storage = Arc::new(SharedKvStorage::default());
+        let light_ctx = boot_ctx_with_storage(Arc::clone(&storage));
+        let full_ctx = boot_ctx_with_storage(Arc::clone(&storage));
+
+        assert!(!is_session_promoted(&light_ctx, "sess-p").await.unwrap());
+        assert!(!is_session_promoted(&full_ctx, "sess-p").await.unwrap());
+
+        mark_session_promoted(&light_ctx, "sess-p").await.unwrap();
+        assert!(is_session_promoted(&light_ctx, "sess-p").await.unwrap());
+        assert!(is_session_promoted(&full_ctx, "sess-p").await.unwrap());
+
+        clear_session_promoted(&full_ctx, "sess-p").await.unwrap();
+        assert!(!is_session_promoted(&light_ctx, "sess-p").await.unwrap());
+        assert!(!is_session_promoted(&full_ctx, "sess-p").await.unwrap());
+    });
+}
+
+#[derive(Clone, Default)]
+struct FakeSandboxBackend {
+    files: Arc<Mutex<BTreeMap<String, String>>>,
+    exec_calls: Arc<Mutex<Vec<ExecRequest>>>,
+    promote_calls: Arc<AtomicUsize>,
+}
+
+impl SandboxBackend for FakeSandboxBackend {
+    fn read_file<'a>(
+        &'a self,
+        _session_id: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, KernelError>> {
+        Box::pin(async move { Ok(self.files.lock().unwrap().get(path).cloned()) })
+    }
+
+    fn write_file<'a>(
+        &'a self,
+        _session_id: &'a str,
+        path: &'a str,
+        content: &'a str,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            self.files
+                .lock()
+                .unwrap()
+                .insert(path.to_owned(), content.to_owned());
+            Ok(())
+        })
+    }
+
+    fn delete_file<'a>(
+        &'a self,
+        _session_id: &'a str,
+        path: &'a str,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            self.files.lock().unwrap().remove(path);
+            Ok(())
+        })
+    }
+
+    fn list_files<'a>(
+        &'a self,
+        _session_id: &'a str,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<String>, KernelError>> {
+        Box::pin(async move {
+            Ok(self
+                .files
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|k| prefix.is_empty() || k.starts_with(prefix))
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn snapshot<'a>(
+        &'a self,
+        _session_id: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, String>, KernelError>> {
+        Box::pin(async move { Ok(self.files.lock().unwrap().clone()) })
+    }
+
+    fn promote_checkout<'a>(
+        &'a self,
+        _session_id: &'a str,
+        files: BTreeMap<String, String>,
+        _hydration: Option<RepoHydration>,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            self.promote_calls.fetch_add(1, Ordering::SeqCst);
+            let mut dst = self.files.lock().unwrap();
+            if dst.is_empty() {
+                *dst = files;
+            }
+            Ok(())
+        })
+    }
+
+    fn is_container_available<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+
+    fn exec_container<'a>(
+        &'a self,
+        req: &'a ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecResult, KernelError>> {
+        Box::pin(async move {
+            self.exec_calls.lock().unwrap().push(req.clone());
+            if req.code.contains("checksums.txt") {
+                let mut files = self.files.lock().unwrap();
+                let prep = files.get("prep.txt").cloned().unwrap_or_default();
+                files.insert(
+                    "checksums.txt".to_owned(),
+                    format!("cksum:{} prep.txt\n", prep.len()),
+                );
+            }
+            Ok(ExecResult {
+                stdout: "container-shell-ok".to_owned(),
+                stderr: String::new(),
+                exit_code: 0,
+                file_changes: BTreeMap::from([("shell-out.txt".to_owned(), "from-shell".to_owned())]),
+                deleted_files: Vec::new(),
+                backend_used: "cf-container".to_owned(),
+            })
+        })
+    }
+
+    fn exec_isolate_js<'a>(
+        &'a self,
+        _req: ExecRequest,
+    ) -> BoxFuture<'a, Result<ExecResult, KernelError>> {
+        Box::pin(async {
+            Ok(ExecResult {
+                stdout: "isolate-js-ok".to_owned(),
+                stderr: String::new(),
+                exit_code: 0,
+                file_changes: BTreeMap::new(),
+                deleted_files: Vec::new(),
+                backend_used: "cf-isolate".to_owned(),
+            })
+        })
+    }
+
+    fn session_shell_ctx(&self, _session_id: &str) -> (String, BTreeMap<String, String>) {
+        (String::new(), BTreeMap::new())
+    }
+
+    fn save_session_shell_ctx(
+        &self,
+        _session_id: &str,
+        _requested_cwd: Option<&str>,
+        _outcome: &ShellRunOutcome,
+    ) {
+    }
+}
+
+struct FakeCfClearProvider {
+    ctx: Mutex<Option<Context>>,
+    backend: FakeSandboxBackend,
+    clears: AtomicUsize,
+}
+
+impl PluginInstance for FakeCfClearProvider {
+    fn describe(&self) -> Manifest {
+        Manifest {
+            id: "test.cf.compute".to_owned(),
+            version: "0.1.0".to_owned(),
+            provides: vec![CF_COMPUTE_SERVICE.to_owned()],
+            requires: vec![services::STORAGE.to_owned()],
+        }
+    }
+
+    fn mount<'a>(
+        &'a self,
+        ctx: Context,
+        _config: Payload,
+    ) -> BoxFuture<'a, Result<(), KernelError>> {
+        Box::pin(async move {
+            ctx.provide_service(CF_COMPUTE_SERVICE)?;
+            *self.ctx.lock().unwrap() = Some(ctx);
+            Ok(())
+        })
+    }
+
+    fn invoke_service<'a>(
+        &'a self,
+        _service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        Box::pin(async move {
+            if method != "clear" {
+                return Err(KernelError::plugin("unknown_method", method));
+            }
+            let val: Value = input.parse_json()?;
+            let sid = val["session_id"].as_str().unwrap_or_default();
+            self.clears.fetch_add(1, Ordering::SeqCst);
+            self.backend.files.lock().unwrap().clear();
+            let ctx = self.ctx.lock().unwrap().clone().unwrap();
+            clear_session_promoted(&ctx, sid).await?;
+            Payload::json(&Value::Null)
+        })
+    }
+}
+
+fn boot_mounted_sandbox_kernel() -> (
+    Kernel,
+    Arc<SharedKvStorage>,
+    FakeSandboxBackend,
+    Arc<FakeCfClearProvider>,
+) {
+    let storage = Arc::new(SharedKvStorage::default());
+    let backend = FakeSandboxBackend::default();
+    let cf_clear = Arc::new(FakeCfClearProvider {
+        ctx: Mutex::new(None),
+        backend: backend.clone(),
+        clears: AtomicUsize::new(0),
+    });
+    let kernel = Kernel::new();
+    run(kernel.register_plugin(storage.clone(), Payload::empty())).unwrap();
+    run(kernel.register_plugin(
+        Arc::new(CfSandboxPlugin::new(backend.clone())),
+        Payload::empty(),
+    ))
+    .unwrap();
+    run(kernel.register_plugin(Arc::new(ComputeRegistryNativePlugin::new()), Payload::empty()))
+        .unwrap();
+    run(kernel.register_plugin(cf_clear.clone(), Payload::empty())).unwrap();
+    (kernel, storage, backend, cf_clear)
+}
+
+#[test]
+fn mounted_router_switches_workspace_and_codemode_to_container_and_unpins_without_pin() {
+    run(async {
+        let (kernel, storage, backend, cf_clear) = boot_mounted_sandbox_kernel();
+
+        let sid = "sess-mounted";
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "prep.txt".to_owned(),
+                    content: "vfs-v1".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vfs_keys_before = storage
+            .entries
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(ns, _)| ns != "compute_cf_owner")
+            .count();
+        assert!(vfs_keys_before >= 1);
+        assert!(!is_session_promoted_kernel(&kernel, sid).await.unwrap());
+
+        let shell_out: CodeModeRunRes = kernel
+            .call_service(
+                services::CODEMODE,
+                "run",
+                Payload::json(&CodeModeRunReq {
+                    session_id: sid.to_owned(),
+                    code: "echo ok".to_owned(),
+                    language: "bash".to_owned(),
+                    backend: ExecBackendHint::Container,
+                    timeout_ms: None,
+                    cwd: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert_eq!(shell_out.backend_used, "cf-container");
+        assert!(backend.exec_calls.lock().unwrap()[0].workspace_files.is_empty());
+        assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 1);
+        assert!(is_session_promoted_kernel(&kernel, sid).await.unwrap());
+
+        let read_seeded: ReadFileRes = kernel
+            .call_service(
+                services::WORKSPACE,
+                "read_file",
+                Payload::json(&ReadFileReq {
+                    session_id: sid.to_owned(),
+                    path: "prep.txt".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert_eq!(read_seeded.content.as_deref(), Some("vfs-v1"));
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "after.txt".to_owned(),
+                    content: "container-only".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let (synced_base, ignored_base) = sync_workspace_payload(
+            &kernel,
+            sid,
+            &json!({ "files": { "after.txt": "stale-host-sync" }, "baseline": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(synced_base, 0);
+        assert!(ignored_base);
+
+        let js_err = kernel
+            .call_service(
+                services::CODEMODE,
+                "run",
+                Payload::json(&CodeModeRunReq {
+                    session_id: sid.to_owned(),
+                    code: "return 1;".to_owned(),
+                    language: "javascript".to_owned(),
+                    backend: ExecBackendHint::Auto,
+                    timeout_ms: None,
+                    cwd: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(js_err, KernelError::Plugin { ref code, .. } if code == "js_unavailable_after_promotion")
+        );
+
+        let read_back: ReadFileRes = kernel
+            .call_service(
+                services::WORKSPACE,
+                "read_file",
+                Payload::json(&ReadFileReq {
+                    session_id: sid.to_owned(),
+                    path: "after.txt".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert_eq!(read_back.content.as_deref(), Some("container-only"));
+
+        let vfs_keys_after = storage
+            .entries
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|(ns, _)| ns != "compute_cf_owner")
+            .count();
+        assert_eq!(vfs_keys_after, vfs_keys_before);
+
+        unpin_session(&kernel, sid).await.unwrap();
+        assert_eq!(cf_clear.clears.load(Ordering::SeqCst), 1);
+        assert!(!is_session_promoted_kernel(&kernel, sid).await.unwrap());
+        assert!(backend.files.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn xargs_external_command_triggers_needs_container_promotes_and_leaves_vfs_untouched() {
+    run(async {
+        let (kernel, storage, backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-xargs";
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "prep.txt".to_owned(),
+                    content: "hello-vfs\n".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vfs_snapshot_before: BTreeMap<(String, String), Value> = storage
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((ns, _), _)| ns != "compute_cf_owner")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert!(!vfs_snapshot_before.is_empty());
+
+        let run_res: CodeModeRunRes = kernel
+            .call_service(
+                services::CODEMODE,
+                "run",
+                Payload::json(&CodeModeRunReq {
+                    session_id: sid.to_owned(),
+                    code: "printf 'prep.txt\\n' | xargs cksum > checksums.txt".to_owned(),
+                    language: "bash".to_owned(),
+                    backend: ExecBackendHint::Auto,
+                    timeout_ms: None,
+                    cwd: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert_eq!(run_res.backend_used, "cf-container");
+        assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 1);
+        assert!(is_session_promoted_kernel(&kernel, sid).await.unwrap());
+
+        let read_cksum: ReadFileRes = kernel
+            .call_service(
+                services::WORKSPACE,
+                "read_file",
+                Payload::json(&ReadFileReq {
+                    session_id: sid.to_owned(),
+                    path: "checksums.txt".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert_eq!(read_cksum.content.as_deref(), Some("cksum:10 prep.txt\n"));
+
+        let vfs_snapshot_after: BTreeMap<(String, String), Value> = storage
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((ns, _), _)| ns != "compute_cf_owner")
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        assert_eq!(vfs_snapshot_after, vfs_snapshot_before);
+    });
+}

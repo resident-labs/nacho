@@ -150,6 +150,18 @@ async fn wait_terminal(rx: &mut watch::Receiver<Option<RunTerminal>>) -> Option<
     rx.wait_for(Option::is_some).await.ok().and_then(|v| v.clone())
 }
 
+fn uninitialized_ws_response() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "code": "checkout_uninitialized",
+            "error": "checkout_uninitialized",
+            "message": "Workspace checkout is not initialized; call /hydrate first",
+        })),
+    )
+        .into_response()
+}
+
 pub async fn exec_ws(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
@@ -191,6 +203,9 @@ pub async fn exec_ws(
         )
             .into_response();
     };
+    if !state.is_hydrated().await {
+        return uninitialized_ws_response();
+    }
     let gen_header = HeaderValue::from_str(&state.generation).ok();
     let mut resp = ws
         .max_frame_size(MAX_WS_FRAME_BYTES)

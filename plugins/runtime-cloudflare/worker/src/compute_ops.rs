@@ -1,13 +1,21 @@
 use std::collections::BTreeMap;
+use std::future::Future;
 
-use nacho_contracts::compute::{ComputeState, UnpinSessionReq};
+use nacho_contracts::compute::{
+    ComputeCapability, ComputeEnsureReq, ComputeEnsureRes, ComputeSessionReq, ComputeState,
+    ComputeTier, UnpinSessionReq,
+};
 use nacho_contracts::services;
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
-use nacho_contracts::workspace::{DeleteFileReq, SnapshotReq, SnapshotRes};
+use nacho_contracts::workspace::{DeleteFileReq, SnapshotReq, SnapshotRes, WriteFileReq};
 use nacho_kernel::{Context, Kernel, KernelError, Payload};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub const CF_PROVIDER_ID: &str = "cloudflare";
+pub const CF_COMPUTE_SERVICE: &str = "service.compute.cloudflare";
+const OWNER_NAMESPACE: &str = "compute_cf_owner";
 const WORKSPACE_ROOT: &str = "/workspace";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -163,11 +171,84 @@ pub fn parse_mark_published_forward(raw: &str) -> Result<ValidatedChangesForward
     })
 }
 
-pub fn should_full_hydrate(state: ComputeState, hydrated: bool, snapshot_kind: &str) -> bool {
-    if matches!(snapshot_kind, "present" | "empty") {
-        return false;
-    }
-    !(state == ComputeState::Awake && hydrated)
+pub fn should_hydrate_on_ensure(
+    state: ComputeState,
+    hydrated: bool,
+    generation: Option<&str>,
+    hydrated_generation: Option<&str>,
+) -> bool {
+    !(state == ComputeState::Awake
+        && (hydrated || (generation.is_some() && generation == hydrated_generation)))
+}
+
+pub async fn is_session_promoted(ctx: &Context, session_id: &str) -> Result<bool, KernelError> {
+    let req = KvGetReq {
+        namespace: OWNER_NAMESPACE.to_owned(),
+        key: session_id.to_owned(),
+    };
+    let out = ctx
+        .call_service(services::STORAGE, "kv_get", Payload::json(&req)?)
+        .await?;
+    let res: KvGetRes = out.parse_json()?;
+    Ok(res
+        .value
+        .and_then(|v| v.get("promoted").and_then(Value::as_bool))
+        .unwrap_or(false))
+}
+
+pub async fn mark_session_promoted(ctx: &Context, session_id: &str) -> Result<(), KernelError> {
+    let req = KvPutReq {
+        namespace: OWNER_NAMESPACE.to_owned(),
+        key: session_id.to_owned(),
+        value: json!({ "promoted": true }),
+    };
+    let _ = ctx
+        .call_service(services::STORAGE, "kv_put", Payload::json(&req)?)
+        .await?;
+    Ok(())
+}
+
+pub async fn clear_session_promoted(ctx: &Context, session_id: &str) -> Result<(), KernelError> {
+    let req = KvDeleteReq {
+        namespace: OWNER_NAMESPACE.to_owned(),
+        key: session_id.to_owned(),
+    };
+    let _ = ctx
+        .call_service(services::STORAGE, "kv_delete", Payload::json(&req)?)
+        .await?;
+    Ok(())
+}
+
+pub fn is_javascript_language(language: &str) -> bool {
+    matches!(
+        language.trim().to_ascii_lowercase().as_str(),
+        "" | "js" | "javascript" | "ts" | "typescript" | "nacho-script"
+    )
+}
+
+pub fn js_unavailable_after_promotion_err() -> KernelError {
+    KernelError::plugin(
+        "js_unavailable_after_promotion",
+        "JavaScript code_exec is unavailable after container promotion; use run_command or /exec/ws",
+    )
+}
+
+pub async fn is_session_promoted_kernel(
+    kernel: &Kernel,
+    session_id: &str,
+) -> Result<bool, KernelError> {
+    let req = KvGetReq {
+        namespace: OWNER_NAMESPACE.to_owned(),
+        key: session_id.to_owned(),
+    };
+    let out = kernel
+        .call_service(services::STORAGE, "kv_get", Payload::json(&req)?)
+        .await?;
+    let res: KvGetRes = out.parse_json()?;
+    Ok(res
+        .value
+        .and_then(|v| v.get("promoted").and_then(Value::as_bool))
+        .unwrap_or(false))
 }
 
 pub fn parse_do_error(status: u16, body: &str, default_code: &str) -> (u16, String, String) {
@@ -195,6 +276,122 @@ pub fn parse_do_error(status: u16, body: &str, default_code: &str) -> (u16, Stri
     (status, default_code.to_owned(), msg)
 }
 
+pub fn parse_deployment_kind(body: &str) -> Option<&'static str> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    match parsed.get("deployment").and_then(Value::as_str)? {
+        "container" => Some("container"),
+        "isolate_only" => Some("isolate_only"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthIdentity {
+    pub generation: String,
+    pub workspace_id: String,
+}
+
+pub fn parse_health_identity(body: &str) -> Result<HealthIdentity, String> {
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|err| format!("invalid container health payload: {err}"))?;
+    let generation = parsed
+        .get("generation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "container health payload missing generation".to_owned())?;
+    let workspace_id = parsed
+        .get("workspace_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "container health payload missing workspace_id".to_owned())?;
+    Ok(HealthIdentity {
+        generation,
+        workspace_id,
+    })
+}
+
+pub fn provider_capabilities(has_container: bool) -> Vec<ComputeCapability> {
+    let mut caps = vec![
+        ComputeCapability::WorkspaceFiles,
+        ComputeCapability::Shell,
+        ComputeCapability::CodeExec,
+        ComputeCapability::Hydrate,
+        ComputeCapability::Changes,
+    ];
+    if has_container {
+        caps.push(ComputeCapability::ExecStream);
+        caps.push(ComputeCapability::Sleep);
+    }
+    caps
+}
+
+pub fn provider_tier(has_container: bool) -> ComputeTier {
+    if has_container {
+        ComputeTier::Container
+    } else {
+        ComputeTier::Isolate
+    }
+}
+
+pub fn requires_container_wake(req: &ComputeEnsureReq) -> bool {
+    matches!(req.min_tier, Some(ComputeTier::Container))
+        || req
+            .required_capabilities
+            .contains(&ComputeCapability::ExecStream)
+}
+
+pub async fn ensure_session<F, Fut>(
+    req: ComputeEnsureReq,
+    has_container: bool,
+    wake: F,
+) -> Result<ComputeEnsureRes, KernelError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<HealthIdentity, KernelError>>,
+{
+    if requires_container_wake(&req) {
+        if !has_container {
+            return Err(KernelError::plugin(
+                "compute_unavailable",
+                "Cloudflare container binding is not configured",
+            ));
+        }
+        let identity = wake(req.session_id.clone()).await?;
+        let generation = identity.generation.trim();
+        let workspace_id = identity.workspace_id.trim();
+        if generation.is_empty() || workspace_id.is_empty() {
+            return Err(KernelError::plugin(
+                "ensure_failed",
+                "container wake returned empty generation or workspace_id",
+            ));
+        }
+        return Ok(ComputeEnsureRes {
+            session_id: req.session_id,
+            provider_id: CF_PROVIDER_ID.to_owned(),
+            service: CF_COMPUTE_SERVICE.to_owned(),
+            tier: ComputeTier::Container,
+            generation: Some(generation.to_owned()),
+            workspace_id: Some(workspace_id.to_owned()),
+            capabilities: provider_capabilities(true),
+            detail: None,
+        });
+    }
+    Ok(ComputeEnsureRes {
+        session_id: req.session_id,
+        provider_id: CF_PROVIDER_ID.to_owned(),
+        service: CF_COMPUTE_SERVICE.to_owned(),
+        tier: ComputeTier::Isolate,
+        generation: None,
+        workspace_id: None,
+        capabilities: provider_capabilities(false),
+        detail: None,
+    })
+}
+
 pub fn validate_session_segment(session_id: &str) -> Result<(), KernelError> {
     if session_id.is_empty()
         || session_id == "."
@@ -211,13 +408,53 @@ pub fn validate_session_segment(session_id: &str) -> Result<(), KernelError> {
     Ok(())
 }
 
+pub async fn sync_workspace_payload(
+    kernel: &Kernel,
+    session_id: &str,
+    body: &Value,
+) -> Result<(usize, bool), KernelError> {
+    let baseline = body
+        .get("baseline")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if baseline && is_session_promoted_kernel(kernel, session_id).await? {
+        return Ok((0, true));
+    }
+    let mut count = 0_usize;
+    if let Some(files) = body.get("files").and_then(Value::as_object) {
+        for (path, content) in files {
+            if let Some(text) = content.as_str() {
+                let write = WriteFileReq {
+                    session_id: session_id.to_owned(),
+                    path: path.clone(),
+                    content: text.to_owned(),
+                };
+                kernel
+                    .call_service(services::WORKSPACE, "write_file", Payload::json(&write)?)
+                    .await?;
+                count += 1;
+            }
+        }
+    }
+    Ok((count, false))
+}
+
 pub async fn unpin_session(kernel: &Kernel, session_id: &str) -> Result<Payload, KernelError> {
     let req = UnpinSessionReq {
         session_id: session_id.to_owned(),
     };
-    kernel
+    let out = kernel
         .call_service(services::COMPUTE, "unpin_session", Payload::json(&req)?)
-        .await
+        .await?;
+    if is_session_promoted_kernel(kernel, session_id).await? {
+        let clear_req = ComputeSessionReq {
+            session_id: session_id.to_owned(),
+        };
+        let _ = kernel
+            .call_service(CF_COMPUTE_SERVICE, "clear", Payload::json(&clear_req)?)
+            .await?;
+    }
+    Ok(out)
 }
 
 pub fn normalize_workspace_cwd(raw: &str) -> Result<String, String> {
@@ -295,6 +532,35 @@ pub async fn invoke_tool(
     ctx: &Context,
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, KernelError> {
+    if request.tool_name == "delete_file" {
+        let path = request
+            .arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| KernelError::plugin("invalid_arguments", "path is required"))?;
+        let _ = ctx
+            .call_service(
+                services::WORKSPACE,
+                "delete_file",
+                Payload::json(&DeleteFileReq {
+                    session_id: request.session_id.clone(),
+                    path: path.to_owned(),
+                })?,
+            )
+            .await?;
+        return Ok(InvokeToolRes {
+            ok: true,
+            summary: format!("Deleted {path}"),
+            output: String::new(),
+            file_path: Some(path.to_owned()),
+            additions: 0,
+            deletions: 0,
+            backend_used: None,
+            exit_code: None,
+        });
+    }
     nacho_compute_local::invoke_builtin_tool(ctx, request).await
 }
 
@@ -482,15 +748,6 @@ mod tests {
         *ws.fail_delete.lock().unwrap() = true;
         let err = run(clear_session_vfs(&ctx, "s1")).unwrap_err();
         assert!(matches!(err, KernelError::Plugin { ref code, .. } if code == "delete_failed"));
-    }
-
-    #[test]
-    fn should_full_hydrate_skips_restored_snapshots() {
-        assert!(!should_full_hydrate(ComputeState::Sleeping, false, "present"));
-        assert!(!should_full_hydrate(ComputeState::Sleeping, false, "empty"));
-        assert!(!should_full_hydrate(ComputeState::Awake, true, "absent"));
-        assert!(should_full_hydrate(ComputeState::Sleeping, false, "absent"));
-        assert!(should_full_hydrate(ComputeState::Awake, false, "absent"));
     }
 
     #[test]

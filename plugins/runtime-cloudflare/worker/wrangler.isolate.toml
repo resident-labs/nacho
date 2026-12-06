@@ -9,10 +9,12 @@ command = "(command -v worker-build >/dev/null 2>&1 || cargo install -q worker-b
 [observability]
 enabled = true
 
+[vars]
+SANDBOX_DEPLOYMENT = "isolate_only"
+
 [durable_objects]
 bindings = [
   { name = "NACHO_SESSION", class_name = "NachoSessionDo" },
-  { name = "SANDBOX_CONTAINER", class_name = "SandboxContainer" },
 ]
 
 [[migrations]]

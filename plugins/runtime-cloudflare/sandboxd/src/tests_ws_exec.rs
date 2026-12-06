@@ -11,7 +11,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use crate::router;
 use crate::state::AppState;
 
-async fn spawn_test_server() -> (tempfile::TempDir, SocketAddr, String, tokio::task::JoinHandle<()>) {
+async fn spawn_test_server_with_init(
+    hydrated: bool,
+) -> (tempfile::TempDir, SocketAddr, String, tokio::task::JoinHandle<()>) {
     let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
     let ws = dir.path().join("workspace");
     let cargo = dir.path().join("cargo");
@@ -20,6 +22,9 @@ async fn spawn_test_server() -> (tempfile::TempDir, SocketAddr, String, tokio::t
     std::fs::create_dir_all(&cargo).unwrap_or_else(|_| unreachable!());
     std::fs::create_dir_all(&persist).unwrap_or_else(|_| unreachable!());
     let state = AppState::new(ws, cargo, persist);
+    if hydrated {
+        let _ = state.mark_hydrated().await;
+    }
     let generation = state.generation.clone();
     let app = router(state);
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -30,6 +35,10 @@ async fn spawn_test_server() -> (tempfile::TempDir, SocketAddr, String, tokio::t
         let _ = axum::serve(listener, app).await;
     });
     (dir, addr, generation, handle)
+}
+
+async fn spawn_test_server() -> (tempfile::TempDir, SocketAddr, String, tokio::task::JoinHandle<()>) {
+    spawn_test_server_with_init(true).await
 }
 
 fn ws_request(addr: SocketAddr, expected_generation: Option<&str>) -> tokio_tungstenite::tungstenite::http::Request<()> {
@@ -57,6 +66,30 @@ async fn ws_exec_rejects_missing_or_stale_generation_without_starting_process() 
     assert!(stale.is_err());
     assert!(!marker.exists());
 
+    server.abort();
+}
+
+#[tokio::test]
+async fn ws_exec_rejects_uninitialized_checkout_with_409() {
+    let (_dir, addr, gen_id, server) = spawn_test_server_with_init(false).await;
+    let Err(err) = connect_async(ws_request(addr, Some(&gen_id))).await else {
+        unreachable!("expected uninitialized WS exec to be rejected");
+    };
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status().as_u16(), 409);
+            let body = resp
+                .body()
+                .as_deref()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            assert!(
+                body.contains("checkout_uninitialized"),
+                "unexpected body: {body}"
+            );
+        }
+        other => unreachable!("expected HTTP 409 response, got {other:?}"),
+    }
     server.abort();
 }
 

@@ -183,6 +183,7 @@ fn provider_ensure(
             .unwrap_or_else(|| service.to_owned()),
         tier: behavior.tier,
         generation: behavior.generation.clone(),
+        workspace_id: None,
         capabilities: vec![
             ComputeCapability::WorkspaceFiles,
             ComputeCapability::Shell,
@@ -617,4 +618,70 @@ fn invoke_tool_dispatches_only_to_persisted_pin_service() {
             .iter()
             .any(|call| call.starts_with("service.compute.spoofed"))
     );
+}
+
+#[test]
+fn same_session_isolate_pin_promotes_when_same_provider_reregisters_as_container() {
+    let host = FakeHost::default();
+    let isolate_provider = make_provider(
+        "remote-a",
+        ComputeTier::Isolate,
+        vec![ComputeCapability::WorkspaceFiles],
+    );
+    host.set_provider(
+        &isolate_provider.service,
+        FakeProviderBehavior {
+            tier: ComputeTier::Isolate,
+            ..Default::default()
+        },
+    );
+    register_provider(&host, isolate_provider);
+
+    let first_req = encode(&ComputeEnsureReq {
+        session_id: "s-promote".to_owned(),
+        min_tier: Some(ComputeTier::Isolate),
+        required_capabilities: vec![ComputeCapability::WorkspaceFiles],
+    })
+    .unwrap();
+    let first: ComputeEnsureRes = serde_json::from_value(
+        run(api::dispatch(&host, services::COMPUTE, "ensure", first_req)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (first.provider_id.as_str(), first.tier),
+        ("remote-a", ComputeTier::Isolate)
+    );
+
+    let container_provider = make_provider(
+        "remote-a",
+        ComputeTier::Container,
+        vec![
+            ComputeCapability::WorkspaceFiles,
+            ComputeCapability::ExecStream,
+        ],
+    );
+    host.set_provider(
+        &container_provider.service,
+        FakeProviderBehavior {
+            tier: ComputeTier::Container,
+            generation: Some("gen-promoted".to_owned()),
+            ..Default::default()
+        },
+    );
+    register_provider(&host, container_provider);
+
+    let promote_req = ensure_req("s-promote", vec![ComputeCapability::ExecStream]);
+    let promoted: ComputeEnsureRes = serde_json::from_value(
+        run(api::dispatch(&host, services::COMPUTE, "ensure", promote_req)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (promoted.provider_id.as_str(), promoted.tier),
+        ("remote-a", ComputeTier::Container)
+    );
+    assert_eq!(promoted.generation.as_deref(), Some("gen-promoted"));
+
+    let pin = session_compute(&host, "s-promote").pin.expect("promoted pin");
+    assert_eq!((pin.provider_id.as_str(), pin.tier), ("remote-a", ComputeTier::Container));
+    assert_eq!(pin.generation.as_deref(), Some("gen-promoted"));
 }

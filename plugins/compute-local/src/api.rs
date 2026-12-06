@@ -67,6 +67,7 @@ async fn ensure<H: Host>(host: &H, request: ComputeEnsureReq) -> Result<Value, H
         service: SERVICE.to_owned(),
         tier: ComputeTier::Container,
         generation: Some(PROVIDER_ID.to_owned()),
+        workspace_id: None,
         capabilities: capabilities(host).await,
         detail: None,
     })
