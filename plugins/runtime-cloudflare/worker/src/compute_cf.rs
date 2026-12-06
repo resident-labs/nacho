@@ -119,7 +119,7 @@ async fn handle_ensure(
         },
     )
     .await?;
-    let already_container = owner == compute_ops::WorkspaceOwner::Container;
+    let already_container = owner.is_container();
     let effective_req = if already_container {
         ComputeEnsureReq {
             min_tier: Some(ComputeTier::Container),
@@ -229,8 +229,7 @@ async fn handle_import_workspace(
     ctx: &Context,
     req: WorkspaceImportReq,
 ) -> Result<Payload, KernelError> {
-    if compute_ops::workspace_owner(ctx, &req.session_id).await? != compute_ops::WorkspaceOwner::Vfs
-    {
+    if !compute_ops::workspace_owner(ctx, &req.session_id).await?.is_vfs() {
         tracing::info!(
             session_id = %req.session_id,
             "ignoring baseline workspace import for already-promoted session"

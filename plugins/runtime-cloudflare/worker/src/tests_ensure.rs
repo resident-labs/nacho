@@ -30,11 +30,11 @@ use serde_json::{Value, json};
 
 use crate::compute_ops::{
     CF_COMPUTE_SERVICE, CF_PROVIDER_ID, HealthIdentity, PROMOTION_STALE_MS, WorkspaceOwner,
-    clear_session_promoted, ensure_session, invoke_tool, is_session_promoted, now_ms,
-    parse_deployment_kind, parse_health_identity, provider_capabilities,
-    provider_container_capabilities, provider_tier, requires_container_wake, resolve_ensure_owner,
-    set_workspace_owner, should_hydrate_on_ensure, sync_workspace_payload, unpin_session,
-    workspace_owner_kernel,
+    clear_session_promoted, clear_session_vfs, ensure_session, invoke_tool, is_session_promoted,
+    now_ms, parse_deployment_kind, parse_health_identity, parse_workspace_owner,
+    provider_capabilities, provider_container_capabilities, provider_tier, requires_container_wake,
+    resolve_ensure_owner, set_workspace_owner, should_hydrate_on_ensure, sync_workspace_payload,
+    unpin_session, workspace_owner_kernel,
 };
 use crate::shell::ShellRunOutcome;
 use crate::workspace_router::{CfSandboxPlugin, SandboxBackend};
@@ -380,7 +380,7 @@ fn promotion_flag_persists_across_kernels_and_clears_on_reset() {
         assert!(!is_session_promoted(&light_ctx, "sess-p").await.unwrap());
         assert!(!is_session_promoted(&full_ctx, "sess-p").await.unwrap());
 
-        set_workspace_owner(&light_ctx, "sess-p", WorkspaceOwner::Container)
+        set_workspace_owner(&light_ctx, "sess-p", WorkspaceOwner::Container { reset_gen: 0 })
             .await
             .unwrap();
         assert!(is_session_promoted(&light_ctx, "sess-p").await.unwrap());
@@ -568,7 +568,7 @@ impl PluginInstance for FakeCfClearProvider {
             id: "test.cf.compute".to_owned(),
             version: "0.1.0".to_owned(),
             provides: vec![CF_COMPUTE_SERVICE.to_owned()],
-            requires: vec![services::STORAGE.to_owned()],
+            requires: vec![services::STORAGE.to_owned(), services::WORKSPACE.to_owned()],
         }
     }
 
@@ -600,6 +600,7 @@ impl PluginInstance for FakeCfClearProvider {
             self.backend.files.lock().unwrap().clear();
             let ctx = self.ctx.lock().unwrap().clone().unwrap();
             clear_session_promoted(&ctx, sid).await?;
+            clear_session_vfs(&ctx, sid).await?;
             Payload::json(&Value::Null)
         })
     }
@@ -660,7 +661,7 @@ fn mounted_router_switches_workspace_and_codemode_to_container_and_unpins_withou
         assert!(vfs_keys_before >= 1);
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Vfs
+            WorkspaceOwner::Vfs { reset_gen: 0 }
         );
 
         let shell_out: CodeModeRunRes = kernel
@@ -686,7 +687,7 @@ fn mounted_router_switches_workspace_and_codemode_to_container_and_unpins_withou
         assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Container
+            WorkspaceOwner::Container { reset_gen: 0 }
         );
 
         let read_seeded: ReadFileRes = kernel
@@ -778,7 +779,7 @@ fn mounted_router_switches_workspace_and_codemode_to_container_and_unpins_withou
         assert_eq!(cf_clear.clears.load(Ordering::SeqCst), 1);
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Vfs
+            WorkspaceOwner::Vfs { reset_gen: 1 }
         );
         assert!(backend.files.lock().unwrap().is_empty());
     });
@@ -835,7 +836,7 @@ fn xargs_external_command_triggers_needs_container_promotes_and_leaves_vfs_untou
         assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Container
+            WorkspaceOwner::Container { reset_gen: 0 }
         );
 
         let read_cksum: ReadFileRes = kernel
@@ -932,7 +933,7 @@ fn overlapping_write_file_during_paused_promote_lands_in_container_not_vfs() {
 
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Container
+            WorkspaceOwner::Container { reset_gen: 0 }
         );
         let container_files = backend.files.lock().unwrap().clone();
         assert_eq!(
@@ -1015,7 +1016,7 @@ fn paused_isolate_run_finishing_after_promoting_commits_nothing_and_returns_retr
         promote_fut.await.unwrap();
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Container
+            WorkspaceOwner::Container { reset_gen: 0 }
         );
         assert!(!backend.files.lock().unwrap().contains_key("stale-js.txt"));
         assert_eq!(vfs_entries(&storage), vfs_before);
@@ -1058,7 +1059,7 @@ fn stale_promoting_state_older_than_two_minutes_allows_next_promote_takeover() {
         assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Container
+            WorkspaceOwner::Container { reset_gen: 0 }
         );
         assert_eq!(
             backend.files.lock().unwrap().get("prep.txt").map(String::as_str),
@@ -1118,7 +1119,7 @@ fn js_with_container_backend_fails_before_promotion() {
         assert!(backend.exec_calls.lock().unwrap().is_empty());
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Vfs
+            WorkspaceOwner::Vfs { reset_gen: 0 }
         );
     });
 }
@@ -1199,7 +1200,7 @@ fn lost_hydrate_response_keeps_vfs_frozen_and_expired_write_file_recovers_to_con
             .unwrap();
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Container
+            WorkspaceOwner::Container { reset_gen: 0 }
         );
         let container_files = backend.files.lock().unwrap().clone();
         assert_eq!(
@@ -1229,8 +1230,9 @@ fn stale_promote_attempt_with_mismatched_since_does_not_finalize_newer_takeover(
         ));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(stale_fut.as_mut().poll(&mut cx).is_pending());
-        let WorkspaceOwner::Promoting { since: first_since } =
-            workspace_owner_kernel(&kernel, sid).await.unwrap()
+        let WorkspaceOwner::Promoting {
+            since: first_since, ..
+        } = workspace_owner_kernel(&kernel, sid).await.unwrap()
         else {
             panic!("expected Promoting state");
         };
@@ -1248,7 +1250,10 @@ fn stale_promote_attempt_with_mismatched_since_does_not_finalize_newer_takeover(
         );
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Promoting { since: newer_since }
+            WorkspaceOwner::Promoting {
+                since: newer_since,
+                reset_gen: 0,
+            }
         );
     });
 }
@@ -1259,9 +1264,16 @@ fn isolate_ensure_timing_out_on_promoting_returns_promotion_in_progress_not_isol
         let storage = Arc::new(SharedKvStorage::default());
         let ctx = boot_ctx_with_storage(Arc::clone(&storage));
         let sid = "sess-ensure-promoting";
-        set_workspace_owner(&ctx, sid, WorkspaceOwner::Promoting { since: now_ms() })
-            .await
-            .unwrap();
+        set_workspace_owner(
+            &ctx,
+            sid,
+            WorkspaceOwner::Promoting {
+                since: now_ms(),
+                reset_gen: 0,
+            },
+        )
+        .await
+        .unwrap();
 
         let err = resolve_ensure_owner(&ctx, sid, false, || async { Ok(()) })
             .await
@@ -1426,7 +1438,7 @@ fn code_exec_js_with_container_backend_refused_at_registry_admission_before_prom
         assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Vfs
+            WorkspaceOwner::Vfs { reset_gen: 0 }
         );
 
         let isolate_res: InvokeToolRes = kernel
@@ -1455,7 +1467,7 @@ fn code_exec_js_with_container_backend_refused_at_registry_admission_before_prom
         assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Vfs
+            WorkspaceOwner::Vfs { reset_gen: 0 }
         );
 
         let bash_res: InvokeToolRes = kernel
@@ -1484,7 +1496,7 @@ fn code_exec_js_with_container_backend_refused_at_registry_admission_before_prom
         assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Container
+            WorkspaceOwner::Container { reset_gen: 0 }
         );
     });
 }
@@ -1532,7 +1544,7 @@ fn isolate_only_backend_refuses_container_promotion_without_freezing_vfs() {
         assert_eq!(backend.promote_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             workspace_owner_kernel(&kernel, sid).await.unwrap(),
-            WorkspaceOwner::Vfs
+            WorkspaceOwner::Vfs { reset_gen: 0 }
         );
 
         let read_res: ReadFileRes = kernel
@@ -1551,4 +1563,227 @@ fn isolate_only_backend_refuses_container_promotion_without_freezing_vfs() {
             .unwrap();
         assert_eq!(read_res.content.as_deref(), Some("still-readable"));
     });
+}
+
+#[test]
+fn unpin_session_on_no_pin_unpromoted_session_clears_vfs_and_bumps_reset_gen() {
+    run(async {
+        let (kernel, storage, _backend, cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-unpinned-vfs";
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "draft.txt".to_owned(),
+                    content: "ephemeral".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!vfs_entries(&storage).is_empty());
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs { reset_gen: 0 }
+        );
+
+        unpin_session(&kernel, sid).await.unwrap();
+        assert_eq!(cf_clear.clears.load(Ordering::SeqCst), 1);
+        assert!(vfs_entries(&storage).is_empty());
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs { reset_gen: 1 }
+        );
+    });
+}
+
+#[test]
+fn clear_and_unpin_delete_stale_repo_hydration_seed_descriptor() {
+    run(async {
+        let (kernel, _storage, _backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-hydration-reset";
+        let seed = RepoHydration {
+            remote_url: Some("https://example.invalid/repo.git".to_owned()),
+            branch: Some("main".to_owned()),
+            commit: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned()),
+            bundle_base64: None,
+            patch: None,
+            untracked_files: BTreeMap::new(),
+        };
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "set_hydration",
+                Payload::json(&json!({ "session_id": sid, "hydration": seed })).unwrap(),
+            )
+            .await
+            .unwrap();
+        let before: Option<RepoHydration> = kernel
+            .call_service(
+                services::WORKSPACE,
+                "get_hydration",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert!(before.is_some());
+
+        kernel
+            .call_service(
+                CF_COMPUTE_SERVICE,
+                "clear",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap();
+        let after_clear: Option<RepoHydration> = kernel
+            .call_service(
+                services::WORKSPACE,
+                "get_hydration",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert!(after_clear.is_none());
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "set_hydration",
+                Payload::json(&json!({ "session_id": sid, "hydration": seed })).unwrap(),
+            )
+            .await
+            .unwrap();
+        unpin_session(&kernel, sid).await.unwrap();
+        let after_unpin: Option<RepoHydration> = kernel
+            .call_service(
+                services::WORKSPACE,
+                "get_hydration",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap()
+            .parse_json()
+            .unwrap();
+        assert!(after_unpin.is_none());
+    });
+}
+
+#[test]
+fn paused_isolate_run_finishing_after_clear_commits_nothing_and_returns_workspace_reset() {
+    run(async {
+        let (kernel, storage, backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let sid = "sess-clear-vs-js";
+
+        kernel
+            .call_service(
+                services::WORKSPACE,
+                "write_file",
+                Payload::json(&WriteFileReq {
+                    session_id: sid.to_owned(),
+                    path: "prep.txt".to_owned(),
+                    content: "seed-v1".to_owned(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        {
+            let mut writes = backend.isolate_js_writes.lock().unwrap();
+            writes.insert("prep.txt".to_owned(), "resurrected".to_owned());
+            writes.insert("new-after-clear.txt".to_owned(), "must-not-land".to_owned());
+        }
+        let (js_tx, js_rx) = futures_channel::oneshot::channel();
+        *backend.isolate_js_gate.lock().unwrap() = Some(js_rx);
+
+        let mut js_fut = Box::pin(kernel.call_service(
+            services::CODEMODE,
+            "run",
+            Payload::json(&CodeModeRunReq {
+                session_id: sid.to_owned(),
+                code: "fs.writeFile('new-after-clear.txt', 'must-not-land')".to_owned(),
+                language: "js".to_owned(),
+                backend: ExecBackendHint::Auto,
+                timeout_ms: None,
+                cwd: None,
+            })
+            .unwrap(),
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(js_fut.as_mut().poll(&mut cx).is_pending());
+
+        kernel
+            .call_service(
+                CF_COMPUTE_SERVICE,
+                "clear",
+                Payload::json(&json!({ "session_id": sid })).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(vfs_entries(&storage).is_empty());
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Vfs { reset_gen: 1 }
+        );
+
+        js_tx.send(()).unwrap();
+        let js_err = js_fut.await.unwrap_err();
+        assert!(
+            matches!(js_err, KernelError::Plugin { ref code, .. } if code == "workspace_reset")
+        );
+        assert!(vfs_entries(&storage).is_empty());
+    });
+}
+
+#[test]
+fn parse_workspace_owner_deserializes_legacy_records_without_reset_gen() {
+    assert_eq!(
+        parse_workspace_owner(None),
+        WorkspaceOwner::Vfs { reset_gen: 0 }
+    );
+    assert_eq!(
+        parse_workspace_owner(Some(json!({ "state": "vfs" }))),
+        WorkspaceOwner::Vfs { reset_gen: 0 }
+    );
+    assert_eq!(
+        parse_workspace_owner(Some(json!({ "state": "container" }))),
+        WorkspaceOwner::Container { reset_gen: 0 }
+    );
+    assert_eq!(
+        parse_workspace_owner(Some(json!({ "promoted": true }))),
+        WorkspaceOwner::Container { reset_gen: 0 }
+    );
+    assert_eq!(
+        parse_workspace_owner(Some(json!({ "state": "promoting", "since": 1234 }))),
+        WorkspaceOwner::Promoting {
+            since: 1234,
+            reset_gen: 0,
+        }
+    );
+    assert_eq!(
+        parse_workspace_owner(Some(json!({ "state": "vfs", "reset_gen": 7 }))),
+        WorkspaceOwner::Vfs { reset_gen: 7 }
+    );
+    assert_eq!(
+        parse_workspace_owner(Some(
+            json!({ "state": "promoting", "since": 5678, "reset_gen": 4 })
+        )),
+        WorkspaceOwner::Promoting {
+            since: 5678,
+            reset_gen: 4,
+        }
+    );
+    assert_eq!(
+        parse_workspace_owner(Some(json!({ "state": "container", "reset_gen": 9 }))),
+        WorkspaceOwner::Container { reset_gen: 9 }
+    );
 }

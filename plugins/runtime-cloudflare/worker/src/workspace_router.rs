@@ -225,33 +225,42 @@ impl<B: SandboxBackend> CfSandboxPlugin<B> {
                 "Cloudflare container binding is not configured",
             ));
         }
-        match compute_ops::workspace_owner(ctx, session_id).await? {
-            WorkspaceOwner::Container => return Ok(()),
-            WorkspaceOwner::Promoting { since } if !compute_ops::is_promotion_stale(since) => {
+        let reset_gen = match compute_ops::workspace_owner(ctx, session_id).await? {
+            WorkspaceOwner::Container { .. } => return Ok(()),
+            WorkspaceOwner::Promoting { since, .. } if !compute_ops::is_promotion_stale(since) => {
                 match compute_ops::wait_for_promotion_settle(ctx, session_id).await? {
-                    WorkspaceOwner::Container => return Ok(()),
-                    WorkspaceOwner::Promoting { since: s }
+                    WorkspaceOwner::Container { .. } => return Ok(()),
+                    WorkspaceOwner::Promoting { since: s, .. }
                         if !compute_ops::is_promotion_stale(s) =>
                     {
                         return Err(compute_ops::promotion_in_progress_err());
                     }
-                    WorkspaceOwner::Vfs | WorkspaceOwner::Promoting { .. } => {}
+                    other => other.reset_gen(),
                 }
             }
-            WorkspaceOwner::Vfs | WorkspaceOwner::Promoting { .. } => {}
-        }
+            other => other.reset_gen(),
+        };
         let claimed_since = compute_ops::now_ms();
         let promoting = WorkspaceOwner::Promoting {
             since: claimed_since,
+            reset_gen,
         };
         compute_ops::set_workspace_owner(ctx, session_id, promoting).await?;
         self.run_promotion_handoff(session_id).await?;
         match compute_ops::workspace_owner(ctx, session_id).await? {
-            WorkspaceOwner::Promoting { since } if since == claimed_since => {
-                compute_ops::set_workspace_owner(ctx, session_id, WorkspaceOwner::Container).await
+            WorkspaceOwner::Promoting {
+                since,
+                reset_gen: current_gen,
+            } if since == claimed_since && current_gen == reset_gen => {
+                compute_ops::set_workspace_owner(
+                    ctx,
+                    session_id,
+                    WorkspaceOwner::Container { reset_gen },
+                )
+                .await
             }
-            WorkspaceOwner::Container => Ok(()),
-            WorkspaceOwner::Promoting { .. } | WorkspaceOwner::Vfs => {
+            WorkspaceOwner::Container { .. } => Ok(()),
+            WorkspaceOwner::Promoting { .. } | WorkspaceOwner::Vfs { .. } => {
                 Err(compute_ops::promotion_in_progress_err())
             }
         }
@@ -344,7 +353,7 @@ async fn dispatch_promoted_workspace<B: SandboxBackend>(
                 files.into_iter().map(|(k, v)| (k, v.len())).collect();
             Payload::json(&json!({ "files": sizes }))
         }
-        "set_hydration" | "get_hydration" => {
+        "set_hydration" | "get_hydration" | "clear_hydration" => {
             plugin
                 .inner
                 .invoke_service(services::WORKSPACE, method, input)
@@ -412,7 +421,7 @@ async fn resolve_settled_owner<B: SandboxBackend>(
         }
         other => other,
     };
-    if let WorkspaceOwner::Promoting { since } = owner
+    if let WorkspaceOwner::Promoting { since, .. } = owner
         && compute_ops::is_promotion_stale(since)
     {
         plugin.promote(ctx, session_id).await?;
@@ -474,20 +483,32 @@ async fn run_isolate_exec<B: SandboxBackend>(
     }
 }
 
+async fn ensure_vfs_commit_owner(
+    ctx: &Context,
+    session_id: &str,
+    captured_reset_gen: u64,
+) -> Result<(), KernelError> {
+    match compute_ops::workspace_owner(ctx, session_id).await? {
+        WorkspaceOwner::Vfs { reset_gen } if reset_gen == captured_reset_gen => Ok(()),
+        WorkspaceOwner::Vfs { .. } => Err(compute_ops::workspace_reset_err()),
+        WorkspaceOwner::Promoting { .. } | WorkspaceOwner::Container { .. } => {
+            Err(compute_ops::promotion_in_progress_err())
+        }
+    }
+}
+
 async fn run_isolate_codemode<B: SandboxBackend>(
     plugin: &CfSandboxPlugin<B>,
     ctx: &Context,
     req: CodeModeRunReq,
+    captured_reset_gen: u64,
 ) -> Result<Payload, KernelError> {
+    let snap_req = SnapshotReq {
+        session_id: req.session_id.clone(),
+    };
     let snap: SnapshotRes = plugin
         .inner
-        .invoke_service(
-            services::WORKSPACE,
-            "snapshot",
-            Payload::json(&SnapshotReq {
-                session_id: req.session_id.clone(),
-            })?,
-        )
+        .invoke_service(services::WORKSPACE, "snapshot", Payload::json(&snap_req)?)
         .await?
         .parse_json()?;
     let hydration: Option<RepoHydration> = plugin
@@ -495,9 +516,7 @@ async fn run_isolate_codemode<B: SandboxBackend>(
         .invoke_service(
             services::WORKSPACE,
             "get_hydration",
-            Payload::json(&SnapshotReq {
-                session_id: req.session_id.clone(),
-            })?,
+            Payload::json(&snap_req)?,
         )
         .await?
         .parse_json()?;
@@ -519,9 +538,7 @@ async fn run_isolate_codemode<B: SandboxBackend>(
         }
         Err(err) => return Err(err),
     };
-    if compute_ops::workspace_owner(ctx, &req.session_id).await? != WorkspaceOwner::Vfs {
-        return Err(compute_ops::promotion_in_progress_err());
-    }
+    ensure_vfs_commit_owner(ctx, &req.session_id, captured_reset_gen).await?;
     let (files_modified, files_deleted) = commit_isolate_changes(
         plugin,
         &req.session_id,
@@ -551,14 +568,14 @@ async fn dispatch_codemode_run<B: SandboxBackend>(
         return Err(compute_ops::js_unavailable_after_promotion_err());
     }
     match resolve_settled_owner(plugin, ctx, &req.session_id).await? {
-        WorkspaceOwner::Container => run_promoted_codemode(plugin, req).await,
+        WorkspaceOwner::Container { .. } => run_promoted_codemode(plugin, req).await,
         WorkspaceOwner::Promoting { .. } => Err(compute_ops::promotion_in_progress_err()),
-        WorkspaceOwner::Vfs => {
+        WorkspaceOwner::Vfs { reset_gen } => {
             if req.backend == ExecBackendHint::Container {
                 plugin.promote(ctx, &req.session_id).await?;
                 return run_promoted_codemode(plugin, req).await;
             }
-            run_isolate_codemode(plugin, ctx, req).await
+            run_isolate_codemode(plugin, ctx, req, reset_gen).await
         }
     }
 }
@@ -614,7 +631,7 @@ async fn dispatch_exec<B: SandboxBackend>(
         return Err(compute_ops::js_unavailable_after_promotion_err());
     }
     let result = match resolve_settled_owner(plugin, ctx, &req.session_id).await? {
-        WorkspaceOwner::Container => {
+        WorkspaceOwner::Container { .. } => {
             if compute_ops::is_javascript_language(&req.language) {
                 return Err(compute_ops::js_unavailable_after_promotion_err());
             }
@@ -623,7 +640,7 @@ async fn dispatch_exec<B: SandboxBackend>(
         WorkspaceOwner::Promoting { .. } => {
             return Err(compute_ops::promotion_in_progress_err());
         }
-        WorkspaceOwner::Vfs => {
+        WorkspaceOwner::Vfs { .. } => {
             if req.backend == ExecBackendHint::Container {
                 plugin.promote(ctx, &req.session_id).await?;
                 plugin.backend.exec_container(&req).await?
@@ -646,7 +663,7 @@ async fn dispatch_workspace<B: SandboxBackend>(
         plugin.promote(ctx, &req.session_id).await?;
         return Payload::json(&Value::Null);
     }
-    if matches!(method, "set_hydration" | "get_hydration") {
+    if matches!(method, "set_hydration" | "get_hydration" | "clear_hydration") {
         return plugin
             .inner
             .invoke_service(services::WORKSPACE, method, input)
@@ -654,9 +671,11 @@ async fn dispatch_workspace<B: SandboxBackend>(
     }
     if let Some(session_id) = extract_session_id(&input) {
         return match resolve_settled_owner(plugin, ctx, &session_id).await? {
-            WorkspaceOwner::Container => dispatch_promoted_workspace(plugin, method, input).await,
+            WorkspaceOwner::Container { .. } => {
+                dispatch_promoted_workspace(plugin, method, input).await
+            }
             WorkspaceOwner::Promoting { .. } => Err(compute_ops::promotion_in_progress_err()),
-            WorkspaceOwner::Vfs => {
+            WorkspaceOwner::Vfs { .. } => {
                 plugin
                     .inner
                     .invoke_service(services::WORKSPACE, method, input)

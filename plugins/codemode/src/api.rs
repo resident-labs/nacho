@@ -3,7 +3,7 @@ use nacho_contracts::exec::{
 };
 use nacho_contracts::llm::ToolDef;
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::workspace::{
     DeleteFileReq, ListFilesReq, ListFilesRes, ReadFileReq, ReadFileRes, SnapshotReq, SnapshotRes,
     WriteFileReq,
@@ -46,6 +46,7 @@ pub(crate) async fn dispatch<H: Host>(
         (services::WORKSPACE, "file_sizes") => file_sizes(host, input).await,
         (services::WORKSPACE, "set_hydration") => set_hydration(host, input).await,
         (services::WORKSPACE, "get_hydration") => get_hydration(host, input).await,
+        (services::WORKSPACE, "clear_hydration") => clear_hydration(host, input).await,
         (services::CODEMODE, "tool_def") => tool_def(),
         (services::CODEMODE, "run") => run(host, input).await,
         _ => Err(unknown(service, method)),
@@ -68,6 +69,16 @@ async fn get_hydration<H: Host>(host: &H, input: Value) -> Result<Value, HostErr
     let request: GetHydrationReq = decode(input)?;
     let hydration = load_hydration(host, &request.session_id).await?;
     encode(&hydration)
+}
+
+async fn clear_hydration<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
+    let request: GetHydrationReq = decode(input)?;
+    let del = KvDeleteReq {
+        namespace: HYDRATION_NAMESPACE.to_owned(),
+        key: request.session_id,
+    };
+    call_void(host, services::STORAGE, "kv_delete", &del).await?;
+    Ok(Value::Null)
 }
 
 async fn load_hydration<H: Host>(
