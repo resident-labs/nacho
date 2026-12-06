@@ -143,6 +143,8 @@ pub struct GetThreadRuntimeReq {
 pub struct ThreadRuntimeRes {
     pub session_id: String,
     pub runtime_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_runtime_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

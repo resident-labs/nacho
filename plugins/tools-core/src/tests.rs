@@ -310,6 +310,7 @@ fn invoke(host: &FakeHost, name: &str, arguments: Value) -> InvokeToolRes {
         session_id: "s1".to_owned(),
         tool_name: name.to_owned(),
         arguments,
+        parent_call_id: None,
     };
     decode(call(host, "invoke", encode(&request).unwrap()).unwrap()).unwrap()
 }
@@ -321,6 +322,7 @@ fn list_defs(host: &FakeHost) -> ListToolsRes {
 fn list_defs_for(host: &FakeHost, session_id: &str) -> ListToolsRes {
     let req = ListToolsReq {
         session_id: Some(session_id.to_owned()),
+        parent_call_id: None,
     };
     decode(call(host, "list_defs", encode(&req).unwrap()).unwrap()).unwrap()
 }

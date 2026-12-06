@@ -157,6 +157,7 @@ async fn run<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
         workspace_files,
         backend: request.backend,
         timeout_ms,
+        cwd: request.cwd,
         hydration,
     };
     let result: ExecResult = call_json(host, services::EXEC, "exec", &exec_request).await?;

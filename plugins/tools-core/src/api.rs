@@ -64,7 +64,9 @@ async fn list_defs<H: Host>(host: &H, request: ListToolsReq) -> Result<Value, Ho
             tools.push(stored.def);
         }
     }
-    if let Some(session_id) = request.session_id.as_deref() {
+    if execute::normalized_parent_call_id(request.parent_call_id.as_deref()).is_some() {
+        tools.retain(|tool| tool.name != "code_exec");
+    } else if let Some(session_id) = request.session_id.as_deref() {
         let mode = store::session_tool_mode(host, session_id).await;
         if mode != ToolMode::All {
             tools.retain(|tool| mode.allows_tool(&tool.name));

@@ -158,6 +158,7 @@ fn call_tool(host: &FakeHost, name: &str, arguments: Value) -> Result<InvokeTool
         session_id: "sess-1".to_owned(),
         tool_name: name.to_owned(),
         arguments,
+        parent_call_id: None,
     };
     let raw = run(api::dispatch(
         host,

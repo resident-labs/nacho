@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::projects::{
@@ -16,8 +17,8 @@ use serde_json::Value;
 
 use crate::args::{
     CODE_EXEC, CodeArgs, EDIT_FILE, EditArgs, LIST_FILES, ListArgs, READ_FILE, RUN_COMMAND,
-    ReadArgs, RunArgs, SEARCH_FILES, SearchArgs, WRITE_FILE, WriteArgs, diff_counts, parse_backend,
-    slice_lines,
+    ReadArgs, RunArgs, SEARCH_FILES, SearchArgs, WRITE_FILE, WriteArgs, diff_counts,
+    normalized_cwd, parse_backend, slice_lines,
 };
 use crate::host::{Host, HostError, call_json, call_void, decode};
 
@@ -401,14 +402,23 @@ fn search_result(query: &str, hits: &[SearchHit]) -> InvokeToolRes {
     }
 }
 
+fn resolve_local_cwd(root_path: &str, requested: Option<&str>) -> String {
+    match requested {
+        Some(cwd) if Path::new(cwd).is_absolute() => cwd.to_owned(),
+        Some(cwd) => Path::new(root_path).join(cwd).to_string_lossy().into_owned(),
+        None => root_path.to_owned(),
+    }
+}
+
 async fn run_command_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
     let args: RunArgs = decode_args(&request.arguments)?;
+    let cwd = normalized_cwd(args.cwd.as_deref());
     if let Some(project) = project_info(host, &request.session_id).await {
         let local = ShellRunReq {
-            cwd: project.root_path,
+            cwd: resolve_local_cwd(&project.root_path, cwd.as_deref()),
             command: args.command.clone(),
             timeout_ms: args.timeout_ms,
             session_id: Some(request.session_id.clone()),
@@ -426,6 +436,7 @@ async fn run_command_tool<H: Host>(
         language: "shell".to_owned(),
         backend: parse_backend(args.backend.as_deref()),
         timeout_ms: args.timeout_ms,
+        cwd,
     };
     let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &code).await?;
     Ok(code_result(&response, args.description.as_deref()))
@@ -462,6 +473,7 @@ async fn code_exec_tool<H: Host>(
         language: args.language.unwrap_or_else(|| "nacho-script".to_owned()),
         backend: parse_backend(args.backend.as_deref()),
         timeout_ms: args.timeout_ms,
+        cwd: normalized_cwd(args.cwd.as_deref()),
     };
     let response: CodeModeRunRes = call_json(host, services::CODEMODE, "run", &code).await?;
     Ok(code_result(&response, args.description.as_deref()))

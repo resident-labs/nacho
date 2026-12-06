@@ -90,10 +90,13 @@ async fn get_thread_runtime<H: Host>(
     request: GetThreadRuntimeReq,
 ) -> Result<Value, HostError> {
     let (runtimes, default_id) = snapshot(host).await?;
-    let runtime_id = thread_runtime_id(host, &runtimes, &default_id, &request.session_id).await?;
+    let assigned_runtime_id: Option<String> =
+        store::get(host, THREADS_NAMESPACE, &request.session_id).await?;
+    let runtime_id = effective_thread_runtime_id(&runtimes, &default_id, assigned_runtime_id.as_deref());
     encode(&ThreadRuntimeRes {
         session_id: request.session_id,
         runtime_id,
+        assigned_runtime_id,
     })
 }
 
@@ -231,19 +234,17 @@ fn pick_target(
         .ok_or_else(|| HostError::new("no_runtimes", "no runtime targets are registered"))
 }
 
-async fn thread_runtime_id<H: Host>(
-    host: &H,
+fn effective_thread_runtime_id(
     runtimes: &[RuntimeTarget],
     default_id: &str,
-    session_id: &str,
-) -> Result<String, HostError> {
-    let assigned: Option<String> = store::get(host, THREADS_NAMESPACE, session_id).await?;
+    assigned: Option<&str>,
+) -> String {
     if let Some(assigned) = assigned
         && runtimes.iter().any(|target| target.id == assigned)
     {
-        return Ok(assigned);
+        return assigned.to_owned();
     }
-    Ok(default_id.to_owned())
+    default_id.to_owned()
 }
 
 async fn snapshot<H: Host>(host: &H) -> Result<(Vec<RuntimeTarget>, String), HostError> {

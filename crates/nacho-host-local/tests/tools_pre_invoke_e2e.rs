@@ -196,6 +196,7 @@ async fn invoke_github(kernel: &Kernel, args: Value) -> Result<InvokeToolRes, Bo
         session_id: "s1".to_owned(),
         tool_name: GITHUB_TOOL.to_owned(),
         arguments: args,
+        parent_call_id: None,
     };
     let out = kernel
         .call_service(services::TOOLS, "invoke", Payload::json(&req)?)

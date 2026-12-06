@@ -8,6 +8,13 @@ pub fn should_reset_container(state: ComputeState) -> bool {
     matches!(state, ComputeState::Awake | ComputeState::Waking)
 }
 
+pub fn effective_cwd(session_cwd: &str, requested_cwd: Option<&str>) -> String {
+    requested_cwd
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map_or_else(|| session_cwd.to_owned(), str::to_owned)
+}
+
 pub async fn invoke_tool(
     ctx: &Context,
     request: &InvokeToolReq,
@@ -48,6 +55,9 @@ mod tests {
     use std::future::Future;
     use std::sync::{Arc, Mutex};
 
+    use nacho_codemode::CodeModeNativePlugin;
+    use nacho_contracts::exec::{ExecBackendHint, ExecRequest, ExecResult};
+    use nacho_contracts::storage::{KvGetRes, KvListRes};
     use nacho_contracts::workspace::{ReadFileReq, ReadFileRes, WriteFileReq};
     use nacho_kernel::{BoxFuture, Kernel, Manifest, PluginInstance};
     use serde_json::{Value, json};
@@ -176,6 +186,7 @@ mod tests {
             session_id: "s1".to_owned(),
             tool_name: "edit_file".to_owned(),
             arguments: json!({ "path": "app.rs", "old_text": "", "new_text": "x" }),
+            parent_call_id: None,
         };
         let err = run(invoke_tool(&ctx, &req)).unwrap_err();
         assert!(matches!(err, KernelError::Plugin { ref code, .. } if code == "invalid_arguments"));
@@ -201,5 +212,138 @@ mod tests {
         *ws.fail_delete.lock().unwrap() = true;
         let err = run(clear_session_vfs(&ctx, "s1")).unwrap_err();
         assert!(matches!(err, KernelError::Plugin { ref code, .. } if code == "delete_failed"));
+    }
+
+    #[derive(Default)]
+    struct FakeStorage;
+
+    impl PluginInstance for FakeStorage {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: "test.storage".to_owned(),
+                version: "0.1.0".to_owned(),
+                provides: vec![services::STORAGE.to_owned()],
+                requires: Vec::new(),
+            }
+        }
+
+        fn mount<'a>(
+            &'a self,
+            ctx: Context,
+            _config: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                let _ = ctx.provide_service(services::STORAGE)?;
+                Ok(())
+            })
+        }
+
+        fn invoke_service<'a>(
+            &'a self,
+            _service: &'a str,
+            method: &'a str,
+            _input: Payload,
+        ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+            Box::pin(async move {
+                match method {
+                    "kv_get" => Payload::json(&KvGetRes { value: None }),
+                    "kv_list" => Payload::json(&KvListRes {
+                        entries: Vec::new(),
+                    }),
+                    "kv_put" | "kv_delete" => Payload::json(&Value::Null),
+                    other => Err(KernelError::plugin("unknown_method", other)),
+                }
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeExec {
+        last_req: Mutex<Option<ExecRequest>>,
+    }
+
+    impl PluginInstance for FakeExec {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: "test.exec".to_owned(),
+                version: "0.1.0".to_owned(),
+                provides: vec![services::EXEC.to_owned()],
+                requires: Vec::new(),
+            }
+        }
+
+        fn mount<'a>(
+            &'a self,
+            ctx: Context,
+            _config: Payload,
+        ) -> BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                let _ = ctx.provide_service(services::EXEC)?;
+                Ok(())
+            })
+        }
+
+        fn invoke_service<'a>(
+            &'a self,
+            _service: &'a str,
+            method: &'a str,
+            input: Payload,
+        ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+            Box::pin(async move {
+                if method != "exec" {
+                    return Err(KernelError::plugin("unknown_method", method));
+                }
+                let req: ExecRequest = input.parse_json()?;
+                *self.last_req.lock().unwrap() = Some(req);
+                Payload::json(&ExecResult {
+                    stdout: "ok".to_owned(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                    file_changes: BTreeMap::new(),
+                    deleted_files: Vec::new(),
+                    backend_used: "cf-container".to_owned(),
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn effective_cwd_prefers_explicit_request_over_session_cwd() {
+        assert_eq!(effective_cwd("old", Some("packages/app")), "packages/app");
+        assert_eq!(effective_cwd("old", Some("  ")), "old");
+        assert_eq!(effective_cwd("old", None), "old");
+    }
+
+    #[test]
+    fn invoke_tool_run_command_preserves_cwd_and_container_backend() {
+        let kernel = Kernel::new();
+        let exec = Arc::new(FakeExec::default());
+        let cap = Arc::new(CaptureCtx {
+            ctx: Mutex::new(None),
+        });
+        run(kernel.register_plugin(Arc::new(FakeStorage), Payload::empty())).unwrap();
+        run(kernel.register_plugin(exec.clone(), Payload::empty())).unwrap();
+        run(kernel.register_plugin(Arc::new(CodeModeNativePlugin::new()), Payload::empty()))
+            .unwrap();
+        run(kernel.register_plugin(cap.clone(), Payload::empty())).unwrap();
+        let ctx = cap.ctx.lock().unwrap().clone().unwrap();
+
+        let req = InvokeToolReq {
+            session_id: "s1".to_owned(),
+            tool_name: "run_command".to_owned(),
+            arguments: json!({
+                "command": "pwd",
+                "cwd": "packages/app",
+                "backend": "container"
+            }),
+            parent_call_id: None,
+        };
+        let res = run(invoke_tool(&ctx, &req)).unwrap();
+        assert!(res.ok);
+        assert_eq!(res.backend_used.as_deref(), Some("cf-container"));
+        let sent = exec.last_req.lock().unwrap().clone().unwrap();
+        assert_eq!(sent.language, "shell");
+        assert_eq!(sent.cwd.as_deref(), Some("packages/app"));
+        assert_eq!(sent.backend, ExecBackendHint::Container);
     }
 }

@@ -40,6 +40,8 @@ pub struct ExecRequest {
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hydration: Option<RepoHydration>,
 }
 
@@ -82,6 +84,8 @@ pub struct CodeModeRunReq {
     pub backend: ExecBackendHint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

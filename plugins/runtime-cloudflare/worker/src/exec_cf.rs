@@ -9,6 +9,7 @@ use serde::Serialize;
 use wasm_bindgen::JsValue;
 use worker::{Env, Headers, Method, Request, RequestInit};
 
+use crate::compute_ops;
 use crate::container_cf::{
     self, CONTAINER_BACKEND, ExecContext, await_js, call_js, is_available, js_message,
     lookup_binding,
@@ -299,7 +300,9 @@ impl CfExecRouterPlugin {
                 CONTAINER_BACKEND,
             ));
         }
-        let (cwd, env_vars, pending_deletes, synced_hashes) = self.session_ctx(&req.session_id);
+        let (session_cwd, env_vars, pending_deletes, synced_hashes) =
+            self.session_ctx(&req.session_id);
+        let cwd = compute_ops::effective_cwd(&session_cwd, req.cwd.as_deref());
         let exec_ctx = ExecContext {
             cwd: &cwd,
             env_vars: &env_vars,
@@ -336,7 +339,8 @@ impl CfExecRouterPlugin {
                 backend_used: "cf-shell".to_owned(),
             });
         }
-        let (cwd, env_vars, _, _) = self.session_ctx(&req.session_id);
+        let (session_cwd, env_vars, _, _) = self.session_ctx(&req.session_id);
+        let cwd = compute_ops::effective_cwd(&session_cwd, req.cwd.as_deref());
         let abort_on_missing = req.backend == ExecBackendHint::Auto;
         let outcome = shell::run_stateful(&req, cwd, env_vars, abort_on_missing).await;
         if outcome.missing_command.is_some()
