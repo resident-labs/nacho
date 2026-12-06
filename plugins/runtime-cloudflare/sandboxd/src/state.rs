@@ -12,6 +12,7 @@ use tokio::sync::RwLock;
 pub const MAX_SYNC_FILE_BYTES: u64 = 512 * 1024;
 pub const SKIP_DIRS: [&str; 6] = ["target", ".git", "node_modules", ".wrangler", "dist", "build"];
 static BOOT_SEQ: AtomicU64 = AtomicU64::new(1);
+static WORKSPACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -21,23 +22,25 @@ pub struct AppState {
     pub generation: String,
     pub started_at: Instant,
     pub inner: Arc<RwLock<SandboxMeta>>,
+    pub workspace_lock: Arc<RwLock<()>>,
 }
 
 #[derive(Default)]
 pub struct SandboxMeta {
     pub hydrated: bool,
+    pub workspace_id: Option<String>,
     pub baseline_hashes: BTreeMap<String, u64>,
 }
 
-fn new_boot_generation() -> String {
-    let seq = BOOT_SEQ.fetch_add(1, Ordering::Relaxed);
+fn new_unique_id(prefix: &str, counter: &AtomicU64) -> String {
+    let seq = counter.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let hi = RandomState::new().hash_one((nanos, pid, seq));
     let lo = RandomState::new().hash_one((seq, pid, nanos));
-    format!("boot-{hi:016x}{lo:016x}")
+    format!("{prefix}-{hi:016x}{lo:016x}")
 }
 
 impl AppState {
@@ -46,17 +49,32 @@ impl AppState {
             workspace_dir,
             cargo_home,
             persist_dir,
-            generation: new_boot_generation(),
+            generation: new_unique_id("boot", &BOOT_SEQ),
             started_at: Instant::now(),
             inner: Arc::new(RwLock::new(SandboxMeta::default())),
+            workspace_lock: Arc::new(RwLock::new(())),
         }
     }
 
-    pub async fn mark_hydrated(&self) {
+    pub async fn invalidate_workspace_id(&self) {
+        let mut guard = self.inner.write().await;
+        guard.hydrated = false;
+        guard.workspace_id = None;
+        guard.baseline_hashes.clear();
+    }
+
+    pub async fn mark_hydrated(&self) -> String {
         let hashes = scan_workspace_hashes(&self.workspace_dir);
+        let id = new_unique_id("ws", &WORKSPACE_SEQ);
         let mut guard = self.inner.write().await;
         guard.hydrated = true;
+        guard.workspace_id = Some(id.clone());
         guard.baseline_hashes = hashes;
+        id
+    }
+
+    pub async fn workspace_id(&self) -> Option<String> {
+        self.inner.read().await.workspace_id.clone()
     }
 
     pub async fn refresh_baseline(&self) {

@@ -235,6 +235,25 @@ async fn handle_import_workspace(
     Payload::json(&json!({ "ok": true }))
 }
 
+async fn handle_status(env: &Env, req: ComputeSessionReq) -> Result<Payload, KernelError> {
+    let (status, generation, workspace_id) = match container_cf::status_info(env, &req.session_id).await
+    {
+        Ok(info) => (info.status, info.generation, info.workspace_id),
+        Err(_) => (container_cf::status(env, &req.session_id).await, None, None),
+    };
+    let mut val = serde_json::to_value(&status)
+        .map_err(|e| KernelError::Serialization(e.to_string()))?;
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(gen_id) = generation {
+            obj.insert("generation".to_owned(), Value::String(gen_id));
+        }
+        if let Some(ws_id) = workspace_id {
+            obj.insert("workspace_id".to_owned(), Value::String(ws_id));
+        }
+    }
+    Payload::json(&val)
+}
+
 async fn dispatch(
     plugin: &ComputeCfPlugin,
     method: &str,
@@ -245,10 +264,7 @@ async fn dispatch(
         "capacity" => Payload::json(&capacity_res()),
         "ensure" => handle_ensure(&plugin.env, input.parse_json()?).await,
         "invoke_tool" => handle_invoke(&ctx, input.parse_json()?).await,
-        "status" => {
-            let req: ComputeSessionReq = input.parse_json()?;
-            Payload::json(&container_cf::status(&plugin.env, &req.session_id).await)
-        }
+        "status" => handle_status(&plugin.env, input.parse_json()?).await,
         "sleep" => {
             let req: ComputeSessionReq = input.parse_json()?;
             let status = container_cf::sleep(&plugin.env, &req.session_id)

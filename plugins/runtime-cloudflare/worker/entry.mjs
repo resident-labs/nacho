@@ -8,6 +8,34 @@ const READY_TIMEOUT_MS = 20_000;
 const READY_POLL_MS = 150;
 const SESSION_ID_KEY = "session_id";
 const CARGO_CACHE_KEY = "cache/cargo.tar.zst";
+const WS_FORWARD_HEADERS = [
+  "upgrade",
+  "connection",
+  "sec-websocket-key",
+  "sec-websocket-version",
+  "sec-websocket-protocol",
+  "sec-websocket-extensions",
+];
+
+function normalizeCloseCode(code) {
+  if (code === 1005) {
+    return 1000;
+  }
+  if (
+    typeof code !== "number" ||
+    !Number.isInteger(code) ||
+    code < 1000 ||
+    code > 4999 ||
+    code === 1004 ||
+    code === 1006 ||
+    code === 1014 ||
+    code === 1015 ||
+    (code >= 1016 && code <= 2999)
+  ) {
+    return 1011;
+  }
+  return code;
+}
 
 function sanitizeKeyPart(raw) {
   return String(raw || "")
@@ -21,6 +49,7 @@ export class SandboxContainer extends DurableObject {
     super(ctx, env);
     this.hydrated = false;
     this.generation = null;
+    this.workspaceId = null;
     this.inFlight = 0;
     this.sessionId = null;
     const container = ctx.container;
@@ -180,13 +209,26 @@ export class SandboxContainer extends DurableObject {
     try {
       const port = container.getTcpPort(SANDBOX_PORT);
       const resp = await port.fetch(new Request("http://sandbox.internal/health"));
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data && typeof data.generation === "string" && data.generation.length > 0) {
-          this.generation = data.generation;
-        }
+      if (!resp.ok) {
+        this.generation = null;
+        this.workspaceId = null;
+        return;
       }
-    } catch (_) {}
+      const data = await resp.json().catch(() => null);
+      if (data && typeof data.generation === "string" && data.generation.length > 0) {
+        this.generation = data.generation;
+      } else {
+        this.generation = null;
+      }
+      if (data && typeof data.workspace_id === "string" && data.workspace_id.length > 0) {
+        this.workspaceId = data.workspace_id;
+      } else {
+        this.workspaceId = null;
+      }
+    } catch (_) {
+      this.generation = null;
+      this.workspaceId = null;
+    }
   }
 
   async waitUntilReady(container) {
@@ -199,6 +241,11 @@ export class SandboxContainer extends DurableObject {
           const data = await resp.json().catch(() => null);
           if (data && typeof data.generation === "string" && data.generation.length > 0) {
             this.generation = data.generation;
+          }
+          if (data && typeof data.workspace_id === "string" && data.workspace_id.length > 0) {
+            this.workspaceId = data.workspace_id;
+          } else {
+            this.workspaceId = null;
           }
           return;
         }
@@ -222,6 +269,167 @@ export class SandboxContainer extends DurableObject {
     }
     this.hydrated = false;
     this.generation = null;
+    this.workspaceId = null;
+  }
+
+  async handleFileExport(request) {
+    const container = this.ctx.container;
+    if (!container || !container.running) {
+      return Response.json(
+        {
+          error: "sandbox_unavailable",
+          message: "Sandbox container is not awake",
+        },
+        { status: 409 }
+      );
+    }
+    const expectedGen = (request.headers.get("x-nacho-expected-generation") || "").trim();
+    const expectedWs = (request.headers.get("x-nacho-expected-workspace-id") || "").trim();
+    if (!expectedGen || !expectedWs) {
+      return Response.json(
+        {
+          error: "invalid_input",
+          message: "expected_generation and expected_workspace_id are required",
+        },
+        { status: 400 }
+      );
+    }
+    this.inFlight += 1;
+    try {
+      const port = container.getTcpPort(SANDBOX_PORT);
+      const body = await request.text();
+      const proxied = new Request("http://sandbox.internal/files/export", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body,
+      });
+      const resp = await port.fetch(proxied);
+      await this.renewTimeout(container);
+      return resp;
+    } finally {
+      this.inFlight = Math.max(0, this.inFlight - 1);
+    }
+  }
+
+  async handleExecWs(request) {
+    const upgrade = request.headers.get("upgrade");
+    if (!upgrade || upgrade.toLowerCase() !== "websocket") {
+      return Response.json(
+        { error: "upgrade_required", message: "WebSocket upgrade required" },
+        { status: 426 }
+      );
+    }
+    const expected = (request.headers.get("x-nacho-expected-generation") || "").trim();
+    if (!expected) {
+      return Response.json(
+        {
+          error: "invalid_input",
+          message: "x-nacho-expected-generation header is required",
+        },
+        { status: 400 }
+      );
+    }
+    const container = this.ctx.container;
+    if (!container || !container.running) {
+      return Response.json(
+        {
+          error: "sandbox_unavailable",
+          message: "Sandbox container is not awake",
+        },
+        { status: 409 }
+      );
+    }
+    this.inFlight += 1;
+    let ticker = null;
+    try {
+      const port = container.getTcpPort(SANDBOX_PORT);
+      const wsHeaders = new Headers();
+      for (const name of WS_FORWARD_HEADERS) {
+        const val = request.headers.get(name);
+        if (val) {
+          wsHeaders.set(name, val);
+        }
+      }
+      wsHeaders.set("x-nacho-expected-generation", expected);
+      const proxied = new Request("http://sandbox.internal/exec/ws", {
+        method: "GET",
+        headers: wsHeaders,
+      });
+      ticker = setInterval(() => {
+        void this.renewTimeout(container);
+      }, RENEW_INTERVAL_MS);
+      const upstream = await port.fetch(proxied);
+      if (upstream.status !== 101 || !upstream.webSocket) {
+        clearInterval(ticker);
+        this.inFlight = Math.max(0, this.inFlight - 1);
+        return upstream;
+      }
+      const containerWs = upstream.webSocket;
+      const daemonGen = upstream.headers.get("x-nacho-sandbox-generation");
+      containerWs.accept();
+      const pair = new WebSocketPair();
+      const [clientWs, hostWs] = Object.values(pair);
+      hostWs.accept();
+      let closed = false;
+      const closeBoth = (code = 1000, reason = "closed") => {
+        if (closed) {
+          return;
+        }
+        closed = true;
+        clearInterval(ticker);
+        this.inFlight = Math.max(0, this.inFlight - 1);
+        void this.renewTimeout(container);
+        const safeCode = normalizeCloseCode(code);
+        const safeReason = typeof reason === "string" ? reason.slice(0, 120) : "closed";
+        try {
+          hostWs.close(safeCode, safeReason);
+        } catch (_) {}
+        try {
+          containerWs.close(safeCode, safeReason);
+        } catch (_) {}
+      };
+      hostWs.addEventListener("message", (event) => {
+        try {
+          containerWs.send(event.data);
+        } catch (_) {
+          closeBoth(1011, "upstream_send_failed");
+        }
+      });
+      containerWs.addEventListener("message", (event) => {
+        try {
+          hostWs.send(event.data);
+        } catch (_) {
+          closeBoth(1011, "client_send_failed");
+        }
+      });
+      hostWs.addEventListener("close", (event) => {
+        closeBoth(event.code, event.reason || "host_closed");
+      });
+      hostWs.addEventListener("error", () => {
+        closeBoth(1011, "host_error");
+      });
+      containerWs.addEventListener("close", (event) => {
+        closeBoth(event.code, event.reason || "container_closed");
+      });
+      containerWs.addEventListener("error", () => {
+        closeBoth(1011, "container_error");
+      });
+      const respHeaders = new Headers();
+      if (daemonGen) {
+        respHeaders.set("x-nacho-sandbox-generation", daemonGen);
+      }
+      return new Response(null, {
+        status: 101,
+        webSocket: clientWs,
+        headers: respHeaders,
+      });
+    } catch (error) {
+      if (ticker) {
+        clearInterval(ticker);
+      }
+      this.inFlight = Math.max(0, this.inFlight - 1);
+      throw error;
+    }
   }
 
   async fetch(request) {
@@ -234,6 +442,7 @@ export class SandboxContainer extends DurableObject {
           instance_size: null,
           hydrated: false,
           generation: null,
+          workspace_id: null,
           r2_enabled: Boolean(this.r2Bucket()),
           detail: "Zero-container isolate (deploy with [[containers]] to enable Linux builds)",
         });
@@ -242,7 +451,8 @@ export class SandboxContainer extends DurableObject {
       if (!running) {
         this.hydrated = false;
         this.generation = null;
-      } else if (!this.generation) {
+        this.workspaceId = null;
+      } else {
         await this.refreshHealthGeneration(this.ctx.container);
       }
       const r2Tag = this.r2Bucket() ? " · R2 persist" : "";
@@ -251,6 +461,7 @@ export class SandboxContainer extends DurableObject {
         instance_size: this.instanceSize(),
         hydrated: running && this.hydrated,
         generation: running ? this.generation : null,
+        workspace_id: running ? this.workspaceId : null,
         r2_enabled: Boolean(this.r2Bucket()),
         detail: running
           ? this.hydrated
@@ -267,23 +478,39 @@ export class SandboxContainer extends DurableObject {
       }
       this.hydrated = false;
       this.generation = null;
+      this.workspaceId = null;
       await this.ctx.storage.deleteAlarm();
       return Response.json({ ok: true, state: "sleeping" });
     }
-    const container = await this.ensureRunning();
-    const port = container.getTcpPort(SANDBOX_PORT);
-    const targetUrl = `http://sandbox.internal${url.pathname}${url.search}`;
-    const proxied = new Request(targetUrl, request);
+    if (url.pathname === "/__sandbox/files/export") {
+      return this.handleFileExport(request);
+    }
+    if (url.pathname === "/exec/ws") {
+      return this.handleExecWs(request);
+    }
     this.inFlight += 1;
-    const ticker = setInterval(() => {
-      void this.renewTimeout(container);
-    }, RENEW_INTERVAL_MS);
+    let ticker = null;
     try {
+      const container = await this.ensureRunning();
+      const port = container.getTcpPort(SANDBOX_PORT);
+      const targetUrl = `http://sandbox.internal${url.pathname}${url.search}`;
+      const headers = new Headers(request.headers);
+      headers.delete("authorization");
+      const hasBody = request.method !== "GET" && request.method !== "HEAD";
+      const proxied = new Request(targetUrl, {
+        method: request.method,
+        headers,
+        body: hasBody ? request.body : undefined,
+      });
+      ticker = setInterval(() => {
+        void this.renewTimeout(container);
+      }, RENEW_INTERVAL_MS);
       const response = await port.fetch(proxied);
       if (url.pathname === "/hydrate" && response.ok) {
         this.hydrated = true;
       } else if (url.pathname === "/reset" && response.ok) {
         this.hydrated = false;
+        this.workspaceId = null;
       }
       if (url.pathname === "/exec/stream" && response.body) {
         const { readable, writable } = new TransformStream();
@@ -304,7 +531,9 @@ export class SandboxContainer extends DurableObject {
       await this.renewTimeout(container);
       return response;
     } catch (error) {
-      clearInterval(ticker);
+      if (ticker) {
+        clearInterval(ticker);
+      }
       this.inFlight = Math.max(0, this.inFlight - 1);
       throw error;
     }

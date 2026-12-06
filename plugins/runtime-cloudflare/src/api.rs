@@ -673,7 +673,7 @@ where
     }
 }
 
-fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
+pub(crate) fn http_status_error(url: &str, status: u16, body: &str) -> HostError {
     if let Ok(parsed) = serde_json::from_str::<Value>(body)
         && let Some(code) = parsed.get("code").and_then(Value::as_str)
     {

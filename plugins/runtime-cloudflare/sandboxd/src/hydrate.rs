@@ -44,14 +44,29 @@ pub struct HydrateRes {
     pub files_written: usize,
     pub files_deleted: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+}
+
+fn has_git_source(req: &HydrateReq) -> bool {
+    req.bundle_base64
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || req
+            .remote_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
 }
 
 pub async fn hydrate(
     State(state): State<AppState>,
     Json(req): Json<HydrateReq>,
 ) -> Result<(StatusCode, Json<HydrateRes>), (StatusCode, String)> {
+    let _ws_guard = state.workspace_lock.write().await;
+    state.invalidate_workspace_id().await;
     fs::create_dir_all(&state.workspace_dir).map_err(internal_err)?;
+    let requested_source = has_git_source(&req);
     let (source_ok, mut warning) = hydrate_git_source(&state.workspace_dir, &req).await;
     if let Some(patch) = req.patch.as_deref().filter(|s| !s.trim().is_empty())
         && let Err(err) = apply_patch(&state.workspace_dir, patch).await
@@ -61,7 +76,7 @@ pub async fn hydrate(
     let (written, deleted) = apply_overlay(&state.workspace_dir, &req.files, &req.deleted_files)
         .map_err(internal_err)?;
     let has_files = workspace_has_entries(&state.workspace_dir);
-    if !source_ok && !has_files && warning.is_some() {
+    if !source_ok && warning.is_some() && (requested_source || !has_files) {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(HydrateRes {
@@ -69,6 +84,7 @@ pub async fn hydrate(
                 hydrated: false,
                 files_written: written,
                 files_deleted: deleted,
+                workspace_id: None,
                 warning,
             }),
         ));
@@ -76,7 +92,7 @@ pub async fn hydrate(
     if has_files && !state.workspace_dir.join(".git").exists() {
         let _ = init_baseline_git(&state.workspace_dir, req.branch.as_deref()).await;
     }
-    state.mark_hydrated().await;
+    let workspace_id = state.mark_hydrated().await;
     Ok((
         StatusCode::OK,
         Json(HydrateRes {
@@ -84,6 +100,7 @@ pub async fn hydrate(
             hydrated: true,
             files_written: written,
             files_deleted: deleted,
+            workspace_id: Some(workspace_id),
             warning,
         }),
     ))
@@ -136,6 +153,7 @@ pub async fn sync(
     State(state): State<AppState>,
     Json(req): Json<SyncReq>,
 ) -> Result<Json<HydrateRes>, (StatusCode, String)> {
+    let _ws_guard = state.workspace_lock.write().await;
     fs::create_dir_all(&state.workspace_dir).map_err(internal_err)?;
     let (written, deleted) = apply_overlay(&state.workspace_dir, &req.files, &req.deleted_files)
         .map_err(internal_err)?;
@@ -147,20 +165,21 @@ pub async fn sync(
         hydrated: state.is_hydrated().await,
         files_written: written,
         files_deleted: deleted,
+        workspace_id: state.workspace_id().await,
         warning: None,
     }))
 }
 
 pub async fn reset(State(state): State<AppState>) -> Result<Json<HydrateRes>, (StatusCode, String)> {
+    let _ws_guard = state.workspace_lock.write().await;
+    state.invalidate_workspace_id().await;
     clear_workspace(&state.workspace_dir).map_err(internal_err)?;
-    let mut guard = state.inner.write().await;
-    guard.hydrated = false;
-    guard.baseline_hashes.clear();
     Ok(Json(HydrateRes {
         ok: true,
         hydrated: false,
         files_written: 0,
         files_deleted: 0,
+        workspace_id: None,
         warning: None,
     }))
 }

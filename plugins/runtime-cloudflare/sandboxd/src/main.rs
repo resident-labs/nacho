@@ -1,10 +1,12 @@
 mod changes;
 mod exec;
+mod export;
 mod hydrate;
 mod state;
 mod storage;
 #[cfg(test)]
 mod tests;
+mod ws_exec;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -22,6 +24,8 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 struct HealthRes {
     ok: bool,
     generation: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<String>,
     workspace: String,
     persist_dir: String,
     hydrated: bool,
@@ -32,6 +36,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthRes> {
     Json(HealthRes {
         ok: true,
         generation: state.generation.clone(),
+        workspace_id: state.workspace_id().await,
         workspace: state.workspace_dir.to_string_lossy().into_owned(),
         persist_dir: state.persist_dir.to_string_lossy().into_owned(),
         hydrated: state.is_hydrated().await,
@@ -49,6 +54,8 @@ pub fn router(state: AppState) -> Router {
         .route("/reset", post(hydrate::reset))
         .route("/exec", post(exec::exec_sync))
         .route("/exec/stream", post(exec::exec_stream))
+        .route("/exec/ws", get(ws_exec::exec_ws))
+        .route("/files/export", post(export::export_file))
         .route("/changes", get(changes::get_changes))
         .route("/storage/export", get(storage::export_scope))
         .route("/storage/import", storage_import)

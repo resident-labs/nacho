@@ -859,3 +859,7 @@ mod tests_auth;
 
 #[path = "tests_compute.rs"]
 mod tests_compute;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests_stream_exec.rs"]
+mod tests_stream_exec;

@@ -60,12 +60,15 @@ struct SandboxStatusPayload {
     #[serde(default)]
     generation: Option<String>,
     #[serde(default)]
+    workspace_id: Option<String>,
+    #[serde(default)]
     detail: Option<String>,
 }
 
 pub struct SandboxStatusInfo {
     pub status: ComputeStatus,
     pub generation: Option<String>,
+    pub workspace_id: Option<String>,
 }
 
 pub struct ExecContext<'a> {
@@ -175,6 +178,7 @@ pub async fn status_info(env: &Env, session_id: &str) -> Result<SandboxStatusInf
         return Ok(SandboxStatusInfo {
             status: isolate_only_status(session_id),
             generation: None,
+            workspace_id: None,
         });
     };
     let req = build_request(session_id, Method::Get, "/__sandbox/status", None)?;
@@ -196,6 +200,7 @@ pub async fn status_info(env: &Env, session_id: &str) -> Result<SandboxStatusInf
     };
     let awake = matches!(state, ComputeState::Awake | ComputeState::Waking);
     let generation = parsed.generation.filter(|value| !value.trim().is_empty());
+    let workspace_id = parsed.workspace_id.filter(|value| !value.trim().is_empty());
     let status = ComputeStatus {
         session_id: session_id.to_owned(),
         runtime_id: "cloudflare".to_owned(),
@@ -212,7 +217,11 @@ pub async fn status_info(env: &Env, session_id: &str) -> Result<SandboxStatusInf
         can_sleep: awake,
         can_pull_changes: true,
     };
-    Ok(SandboxStatusInfo { status, generation })
+    Ok(SandboxStatusInfo {
+        status,
+        generation,
+        workspace_id,
+    })
 }
 
 pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
@@ -285,6 +294,60 @@ pub async fn fetch_changes(env: &Env, session_id: &str) -> Result<Option<Value>,
     let text = resp.text().await.map_err(|e| e.to_string())?;
     let val: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     Ok(Some(val))
+}
+
+const WS_UPGRADE_HEADERS: [&str; 6] = [
+    "upgrade",
+    "connection",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "sec-websocket-protocol",
+    "sec-websocket-extensions",
+];
+
+pub async fn export_file(
+    env: &Env,
+    session_id: &str,
+    body: String,
+    expected_generation: &str,
+    expected_workspace_id: &str,
+) -> Result<Response, String> {
+    let stub = container_stub(env, session_id)?;
+    let url = format!("{CONTAINER_BASE_URL}/__sandbox/files/export");
+    let headers = Headers::new();
+    let _ = headers.set("content-type", "application/json");
+    let _ = headers.set("x-nacho-session-id", session_id);
+    let _ = headers.set("x-nacho-expected-generation", expected_generation);
+    let _ = headers.set("x-nacho-expected-workspace-id", expected_workspace_id);
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post);
+    init.with_headers(headers);
+    init.with_body(Some(JsValue::from_str(&body)));
+    let req = Request::new_with_init(&url, &init).map_err(|e| e.to_string())?;
+    stub_fetch(&stub, req).await
+}
+
+pub async fn proxy_exec_ws(
+    env: &Env,
+    session_id: &str,
+    incoming: &Request,
+    expected_generation: &str,
+) -> Result<Response, String> {
+    let stub = container_stub(env, session_id)?;
+    let url = format!("{CONTAINER_BASE_URL}/exec/ws");
+    let headers = Headers::new();
+    let _ = headers.set("x-nacho-session-id", session_id);
+    let _ = headers.set("x-nacho-expected-generation", expected_generation);
+    for name in WS_UPGRADE_HEADERS {
+        if let Ok(Some(value)) = incoming.headers().get(name) {
+            let _ = headers.set(name, &value);
+        }
+    }
+    let mut init = RequestInit::new();
+    init.with_method(Method::Get);
+    init.with_headers(headers);
+    let req = Request::new_with_init(&url, &init).map_err(|e| e.to_string())?;
+    stub_fetch(&stub, req).await
 }
 
 async fn ensure_hydrated(
