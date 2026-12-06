@@ -1,3 +1,4 @@
+mod archive;
 mod changes;
 mod exec;
 mod export;
@@ -6,6 +7,8 @@ mod state;
 mod storage;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_persist;
 mod ws_exec;
 
 use std::net::SocketAddr;
@@ -46,7 +49,10 @@ async fn health(State(state): State<AppState>) -> Json<HealthRes> {
 
 pub fn router(state: AppState) -> Router {
     let storage_import = post(storage::import_scope)
-        .layer(DefaultBodyLimit::max(storage::MAX_ARCHIVE_BYTES));
+        .layer(DefaultBodyLimit::max(storage::max_import_body_bytes()));
+    let storage_meta = get(storage::export_meta)
+        .post(storage::import_meta)
+        .layer(DefaultBodyLimit::max(storage::MAX_META_BYTES));
     Router::new()
         .route("/health", get(health))
         .route("/hydrate", post(hydrate::hydrate))
@@ -58,7 +64,9 @@ pub fn router(state: AppState) -> Router {
         .route("/files/export", post(export::export_file))
         .route("/changes", get(changes::get_changes))
         .route("/storage/export", get(storage::export_scope))
+        .route("/storage/export/abort", post(storage::abort_export))
         .route("/storage/import", storage_import)
+        .route("/storage/meta", storage_meta)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }

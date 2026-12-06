@@ -63,6 +63,9 @@ pub async fn hydrate(
     State(state): State<AppState>,
     Json(req): Json<HydrateReq>,
 ) -> Result<(StatusCode, Json<HydrateRes>), (StatusCode, String)> {
+    let Some(_writer_guard) = state.try_enter_writer() else {
+        return Err((StatusCode::CONFLICT, "container_busy".to_owned()));
+    };
     let _ws_guard = state.workspace_lock.write().await;
     state.invalidate_workspace_id().await;
     fs::create_dir_all(&state.workspace_dir).map_err(internal_err)?;
@@ -153,6 +156,9 @@ pub async fn sync(
     State(state): State<AppState>,
     Json(req): Json<SyncReq>,
 ) -> Result<Json<HydrateRes>, (StatusCode, String)> {
+    let Some(_writer_guard) = state.try_enter_writer() else {
+        return Err((StatusCode::CONFLICT, "container_busy".to_owned()));
+    };
     let _ws_guard = state.workspace_lock.write().await;
     fs::create_dir_all(&state.workspace_dir).map_err(internal_err)?;
     let (written, deleted) = apply_overlay(&state.workspace_dir, &req.files, &req.deleted_files)
@@ -171,9 +177,12 @@ pub async fn sync(
 }
 
 pub async fn reset(State(state): State<AppState>) -> Result<Json<HydrateRes>, (StatusCode, String)> {
+    let Some(_writer_guard) = state.try_enter_writer() else {
+        return Err((StatusCode::CONFLICT, "container_busy".to_owned()));
+    };
     let _ws_guard = state.workspace_lock.write().await;
     state.invalidate_workspace_id().await;
-    clear_workspace(&state.workspace_dir).map_err(internal_err)?;
+    clear_workspace_dir(&state.workspace_dir).map_err(internal_err)?;
     Ok(Json(HydrateRes {
         ok: true,
         hydrated: false,
@@ -184,13 +193,14 @@ pub async fn reset(State(state): State<AppState>) -> Result<Json<HydrateRes>, (S
     }))
 }
 
-fn clear_workspace(root: &Path) -> std::io::Result<()> {
+pub fn clear_workspace_dir(root: &Path) -> std::io::Result<()> {
     if !root.exists() {
         return fs::create_dir_all(root);
     }
     for entry in fs::read_dir(root)? {
         let path = entry?.path();
-        if path.is_dir() {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
             fs::remove_dir_all(&path)?;
         } else {
             fs::remove_file(&path)?;
@@ -251,7 +261,7 @@ async fn unpack_bundle(
     let res = if root.join(".git").exists() {
         run_git(root, &["fetch", &bundle_str, "--force"]).await
     } else {
-        clear_workspace(root).map_err(|e| e.to_string())?;
+        clear_workspace_dir(root).map_err(|e| e.to_string())?;
         run_git(root, &["clone", &bundle_str, "."]).await
     };
     let _ = fs::remove_file(&bundle_path);
@@ -269,7 +279,7 @@ async fn clone_remote(
         run_git(root, &["fetch", "--depth=1", "origin"]).await?;
         return checkout_target(root, branch, commit).await;
     }
-    clear_workspace(root).map_err(|e| e.to_string())?;
+    clear_workspace_dir(root).map_err(|e| e.to_string())?;
     let mut args = vec!["clone", "--depth=1"];
     if let Some(b) = branch.filter(|b| !b.is_empty() && *b != "HEAD") {
         args.push("--branch");

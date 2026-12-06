@@ -120,6 +120,12 @@ fn error_response(error: &KernelError) -> worker::Result<Response> {
             let status = match code.as_str() {
                 "unknown_method" => 404,
                 "invalid_request" | "invalid_arguments" => 400,
+                "container_busy" | "clear_pending" => 409,
+                "workspace_too_large" => 413,
+                "sleep_unsupported"
+                | "sleep_snapshot_failed"
+                | "workspace_restore_failed"
+                | "workspace_lost_unexpectedly" => 503,
                 _ => 500,
             };
             (status, json!({ "code": code, "error": message }))
@@ -551,7 +557,10 @@ impl NachoSessionDo {
     async fn compute_sleep(&self, session_id: &str) -> Result<Response, KernelError> {
         match container_cf::sleep(&self.env, session_id).await {
             Ok(status) => json_response(&status, 200),
-            Err(err) => json_response(&json!({ "error": err }), 400),
+            Err(err) => json_response(
+                &json!({ "code": err.code, "error": err.message }),
+                err.status,
+            ),
         }
     }
 

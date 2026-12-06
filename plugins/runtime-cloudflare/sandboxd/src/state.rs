@@ -3,13 +3,15 @@ use std::collections::hash_map::{DefaultHasher, RandomState};
 use std::fs;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::RwLock;
 
 pub const MAX_SYNC_FILE_BYTES: u64 = 512 * 1024;
+pub const MAX_WORKSPACE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+pub const DEFAULT_FREEZE_LEASE: Duration = Duration::from_secs(60);
 pub const SKIP_DIRS: [&str; 6] = ["target", ".git", "node_modules", ".wrangler", "dist", "build"];
 static BOOT_SEQ: AtomicU64 = AtomicU64::new(1);
 static WORKSPACE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -19,10 +21,14 @@ pub struct AppState {
     pub workspace_dir: PathBuf,
     pub cargo_home: PathBuf,
     pub persist_dir: PathBuf,
+    pub proc_dir: PathBuf,
+    pub freeze_lease: Duration,
     pub generation: String,
     pub started_at: Instant,
+    pub max_workspace_archive_bytes: usize,
     pub inner: Arc<RwLock<SandboxMeta>>,
     pub workspace_lock: Arc<RwLock<()>>,
+    pub quiescence: Arc<Mutex<QuiescenceState>>,
 }
 
 #[derive(Default)]
@@ -30,6 +36,56 @@ pub struct SandboxMeta {
     pub hydrated: bool,
     pub workspace_id: Option<String>,
     pub baseline_hashes: BTreeMap<String, u64>,
+}
+
+#[derive(Default)]
+pub struct QuiescenceState {
+    pub active_writers: usize,
+    pub freeze_until: Option<Instant>,
+}
+
+impl QuiescenceState {
+    fn is_frozen(&self, now: Instant) -> bool {
+        self.freeze_until.is_some_and(|deadline| now < deadline)
+    }
+}
+
+pub struct WriterGuard {
+    quiescence: Arc<Mutex<QuiescenceState>>,
+}
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .quiescence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.active_writers = guard.active_writers.saturating_sub(1);
+    }
+}
+
+pub struct WorkspaceFreezeGuard {
+    quiescence: Arc<Mutex<QuiescenceState>>,
+    committed: bool,
+}
+
+impl WorkspaceFreezeGuard {
+    pub fn commit_freeze(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for WorkspaceFreezeGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut guard = self
+            .quiescence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.freeze_until = None;
+    }
 }
 
 fn new_unique_id(prefix: &str, counter: &AtomicU64) -> String {
@@ -43,16 +99,54 @@ fn new_unique_id(prefix: &str, counter: &AtomicU64) -> String {
     format!("{prefix}-{hi:016x}{lo:016x}")
 }
 
+#[cfg(target_os = "linux")]
+fn proc_has_other_process(proc_root: &Path) -> Result<bool, &'static str> {
+    let self_pid = i32::try_from(std::process::id()).unwrap_or(0);
+    let entries = fs::read_dir(proc_root).map_err(|_| "proc_unreadable")?;
+    let mut saw_self = false;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|_| "proc_entry_unreadable")?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if pid == self_pid {
+            saw_self = true;
+            continue;
+        }
+        if pid == 1 {
+            continue;
+        }
+        return Ok(true);
+    }
+    if !saw_self {
+        return Err("proc_missing_self");
+    }
+    Ok(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn proc_has_other_process(_proc_root: &Path) -> Result<bool, &'static str> {
+    Err("proc_unsupported")
+}
+
 impl AppState {
     pub fn new(workspace_dir: PathBuf, cargo_home: PathBuf, persist_dir: PathBuf) -> Self {
         Self {
             workspace_dir,
             cargo_home,
             persist_dir,
+            proc_dir: PathBuf::from("/proc"),
+            freeze_lease: DEFAULT_FREEZE_LEASE,
             generation: new_unique_id("boot", &BOOT_SEQ),
             started_at: Instant::now(),
+            max_workspace_archive_bytes: MAX_WORKSPACE_ARCHIVE_BYTES,
             inner: Arc::new(RwLock::new(SandboxMeta::default())),
             workspace_lock: Arc::new(RwLock::new(())),
+            quiescence: Arc::new(Mutex::new(QuiescenceState::default())),
         }
     }
 
@@ -61,6 +155,68 @@ impl AppState {
         guard.hydrated = false;
         guard.workspace_id = None;
         guard.baseline_hashes.clear();
+    }
+
+    #[cfg(test)]
+    pub fn with_max_workspace_archive_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_workspace_archive_bytes = max_bytes;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_proc_dir(mut self, proc_dir: PathBuf) -> Self {
+        self.proc_dir = proc_dir;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_freeze_lease(mut self, lease: Duration) -> Self {
+        self.freeze_lease = lease;
+        self
+    }
+
+    pub fn try_enter_writer(&self) -> Option<WriterGuard> {
+        let mut guard = self
+            .quiescence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        if guard.is_frozen(now) {
+            return None;
+        }
+        guard.freeze_until = None;
+        guard.active_writers += 1;
+        Some(WriterGuard {
+            quiescence: Arc::clone(&self.quiescence),
+        })
+    }
+
+    pub fn try_freeze_workspace_export(&self) -> Result<WorkspaceFreezeGuard, &'static str> {
+        let mut guard = self
+            .quiescence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        if guard.is_frozen(now) || guard.active_writers > 0 {
+            return Err("container_busy");
+        }
+        guard.freeze_until = None;
+        if proc_has_other_process(&self.proc_dir)? {
+            return Err("container_busy");
+        }
+        guard.freeze_until = Some(now + self.freeze_lease);
+        Ok(WorkspaceFreezeGuard {
+            quiescence: Arc::clone(&self.quiescence),
+            committed: false,
+        })
+    }
+
+    pub fn abort_workspace_export(&self) {
+        let mut guard = self
+            .quiescence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.freeze_until = None;
     }
 
     pub async fn mark_hydrated(&self) -> String {
@@ -75,6 +231,19 @@ impl AppState {
 
     pub async fn workspace_id(&self) -> Option<String> {
         self.inner.read().await.workspace_id.clone()
+    }
+
+    pub async fn restore_meta(&self, hydrated: bool, baseline_hashes: BTreeMap<String, u64>) {
+        let workspace_id = hydrated.then(|| new_unique_id("ws", &WORKSPACE_SEQ));
+        let mut guard = self.inner.write().await;
+        guard.hydrated = hydrated;
+        guard.workspace_id = workspace_id;
+        guard.baseline_hashes = baseline_hashes;
+    }
+
+    pub async fn snapshot_meta(&self) -> (bool, BTreeMap<String, u64>) {
+        let guard = self.inner.read().await;
+        (guard.hydrated, guard.baseline_hashes.clone())
     }
 
     pub async fn refresh_baseline(&self) {
