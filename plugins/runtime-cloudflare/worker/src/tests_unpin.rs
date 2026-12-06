@@ -215,3 +215,26 @@ fn unpin_session_clears_pin_on_success_and_retains_pin_on_provider_clear_failure
     assert!(after_unpin["pin"].is_null());
     assert_eq!(provider.clear_calls.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn unpin_session_rejects_non_unreserved_session_ids() {
+    let kernel = Kernel::new();
+    for bad in [
+        "",
+        ".",
+        "..",
+        "a/b",
+        "a\\b",
+        "a?x=1",
+        "a#frag",
+        "a%2fb",
+        "has space",
+        "ses-é",
+    ] {
+        let err = run(unpin_session(&kernel, bad)).unwrap_err();
+        assert!(
+            matches!(err, KernelError::Plugin { ref code, .. } if code == "invalid_session_id"),
+            "case {bad:?}: {err:?}"
+        );
+    }
+}

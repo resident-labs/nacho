@@ -119,7 +119,7 @@ fn error_response(error: &KernelError) -> worker::Result<Response> {
         KernelError::Plugin { code, message } => {
             let status = match code.as_str() {
                 "unknown_method" => 404,
-                "invalid_request" | "invalid_arguments" => 400,
+                "invalid_request" | "invalid_arguments" | "invalid_session_id" => 400,
                 _ => 500,
             };
             (status, json!({ "code": code, "error": message }))
@@ -694,6 +694,7 @@ impl NachoSessionDo {
     }
 
     async fn compute_unpin_session(&self, session_id: &str) -> Result<Response, KernelError> {
+        crate::compute_ops::validate_session_segment(session_id)?;
         let kernel = self.compute_kernel().await?;
         let out = crate::compute_ops::unpin_session(&kernel, session_id).await?;
         payload_response(out)

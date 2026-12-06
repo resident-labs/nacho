@@ -178,13 +178,13 @@ fn validate_session_segment(session_id: &str) -> Result<(), HostError> {
     if session_id.is_empty()
         || session_id == "."
         || session_id == ".."
-        || session_id
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%'))
+        || !session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
     {
         return Err(HostError::new(
             "invalid_session_id",
-            "session_id must be a single unambiguous path segment",
+            "session_id must be a single ASCII unreserved path segment",
         ));
     }
     Ok(())

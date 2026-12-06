@@ -625,6 +625,8 @@ fn unpin_compute_validates_session_id_path_segment_before_http() {
         "a%2fb",
         "a\nb",
         "a\0b",
+        "has space",
+        "ses-é",
     ] {
         let host = with_http(Value::Null);
         let err = dispatch_compute(
