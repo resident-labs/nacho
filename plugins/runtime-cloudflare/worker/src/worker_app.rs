@@ -624,8 +624,13 @@ impl NachoSessionDo {
     }
 
     async fn compute_sleep(&self, session_id: &str) -> Result<Response, KernelError> {
-        self.admit_direct_compute(session_id).await?;
-        match container_cf::sleep(&self.env, session_id).await {
+        let kernel = self.compute_kernel().await?;
+        let env = self.env.clone();
+        match crate::compute_ops::dispatch_session_sleep(&kernel, session_id, move |sid| async move {
+            container_cf::sleep(&env, &sid).await
+        })
+        .await?
+        {
             Ok(status) => json_response(&status, 200),
             Err(err) => json_response(
                 &json!({ "code": err.code, "error": err.message }),

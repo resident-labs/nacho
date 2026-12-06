@@ -31,9 +31,9 @@ use serde_json::{Value, json};
 use crate::compute_ops::{
     CF_COMPUTE_SERVICE, CF_PROVIDER_ID, ClearAdmission, HealthIdentity, PROMOTION_STALE_MS,
     RESETTING_STALE_MS, WorkspaceOwner, admit_workspace_route, admit_workspace_route_kernel,
-    begin_workspace_clear, ensure_session, finish_workspace_clear, invoke_tool,
-    is_session_promoted, now_ms, parse_deployment_kind, parse_health_identity,
-    parse_workspace_owner, plugin_error_status, provider_capabilities,
+    begin_workspace_clear, dispatch_compute_sleep, dispatch_session_sleep, ensure_session,
+    finish_workspace_clear, invoke_tool, is_session_promoted, now_ms, parse_deployment_kind,
+    parse_health_identity, parse_workspace_owner, plugin_error_status, provider_capabilities,
     provider_container_capabilities, provider_tier, requires_container_wake, reset_completed,
     resolve_ensure_owner, rollback_workspace_clear_on_busy, set_workspace_owner,
     should_hydrate_on_ensure, sync_workspace_payload, unpin_session, wait_for_clear_completion,
@@ -2408,5 +2408,95 @@ fn set_hydration_and_explicit_sleep_are_refused_during_resetting_and_promoting()
             stored.and_then(|h| h.remote_url).as_deref(),
             Some("https://example.invalid/initial.git")
         );
+    });
+}
+
+#[test]
+fn explicit_sleep_production_dispatch_paths_refuse_resetting_without_invoking_container() {
+    run(async {
+        let (kernel, storage, _backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let ctx = boot_ctx_with_storage(Arc::clone(&storage));
+        let sid = "sess-explicit-sleep-dispatch";
+
+        set_workspace_owner(
+            &ctx,
+            sid,
+            WorkspaceOwner::Resetting {
+                since: now_ms().max(1),
+                reset_gen: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+        let sleep_calls = Arc::new(AtomicUsize::new(0));
+
+        let calls_session = Arc::clone(&sleep_calls);
+        let session_err = dispatch_session_sleep(&kernel, sid, move |_sid| async move {
+            calls_session.fetch_add(1, Ordering::SeqCst);
+            Ok::<Value, KernelError>(json!({ "state": "sleeping" }))
+        })
+        .await
+        .unwrap_err();
+        match session_err {
+            KernelError::Plugin { ref code, .. } => {
+                assert_eq!(code, "workspace_resetting");
+                assert_eq!(plugin_error_status(code), 409);
+            }
+            other => panic!("expected workspace_resetting from compute/sleep, got {other:?}"),
+        }
+        assert_eq!(sleep_calls.load(Ordering::SeqCst), 0);
+
+        let calls_service = Arc::clone(&sleep_calls);
+        let service_err = dispatch_compute_sleep(
+            &ctx,
+            Payload::json(&json!({ "session_id": sid })).unwrap(),
+            move |_sid| async move {
+                calls_service.fetch_add(1, Ordering::SeqCst);
+                Ok::<Value, KernelError>(json!({ "state": "sleeping" }))
+            },
+        )
+        .await
+        .unwrap_err();
+        match service_err {
+            KernelError::Plugin { ref code, .. } => {
+                assert_eq!(code, "workspace_resetting");
+                assert_eq!(plugin_error_status(code), 409);
+            }
+            other => panic!("expected workspace_resetting from compute_cf sleep, got {other:?}"),
+        }
+        assert_eq!(sleep_calls.load(Ordering::SeqCst), 0);
+
+        set_workspace_owner(&ctx, sid, WorkspaceOwner::Container { reset_gen: 1 })
+            .await
+            .unwrap();
+
+        let calls_session_ok = Arc::clone(&sleep_calls);
+        let session_ok = dispatch_session_sleep(&kernel, sid, move |called_sid| async move {
+            assert_eq!(called_sid, sid);
+            calls_session_ok.fetch_add(1, Ordering::SeqCst);
+            json!({ "state": "sleeping" })
+        })
+        .await
+        .unwrap();
+        assert_eq!(session_ok["state"], "sleeping");
+        assert_eq!(sleep_calls.load(Ordering::SeqCst), 1);
+
+        let calls_service_ok = Arc::clone(&sleep_calls);
+        let service_ok: Value = dispatch_compute_sleep(
+            &ctx,
+            Payload::json(&json!({ "session_id": sid })).unwrap(),
+            move |called_sid| async move {
+                assert_eq!(called_sid, sid);
+                calls_service_ok.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "state": "sleeping" }))
+            },
+        )
+        .await
+        .unwrap()
+        .parse_json()
+        .unwrap();
+        assert_eq!(service_ok["state"], "sleeping");
+        assert_eq!(sleep_calls.load(Ordering::SeqCst), 2);
     });
 }

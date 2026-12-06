@@ -349,12 +349,13 @@ async fn dispatch(
         "invoke_tool" => handle_invoke(&ctx, input.parse_json()?).await,
         "status" => handle_status(&plugin.env, input.parse_json()?).await,
         "sleep" => {
-            let req: ComputeSessionReq = input.parse_json()?;
-            let _ = compute_ops::admit_workspace_route(&ctx, &req.session_id).await?;
-            let status = container_cf::sleep(&plugin.env, &req.session_id)
-                .await
-                .map_err(|err| KernelError::plugin(&err.code, err.message))?;
-            Payload::json(&status)
+            let env = plugin.env.clone();
+            compute_ops::dispatch_compute_sleep(&ctx, input, move |sid| async move {
+                container_cf::sleep(&env, &sid)
+                    .await
+                    .map_err(|err| KernelError::plugin(&err.code, err.message))
+            })
+            .await
         }
         "clear" => handle_clear(&plugin.env, &ctx, input.parse_json()?).await,
         "changes" => handle_changes(&plugin.env, &ctx, input.parse_json()?).await,

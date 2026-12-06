@@ -631,6 +631,36 @@ pub async fn admit_workspace_route_kernel(
     check_settled_workspace_owner(workspace_owner_kernel(kernel, session_id).await?)
 }
 
+pub async fn dispatch_session_sleep<T, F, Fut>(
+    kernel: &Kernel,
+    session_id: &str,
+    sleep_fn: F,
+) -> Result<T, KernelError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = T>,
+{
+    validate_session_segment(session_id)?;
+    let _ = admit_workspace_route_kernel(kernel, session_id).await?;
+    Ok(sleep_fn(session_id.to_owned()).await)
+}
+
+pub async fn dispatch_compute_sleep<T, F, Fut>(
+    ctx: &Context,
+    input: Payload,
+    sleep_fn: F,
+) -> Result<Payload, KernelError>
+where
+    T: Serialize,
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<T, KernelError>>,
+{
+    let req: ComputeSessionReq = input.parse_json()?;
+    let _ = admit_workspace_route(ctx, &req.session_id).await?;
+    let status = sleep_fn(req.session_id).await?;
+    Payload::json(&status)
+}
+
 pub async fn wait_for_clear_completion(
     ctx: &Context,
     session_id: &str,
