@@ -17,6 +17,8 @@ use crate::commit::{MAX_FILE_BYTES, MAX_FILES_PER_COMMIT};
 use crate::host::{Host, HostError, HostFuture};
 
 const PARENT_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const CREATED_TREE_SHA: &str = "fedcba9876543210fedcba9876543210fedcba98";
+const OTHER_TREE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 struct RecordedHttp {
     method: String,
@@ -27,6 +29,7 @@ struct RecordedHttp {
 struct CommitHost {
     calls: Mutex<Vec<RecordedHttp>>,
     patch_ref_status: u16,
+    tree_sha: &'static str,
     blob_counter: Mutex<u32>,
 }
 
@@ -35,7 +38,15 @@ impl CommitHost {
         Self {
             calls: Mutex::new(Vec::new()),
             patch_ref_status: 200,
+            tree_sha: "new_tree_1",
             blob_counter: Mutex::new(0),
+        }
+    }
+
+    fn with_tree_sha(tree_sha: &'static str) -> Self {
+        Self {
+            tree_sha,
+            ..Self::new()
         }
     }
 
@@ -86,7 +97,7 @@ impl CommitHost {
             return (201, json!({ "sha": format!("blob_sha_{}", *counter) }).to_string());
         }
         if method == "POST" && url.ends_with("/git/trees") {
-            return (201, json!({ "sha": "new_tree_1" }).to_string());
+            return (201, json!({ "sha": self.tree_sha }).to_string());
         }
         if method == "POST" && url.ends_with("/git/commits") {
             return (201, json!({ "sha": "new_commit_1" }).to_string());
@@ -545,4 +556,66 @@ fn commit_files_enforces_entry_count_cap() {
     .unwrap_err();
     assert_eq!(count_err.code, "too_many_files");
     assert_eq!(host.call_count(), 0);
+}
+
+#[test]
+fn commit_files_verifies_expected_tree_sha_before_publishing_ref() {
+    let host = CommitHost::with_tree_sha(CREATED_TREE_SHA);
+    let ok = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "commit_files",
+        json!({
+            "owner": "octocat",
+            "repo": "demo",
+            "branch": "feat/x",
+            "parent_sha": PARENT_SHA,
+            "expected_tree_sha": CREATED_TREE_SHA,
+            "message": "verified tree",
+            "files": [{ "path": "a.txt", "content": "hi" }]
+        }),
+    ))
+    .unwrap();
+    assert_eq!(ok["tree_sha"], CREATED_TREE_SHA);
+    assert_eq!(ok["commit_sha"], "new_commit_1");
+
+    let mismatch_host = CommitHost::with_tree_sha(CREATED_TREE_SHA);
+    let err = run(api::dispatch(
+        &mismatch_host,
+        services::GITHUB,
+        "commit_files",
+        json!({
+            "owner": "octocat",
+            "repo": "demo",
+            "branch": "feat/x",
+            "parent_sha": PARENT_SHA,
+            "expected_tree_sha": OTHER_TREE_SHA,
+            "message": "mismatched tree",
+            "files": [{ "path": "a.txt", "content": "hi" }]
+        }),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "tree_mismatch");
+    let calls = mismatch_host.calls.lock().unwrap();
+    assert!(calls.iter().all(|c| !c.url.contains("/git/refs")));
+    assert!(calls.iter().all(|c| !c.url.ends_with("/git/commits")));
+
+    let invalid_host = CommitHost::new();
+    let bad_sha = run(api::dispatch(
+        &invalid_host,
+        services::GITHUB,
+        "commit_files",
+        json!({
+            "owner": "octocat",
+            "repo": "demo",
+            "branch": "feat/x",
+            "parent_sha": PARENT_SHA,
+            "expected_tree_sha": "not-a-sha",
+            "message": "bad expected tree",
+            "files": [{ "path": "a.txt", "content": "hi" }]
+        }),
+    ))
+    .unwrap_err();
+    assert_eq!(bad_sha.code, "invalid_expected_tree_sha");
+    assert_eq!(invalid_host.call_count(), 0);
 }

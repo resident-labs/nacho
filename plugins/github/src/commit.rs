@@ -76,6 +76,8 @@ pub(crate) struct CommitFilesArgs {
     pub deleted_paths: Vec<String>,
     #[serde(default)]
     pub create_branch: bool,
+    #[serde(default)]
+    pub expected_tree_sha: Option<String>,
 }
 
 pub(crate) async fn commit_files<H: Host>(
@@ -92,6 +94,14 @@ pub(crate) async fn commit_files<H: Host>(
     let base_tree = fetch_base_tree(host, &cfg, &repo_prefix, &args.parent_sha).await?;
     let entries = create_tree_entries(host, &cfg, &repo_prefix, &args).await?;
     let tree_sha = create_tree(host, &cfg, &repo_prefix, &base_tree, entries).await?;
+    if let Some(expected) = args.expected_tree_sha.as_deref()
+        && tree_sha != expected
+    {
+        return Err(HostError::new(
+            "tree_mismatch",
+            format!("created tree `{tree_sha}` did not match expected_tree_sha `{expected}`"),
+        ));
+    }
     let commit_sha = create_commit_object(host, &cfg, &repo_prefix, &args, &tree_sha).await?;
     publish_branch_ref(host, &cfg, &repo_prefix, &args, &commit_sha).await?;
     Ok(json!({
@@ -110,6 +120,9 @@ fn validate_args(args: &CommitFilesArgs) -> Result<(), HostError> {
     validate_repo_segment("repo", &args.repo)?;
     validate_branch_name(&args.branch)?;
     validate_commit_sha(&args.parent_sha)?;
+    if let Some(expected) = args.expected_tree_sha.as_deref() {
+        validate_hex_sha(expected, "invalid_expected_tree_sha", "expected_tree_sha")?;
+    }
     if args.message.trim().is_empty() {
         return Err(HostError::new(
             "invalid_message",
@@ -166,14 +179,18 @@ fn validate_branch_name(raw: &str) -> Result<(), HostError> {
 }
 
 fn validate_commit_sha(sha: &str) -> Result<(), HostError> {
+    validate_hex_sha(sha, "invalid_parent_sha", "parent_sha")
+}
+
+fn validate_hex_sha(sha: &str, code: &str, field: &str) -> Result<(), HostError> {
     let valid = sha.len() == 40
         && sha
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
     if !valid {
         return Err(HostError::new(
-            "invalid_parent_sha",
-            format!("parent_sha must be a 40-character lowercase hex SHA, got `{sha}`"),
+            code,
+            format!("{field} must be a 40-character lowercase hex SHA, got `{sha}`"),
         ));
     }
     Ok(())
