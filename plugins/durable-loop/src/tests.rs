@@ -44,6 +44,7 @@ mod healing;
 mod interrupted;
 mod midstream_stop;
 mod run_id;
+mod tool_images;
 mod pairing;
 mod prompt_hook;
 mod resume;
@@ -252,6 +253,7 @@ struct FakeHost {
     execs: Mutex<VecDeque<CodeModeRunRes>>,
     storage: Mutex<std::collections::BTreeMap<(String, String), Value>>,
     invocations: Mutex<Vec<String>>,
+    tool_images: Mutex<Vec<ImageAttachment>>,
     tools: bool,
     empty_tools: Mutex<bool>,
     codemode_calls: Mutex<usize>,
@@ -491,6 +493,11 @@ impl FakeHost {
             .push(request.tool_name.clone());
         let ok = request.tool_name != "run_command";
         let run_id = (request.tool_name == "code_exec").then(|| "run_99".to_owned());
+        let images = self
+            .tool_images
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
         encode(&InvokeToolRes {
             ok,
             summary: format!("invoked {}", request.tool_name),
@@ -505,6 +512,7 @@ impl FakeHost {
             backend_used: None,
             exit_code: None,
             run_id,
+            images,
         })
     }
 

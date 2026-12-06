@@ -1,5 +1,6 @@
 use nacho_contracts::compute::{ComputeInvokeReq, ComputeTier};
 use nacho_contracts::services;
+use nacho_contracts::tool_images::validate_tool_images;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, PreInvokePayload};
 use nacho_contracts::topics;
 use serde_json::{Value, json};
@@ -36,16 +37,18 @@ pub(crate) async fn dispatch_tool<H: Host>(
             ));
         }
     }
-    if let Some(result) = run_pre_invoke(host, request).await? {
-        return Ok(result);
-    }
-    if is_replaced_builtin(host, &request.tool_name).await? {
-        return external_tool(host, request).await;
-    }
-    if builtin::is_builtin(&request.tool_name) {
-        return compute_tool(host, request).await;
-    }
-    external_tool(host, request).await
+    let mut response = if let Some(result) = run_pre_invoke(host, request).await? {
+        result
+    } else if is_replaced_builtin(host, &request.tool_name).await? {
+        external_tool(host, request).await?
+    } else if builtin::is_builtin(&request.tool_name) {
+        compute_tool(host, request).await?
+    } else {
+        external_tool(host, request).await?
+    };
+    validate_tool_images(&mut response.images)
+        .map_err(|reason| HostError::new("invalid_tool_images", format!("invalid_tool_images: {reason}")))?;
+    Ok(response)
 }
 
 async fn run_pre_invoke<H: Host>(
@@ -159,22 +162,26 @@ async fn external_tool<H: Host>(
         "arguments": request.arguments
     });
     let value = host.call(&tool.service, "invoke_tool", input).await?;
-    Ok(
-        match serde_json::from_value::<InvokeToolRes>(value.clone()) {
-            Ok(response) => response,
-            Err(_) => InvokeToolRes {
-                ok: true,
-                summary: format!("{} completed", request.tool_name),
-                output: value.to_string(),
-                file_path: None,
-                additions: 0,
-                deletions: 0,
-                backend_used: None,
-                exit_code: None,
-                run_id: None,
-            },
-        },
-    )
+    let has_images = value.as_object().is_some_and(|obj| obj.contains_key("images"));
+    match serde_json::from_value::<InvokeToolRes>(value.clone()) {
+        Ok(response) => Ok(response),
+        Err(_) if has_images => Err(HostError::new(
+            "invalid_tool_images",
+            "invalid_tool_images: tool returned a malformed images payload",
+        )),
+        Err(_) => Ok(InvokeToolRes {
+            ok: true,
+            summary: format!("{} completed", request.tool_name),
+            output: value.to_string(),
+            file_path: None,
+            additions: 0,
+            deletions: 0,
+            backend_used: None,
+            exit_code: None,
+            run_id: None,
+            images: Vec::new(),
+        }),
+    }
 }
 
 pub(crate) fn failure(message: impl Into<String>) -> InvokeToolRes {
@@ -188,5 +195,6 @@ pub(crate) fn failure(message: impl Into<String>) -> InvokeToolRes {
         backend_used: None,
         exit_code: None,
         run_id: None,
+        images: Vec::new(),
     }
 }

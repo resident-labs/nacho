@@ -91,6 +91,8 @@ pub struct InvokeToolRes {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::llm::ImageAttachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

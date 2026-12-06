@@ -230,6 +230,7 @@ fn nested_invoke_runs_pre_invoke_and_honors_denial() {
                 backend_used: None,
                 exit_code: None,
                 run_id: None,
+                images: Vec::new(),
             });
         }
         encode(&payload)

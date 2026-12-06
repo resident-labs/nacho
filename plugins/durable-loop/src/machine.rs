@@ -4,7 +4,7 @@ use nacho_contracts::agent::{LoopCheckpoint, LoopPhase, RunTurnReq, TurnRes};
 #[cfg(test)]
 use nacho_contracts::exec::CodeModeRunRes;
 use nacho_contracts::exec::ExecBackendHint;
-use nacho_contracts::llm::{ChatMessage, CompleteRes, ModelConfig, ToolCall};
+use nacho_contracts::llm::{ChatMessage, CompleteRes, ImageAttachment, ModelConfig, ToolCall};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -145,8 +145,11 @@ pub(crate) fn accept_tool_result(
     checkpoint: &mut LoopCheckpoint,
     call_id: &str,
     output: &str,
+    images: Vec<ImageAttachment>,
 ) -> LoopPhase {
-    checkpoint.messages.push(tool_message(call_id, output));
+    checkpoint
+        .messages
+        .push(tool_message(call_id, output, images));
     checkpoint.step += 1;
     if checkpoint.step >= checkpoint.max_steps {
         answer_pending_calls(&mut checkpoint.messages, NOT_RUN_STEP_LIMIT);
@@ -177,7 +180,7 @@ pub(crate) fn accept_exec(
     result: &CodeModeRunRes,
 ) -> LoopPhase {
     let output = serde_json::to_string(result).unwrap_or_default();
-    accept_tool_result(checkpoint, call_id, &output)
+    accept_tool_result(checkpoint, call_id, &output, Vec::new())
 }
 
 pub(crate) fn exec_call(call: &ToolCall) -> Result<ExecCall, String> {
@@ -233,11 +236,11 @@ pub(crate) fn set_completed(checkpoint: &mut LoopCheckpoint, answer: &str) {
     };
 }
 
-fn tool_message(call_id: &str, content: &str) -> ChatMessage {
+fn tool_message(call_id: &str, content: &str, images: Vec<ImageAttachment>) -> ChatMessage {
     ChatMessage {
         role: "tool".to_owned(),
         content: content.to_owned(),
-        images: Vec::new(),
+        images,
         tool_calls: Vec::new(),
         tool_call_id: Some(call_id.to_owned()),
     }
@@ -245,7 +248,7 @@ fn tool_message(call_id: &str, content: &str) -> ChatMessage {
 
 fn answer_pending_calls(messages: &mut Vec<ChatMessage>, reason: &str) {
     while let Some(call) = next_pending_call(messages) {
-        messages.push(tool_message(&call.id, reason));
+        messages.push(tool_message(&call.id, reason, Vec::new()));
     }
 }
 

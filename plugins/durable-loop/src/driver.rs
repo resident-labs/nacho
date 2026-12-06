@@ -1,7 +1,8 @@
 use nacho_contracts::agent::{
     LoopCheckpoint, LoopPhase, PromptUsage, ResumeReq, RunTurnReq, TurnRes,
 };
-use nacho_contracts::llm::{CompleteReq, CompleteRes, ToolDef};
+use nacho_contracts::llm::{CompleteReq, CompleteRes, ImageAttachment, ToolDef};
+use nacho_contracts::tool_images::validate_tool_images;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsReq, ListToolsRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
@@ -498,18 +499,18 @@ async fn exec_step<H: Host>(
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
     }
-    let (result, ok) = match execute_call(host, checkpoint, &call, exposed).await {
-        Ok(value) => {
+    let (result, images, ok) = match execute_call(host, checkpoint, &call, exposed).await {
+        Ok((value, images)) => {
             let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
-            (value, ok)
+            (value, images, ok)
         }
-        Err(error) => (failure_value(&error.code, &error.message), false),
+        Err(error) => (failure_value(&error.code, &error.message), Vec::new(), false),
     };
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
     }
-    let serialized = serde_json::to_string(&result).unwrap_or_default();
-    let next_phase = machine::accept_tool_result(checkpoint, &call.call_id, &serialized);
+    let serialized = serialize_tool_result_text(&result);
+    let next_phase = machine::accept_tool_result(checkpoint, &call.call_id, &serialized, images);
     store::save(host, checkpoint).await?;
     let payload = json!({"call_id": call.call_id, "ok": ok, "result": result});
     store::append(host, &checkpoint.session_id, "tool_result", payload.clone()).await?;
@@ -524,6 +525,17 @@ async fn exec_step<H: Host>(
     Ok(())
 }
 
+fn serialize_tool_result_text(result: &Value) -> String {
+    if result.as_object().is_some_and(|obj| obj.contains_key("images")) {
+        let mut stripped = result.clone();
+        if let Some(obj) = stripped.as_object_mut() {
+            obj.remove("images");
+        }
+        return serde_json::to_string(&stripped).unwrap_or_default();
+    }
+    serde_json::to_string(result).unwrap_or_default()
+}
+
 fn failure_value(code: &str, message: &str) -> Value {
     json!({"ok": false, "code": code, "summary": "tool failed", "output": message})
 }
@@ -533,7 +545,7 @@ async fn execute_call<H: Host>(
     checkpoint: &LoopCheckpoint,
     call: &ExecCall,
     exposed: bool,
-) -> Result<Value, HostError> {
+) -> Result<(Value, Vec<ImageAttachment>), HostError> {
     if exposed {
         return invoke_tool(host, checkpoint, call).await;
     }
@@ -558,16 +570,20 @@ async fn invoke_tool<H: Host>(
     host: &H,
     checkpoint: &LoopCheckpoint,
     call: &ExecCall,
-) -> Result<Value, HostError> {
+) -> Result<(Value, Vec<ImageAttachment>), HostError> {
     let request = InvokeToolReq {
         session_id: checkpoint.session_id.clone(),
         tool_name: call.name.clone(),
         arguments: call.arguments.clone(),
         parent_call_id: None,
     };
-    let response: InvokeToolRes = call_json(host, services::TOOLS, "invoke", &request).await?;
-    serde_json::to_value(&response)
-        .map_err(|error| HostError::new("tool_encode", error.to_string()))
+    let mut response: InvokeToolRes = call_json(host, services::TOOLS, "invoke", &request).await?;
+    validate_tool_images(&mut response.images)
+        .map_err(|reason| HostError::new("invalid_tool_images", reason))?;
+    let images = response.images.clone();
+    let value = serde_json::to_value(&response)
+        .map_err(|error| HostError::new("tool_encode", error.to_string()))?;
+    Ok((value, images))
 }
 
 async fn recover_model_error<H: Host>(

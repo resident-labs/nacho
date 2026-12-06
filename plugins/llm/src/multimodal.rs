@@ -69,3 +69,22 @@ fn push_text<'a>(out: &mut Vec<MessagePart<'a>>, slice: &'a str) {
         out.push(MessagePart::Text(slice));
     }
 }
+
+pub fn tool_text_omitting_images(message: &ChatMessage) -> String {
+    if message.images.is_empty() {
+        return message.content.clone();
+    }
+    let note = if message.images.len() == 1 {
+        "[1 tool image omitted: provider does not support images in tool results]".to_owned()
+    } else {
+        format!(
+            "[{} tool images omitted: provider does not support images in tool results]",
+            message.images.len()
+        )
+    };
+    if message.content.trim().is_empty() {
+        note
+    } else {
+        format!("{}\n{note}", message.content)
+    }
+}

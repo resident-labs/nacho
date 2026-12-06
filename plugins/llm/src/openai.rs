@@ -142,6 +142,9 @@ fn message(message: &ChatMessage) -> Value {
 }
 
 fn message_content(message: &ChatMessage) -> Value {
+    if message.role == "tool" {
+        return Value::from(multimodal::tool_text_omitting_images(message));
+    }
     if message.images.is_empty() {
         return Value::from(message.content.clone());
     }

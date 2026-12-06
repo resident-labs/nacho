@@ -186,6 +186,7 @@ impl MockRemoteCompute {
             backend_used: Some("remote-mock".to_owned()),
             exit_code: Some(0),
             run_id: None,
+            images: Vec::new(),
         })
     }
 }

@@ -37,7 +37,7 @@ fn step_limit_with_a_second_pending_call_answers_it() {
         named_call("c2", "read_file", json!({"path": "b"})),
     ];
     machine::accept_model(&mut state, response("", calls));
-    let phase = machine::accept_tool_result(&mut state, "c1", "{}");
+    let phase = machine::accept_tool_result(&mut state, "c1", "{}", Vec::new());
     assert!(matches!(phase, LoopPhase::Failed { .. }));
     assert_paired(&state.messages);
     let last = state.messages.last().expect("message");
@@ -63,7 +63,7 @@ fn invalid_second_call_after_the_first_result_leaves_no_unpaired_call() {
     ];
     let advance = machine::accept_model(&mut state, response("", calls));
     assert!(matches!(advance, machine::Advance::Exec(_)));
-    let phase = machine::accept_tool_result(&mut state, "c1", "{}");
+    let phase = machine::accept_tool_result(&mut state, "c1", "{}", Vec::new());
     assert!(matches!(phase, LoopPhase::Failed { .. }));
     assert_paired(&state.messages);
     let last = state.messages.last().expect("message");

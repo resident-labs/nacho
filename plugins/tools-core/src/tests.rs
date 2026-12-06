@@ -41,6 +41,7 @@ struct FakeHost {
     session_capabilities: Mutex<BTreeMap<String, Vec<ComputeCapability>>>,
     last_invoke: Mutex<Option<ComputeInvokeReq>>,
     compute_mode: ComputeMode,
+    custom_responses: Mutex<BTreeMap<String, Value>>,
 }
 
 impl FakeHost {
@@ -58,7 +59,15 @@ impl FakeHost {
             session_capabilities: Mutex::new(BTreeMap::new()),
             last_invoke: Mutex::new(None),
             compute_mode: ComputeMode::Ready,
+            custom_responses: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn set_custom_response(&self, service: &str, value: Value) {
+        self.custom_responses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(service.to_owned(), value);
     }
 
     fn with_emit_hook(
@@ -105,6 +114,19 @@ impl FakeHost {
                 "output": "done",
                 "run_id": "run_42"
             })),
+            (other, "invoke_tool") => {
+                if let Some(value) = self
+                    .custom_responses
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(other)
+                    .cloned()
+                {
+                    Ok(value)
+                } else {
+                    Err(HostError::new("unknown", "unknown call"))
+                }
+            }
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }
@@ -192,6 +214,7 @@ impl FakeHost {
             backend_used: Some("compute".to_owned()),
             exit_code: None,
             run_id: None,
+            images: Vec::new(),
         })
     }
 
@@ -607,6 +630,7 @@ fn tool_names(host: &FakeHost) -> Vec<String> {
 }
 
 mod run_id;
+mod tool_images;
 
 #[test]
 fn unknown_method_is_rejected() {
