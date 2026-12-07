@@ -396,13 +396,7 @@ fn resolve_published_ref(branch: Option<&str>) -> ExportResult<String> {
             "branch must be non-empty without control characters",
         ));
     }
-    use sha2::Digest as _;
-    let digest = sha2::Sha256::digest(branch.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
+    let hex = crate::archive::sha256_hex(branch.as_bytes());
     Ok(format!("refs/nacho/published-branches/{hex}"))
 }
 
