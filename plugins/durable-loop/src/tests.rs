@@ -310,6 +310,51 @@ fn tool_result_images_are_stripped_from_serialized_content() {
 }
 
 #[test]
+fn failed_tool_result_preserves_code_in_checkpoint_and_event() {
+    let host = FakeHost {
+        tools: true,
+        ..FakeHost::default()
+    };
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response(
+            "",
+            vec![named_call("call-1", "missing_tool", json!({}))],
+        ));
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response("done", Vec::new()));
+    let turn = block_on(driver::run_turn(&host, request(4, None))).expect("turn");
+    assert!(matches!(turn.phase, LoopPhase::Completed { .. }));
+    let saved = host
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .expect("saved checkpoint");
+    let message = saved
+        .messages
+        .iter()
+        .find(|item| item.role == "tool")
+        .expect("tool message");
+    let content: Value = serde_json::from_str(&message.content).expect("tool json");
+    assert_eq!(content["ok"], json!(false));
+    assert_eq!(content["code"], json!("tool_unavailable"));
+    let event = host
+        .events
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .find(|(kind, _)| kind == "tool_result")
+        .expect("tool_result event")
+        .1
+        .clone();
+    assert_eq!(event["result"]["code"], json!("tool_unavailable"));
+}
+
+#[test]
 fn terminal_phases() {
     assert!(machine::terminal(&LoopPhase::Completed {
         answer: String::new()

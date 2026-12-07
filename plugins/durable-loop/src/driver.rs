@@ -2,7 +2,7 @@ use nacho_contracts::agent::{
     LoopCheckpoint, LoopPhase, PromptUsage, ResumeReq, RunTurnReq, TurnRes,
 };
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ImageAttachment, ToolDef};
-use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsReq, ListToolsRes};
+use nacho_contracts::tools::{InvokeToolReq, ListToolsReq, ListToolsRes};
 use nacho_contracts::{services, topics};
 use serde_json::{Value, json};
 
@@ -525,15 +525,27 @@ async fn exec_step<H: Host>(
 }
 
 fn split_tool_result(result: &Value) -> (String, Vec<ImageAttachment>) {
-    let Ok(mut response) = serde_json::from_value::<InvokeToolRes>(result.clone()) else {
+    let Some(mut obj) = result.as_object().cloned() else {
         return (
             serde_json::to_string(result).unwrap_or_default(),
             Vec::new(),
         );
     };
-    let images = std::mem::take(&mut response.images);
+    let Some(raw_images) = obj.get("images") else {
+        return (
+            serde_json::to_string(result).unwrap_or_default(),
+            Vec::new(),
+        );
+    };
+    let Ok(images) = serde_json::from_value::<Vec<ImageAttachment>>(raw_images.clone()) else {
+        return (
+            serde_json::to_string(result).unwrap_or_default(),
+            Vec::new(),
+        );
+    };
+    obj.remove("images");
     (
-        serde_json::to_string(&response).unwrap_or_default(),
+        serde_json::to_string(&Value::Object(obj)).unwrap_or_default(),
         images,
     )
 }
