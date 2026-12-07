@@ -389,29 +389,21 @@ fn resolve_published_ref(branch: Option<&str>) -> ExportResult<String> {
     let Some(branch) = branch else {
         return Ok("refs/nacho/published".to_owned());
     };
-    let invalid = branch.is_empty()
-        || branch == "@"
-        || branch.starts_with('/')
-        || branch.ends_with('/')
-        || branch.ends_with('.')
-        || branch.contains("..")
-        || branch.contains("@{")
-        || branch.chars().any(|ch| {
-            ch.is_control()
-                || ch.is_whitespace()
-                || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
-        })
-        || branch.split('/').any(|seg| {
-            seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') || seg.ends_with(".lock")
-        });
-    if invalid {
+    if branch.is_empty() || branch.chars().any(char::is_control) {
         return Err(export_err(
             StatusCode::BAD_REQUEST,
             "invalid_branch",
-            format!("invalid branch `{branch}`"),
+            "branch must be non-empty without control characters",
         ));
     }
-    Ok(format!("refs/nacho/published-branches/{branch}"))
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(branch.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(format!("refs/nacho/published-branches/{hex}"))
 }
 
 fn serialize_bounded_response(res: &ExportChangesRes) -> ExportResult<Response> {

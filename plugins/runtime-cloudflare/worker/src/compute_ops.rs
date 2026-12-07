@@ -441,43 +441,14 @@ pub fn parse_mark_published_forward(raw: &str) -> Result<ValidatedChangesForward
     let (expected_generation, expected_workspace_id) =
         validate_identity_pair(&req.expected_generation, &req.expected_workspace_id)?;
     let snapshot_tree_sha = validate_oid_field(&req.snapshot_tree_sha, "snapshot_tree_sha")?;
-    let branch = match req.branch {
-        Some(raw) => {
-            validate_branch_field(&raw)?;
-            Some(raw)
-        }
-        None => None,
-    };
     let forward = WorkerMarkPublishedReq {
         repo_subpath: req.repo_subpath.filter(|s| !s.is_empty()),
-        branch,
+        branch: req.branch,
         snapshot_tree_sha,
         expected_generation: expected_generation.clone(),
         expected_workspace_id: expected_workspace_id.clone(),
     };
     encode_forward(expected_generation, expected_workspace_id, &forward)
-}
-
-fn validate_branch_field(branch: &str) -> Result<(), (u16, Value)> {
-    let invalid = branch.is_empty()
-        || branch == "@"
-        || branch.starts_with('/')
-        || branch.ends_with('/')
-        || branch.ends_with('.')
-        || branch.contains("..")
-        || branch.contains("@{")
-        || branch.chars().any(|ch| {
-            ch.is_control()
-                || ch.is_whitespace()
-                || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
-        })
-        || branch.split('/').any(|seg| {
-            seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') || seg.ends_with(".lock")
-        });
-    if invalid {
-        return Err(invalid_input_err(format!("invalid branch `{branch}`")));
-    }
-    Ok(())
 }
 
 pub fn should_hydrate_on_ensure(
