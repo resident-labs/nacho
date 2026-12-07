@@ -41,7 +41,6 @@ struct FakeHost {
     session_capabilities: Mutex<BTreeMap<String, Vec<ComputeCapability>>>,
     last_invoke: Mutex<Option<ComputeInvokeReq>>,
     compute_mode: ComputeMode,
-    custom_responses: Mutex<BTreeMap<String, Value>>,
     compute_raw_response: Mutex<Option<Value>>,
 }
 
@@ -60,16 +59,8 @@ impl FakeHost {
             session_capabilities: Mutex::new(BTreeMap::new()),
             last_invoke: Mutex::new(None),
             compute_mode: ComputeMode::Ready,
-            custom_responses: Mutex::new(BTreeMap::new()),
             compute_raw_response: Mutex::new(None),
         }
-    }
-
-    fn set_custom_response(&self, service: &str, value: Value) {
-        self.custom_responses
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(service.to_owned(), value);
     }
 
     fn set_compute_raw_response(&self, value: Value) {
@@ -123,19 +114,6 @@ impl FakeHost {
                 "output": "done",
                 "run_id": "run_42"
             })),
-            (other, "invoke_tool") => {
-                if let Some(value) = self
-                    .custom_responses
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .get(other)
-                    .cloned()
-                {
-                    Ok(value)
-                } else {
-                    Err(HostError::new("unknown", "unknown call"))
-                }
-            }
             _ => Err(HostError::new("unknown", "unknown call")),
         }
     }

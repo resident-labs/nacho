@@ -11,27 +11,16 @@ use serde_json::{Value, json};
 
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
-use crate::tools;
 
 #[derive(Default)]
-pub(super) struct ListFakeHost {
+struct ListFakeHost {
     kv: Mutex<BTreeMap<(String, String), Value>>,
-    http_calls: Mutex<Vec<(String, String)>>,
     responses: Mutex<VecDeque<(u16, Value)>>,
 }
 
 impl ListFakeHost {
-    pub(super) fn enqueue(&self, status: u16, body: Value) {
+    fn enqueue(&self, status: u16, body: Value) {
         self.responses.lock().unwrap().push_back((status, body));
-    }
-
-    pub(super) fn take_urls(&self) -> Vec<String> {
-        self.http_calls
-            .lock()
-            .unwrap()
-            .drain(..)
-            .map(|(_, url)| url)
-            .collect()
     }
 
     fn handle_storage(&self, method: &str, input: Value) -> Result<Value, HostError> {
@@ -63,10 +52,6 @@ impl ListFakeHost {
         let (status, body) = if req.url.ends_with("/user") {
             (200, json!({"login": "octocat"}))
         } else {
-            self.http_calls
-                .lock()
-                .unwrap()
-                .push((req.method, req.url));
             self.responses
                 .lock()
                 .unwrap()
