@@ -241,3 +241,13 @@ fn get_credential_enforces_strict_host_allowlist() {
     ));
     assert!(blocked.is_err());
 }
+
+#[test]
+fn native_tool_defs_accessor_returns_stock_definitions() {
+    let defs = crate::tool_defs();
+    let names: Vec<&str> = defs.iter().map(|def| def.name.as_str()).collect();
+    assert_eq!(defs.len(), 14);
+    assert!(names.contains(&"github_create_pr"));
+    assert!(names.contains(&"github_read_issue"));
+    assert!(names.contains(&"github_commit_files"));
+}

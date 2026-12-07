@@ -37,3 +37,8 @@ mod url;
 
 #[cfg(feature = "native")]
 pub use native::GithubNativePlugin;
+
+#[cfg(feature = "native")]
+pub fn tool_defs() -> Vec<nacho_contracts::llm::ToolDef> {
+    tools::tool_defs()
+}
