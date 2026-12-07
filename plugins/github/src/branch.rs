@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use crate::client;
 use crate::commit;
 use crate::host::{Host, HostError};
-use crate::url::{encode_path_segments, repo_prefix, validate_ref_name};
+use crate::url::{encode_path_segments, repo_prefix};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReadBranchArgs {
@@ -85,7 +85,7 @@ async fn resolve_branch_name<H: Host>(
 }
 
 fn validate_branch_name(raw: &str) -> Result<(), HostError> {
-    validate_ref_name("branch", raw).map_err(|err| HostError::new("invalid_branch", err.message))
+    commit::validate_branch_ref(raw).map_err(|err| HostError::new("invalid_branch", err.message))
 }
 
 fn parse_hex_field<'a>(value: &'a Value, code: &str, label: &str) -> Result<&'a str, HostError> {

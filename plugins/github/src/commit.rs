@@ -146,7 +146,7 @@ fn validate_args(args: &CommitFilesArgs) -> Result<String, HostError> {
     Ok(repo_prefix)
 }
 
-fn validate_branch_ref(branch: &str) -> Result<(), HostError> {
+pub(crate) fn validate_branch_ref(branch: &str) -> Result<(), HostError> {
     url::validate_ref_name("branch", branch)?;
     let bad_git_ref = branch == "@"
         || branch.contains("..")
@@ -292,7 +292,9 @@ async fn verify_branch_head<H: Host>(
         "{repo_prefix}/git/ref/heads/{}",
         url::encode_path_segments(branch),
     );
-    let res = client::request_json(host, cfg, "GET", &path, None).await?;
+    let res = client::request_json(host, cfg, "GET", &path, None)
+        .await
+        .map_err(|err| HostError::new("branch_head_check_failed", err.message))?;
     let head_sha = require_str(
         &res["object"]["sha"],
         "missing_ref_sha",

@@ -316,7 +316,7 @@ fn fails_fast_when_existing_branch_is_missing() {
     host.enqueue(404, json!({"message": "Not Found"}));
 
     let err = run(commit_files(&host, sample_args())).unwrap_err();
-    assert_eq!(err.code, "github_http_error");
+    assert_eq!(err.code, "branch_head_check_failed");
     assert!(err.message.contains("404"));
     assert_eq!(host.recorded().len(), 1);
 }
