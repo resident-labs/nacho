@@ -81,22 +81,26 @@ pub(crate) struct CommitFilesArgs {
     pub expected_tree_sha: Option<String>,
 }
 
+pub(crate) fn pre_publish_error(err: HostError) -> HostError {
+    HostError::new("pre_publish_failed", format!("{}: {}", err.code, err.message))
+}
+
 pub(crate) async fn commit_files<H: Host>(
     host: &H,
     args: CommitFilesArgs,
 ) -> Result<Value, HostError> {
     let (repo_prefix, cfg, base_tree) = prepare_commit(host, &args)
         .await
-        .map_err(|err| HostError::new("pre_publish_failed", format!("{}: {}", err.code, err.message)))?;
+        .map_err(pre_publish_error)?;
     let entries = create_tree_entries(host, &cfg, &repo_prefix, &args).await?;
     let tree_sha = create_tree(host, &cfg, &repo_prefix, &base_tree, entries).await?;
     if let Some(expected) = args.expected_tree_sha.as_deref()
         && tree_sha != expected
     {
-        return Err(HostError::new(
+        return Err(pre_publish_error(HostError::new(
             "tree_mismatch",
             format!("created tree `{tree_sha}` did not match expected_tree_sha `{expected}`"),
-        ));
+        )));
     }
     let commit_sha = create_commit_object(host, &cfg, &repo_prefix, &args, &tree_sha).await?;
     publish_branch_ref(host, &cfg, &repo_prefix, &args, &commit_sha).await?;

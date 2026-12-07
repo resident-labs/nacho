@@ -54,7 +54,10 @@ async fn dispatch_op<H: Host>(
         "read_branch" => branch::read_branch(host, decode(input)?).await,
         "get_file" => ops::get_file(host, decode(input)?).await,
         "put_file" => ops::put_file(host, decode(input)?).await,
-        "commit_files" => commit::commit_files(host, decode(input)?).await,
+        "commit_files" => {
+            let args = decode(input).map_err(commit::pre_publish_error)?;
+            commit::commit_files(host, args).await
+        }
         _ => dispatch_pr_and_issue_op(host, service, method, input).await,
     }
 }

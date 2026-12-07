@@ -84,7 +84,8 @@ async fn invoke_repo_tool<H: Host>(
             Ok(ok_json(format!("Read {path} from GitHub"), &res))
         }
         "github_commit_files" => {
-            let res = commit::commit_files(host, decode(args)?).await?;
+            let args = decode(args).map_err(commit::pre_publish_error)?;
+            let res = commit::commit_files(host, args).await?;
             let branch = res["branch"].as_str().unwrap_or("branch");
             let committed = res["files_committed"].as_u64().unwrap_or(0);
             let deleted = res["files_deleted"].as_u64().unwrap_or(0);

@@ -530,7 +530,9 @@ fn dispatch_rejects_invalid_mode_and_runs_github_commit_files_tool() {
         "message": "bad mode",
         "files": [{"path": "a.txt", "content": "x", "mode": "100600"}]
     });
-    assert!(run(api::dispatch(&host, services::GITHUB, "commit_files", bad_mode)).is_err());
+    let bad_err = run(api::dispatch(&host, services::GITHUB, "commit_files", bad_mode)).unwrap_err();
+    assert_pre_publish(&bad_err, "deserialize");
+    assert!(bad_err.message.contains("100600"));
     assert!(host.recorded().is_empty());
 
     enqueue_existing_branch_commit(&host, 1);
@@ -577,9 +579,9 @@ fn verifies_expected_tree_sha_before_publishing_ref() {
         expected_tree_sha: Some(OTHER_SHA.to_owned()),
         ..sample_args()
     };
-    assert_eq!(
-        run(commit_files(&host, mismatch)).unwrap_err().code,
-        "tree_mismatch"
+    assert_pre_publish(
+        &run(commit_files(&host, mismatch)).unwrap_err(),
+        "tree_mismatch",
     );
     assert_eq!(host.recorded().len(), 4);
 
