@@ -38,7 +38,7 @@ use crate::compute_ops::{
     provider_container_capabilities, provider_tier, requires_container_wake, reset_completed,
     resolve_ensure_owner, rollback_workspace_clear_on_busy, set_workspace_owner,
     should_hydrate_on_ensure, sync_workspace_payload, unpin_session, wait_for_clear_completion,
-    workspace_owner_kernel, workspace_reset_err,
+    wait_for_promotion_settle, workspace_owner_kernel, workspace_reset_err,
 };
 use crate::shell::ShellRunOutcome;
 use crate::workspace_router::{CfSandboxPlugin, SandboxBackend};
@@ -2668,5 +2668,36 @@ fn ensure_container_awake_refuses_empty_hydrate_on_initial_promotion_loss_or_mal
         assert!(
             matches!(fence_err, KernelError::Plugin { ref code, .. } if code == "workspace_reset")
         );
+    });
+}
+
+#[test]
+fn promotion_wait_settles_beyond_old_five_second_poll_budget() {
+    run(async {
+        let storage = Arc::new(SharedKvStorage::default());
+        let ctx = boot_ctx_with_storage(Arc::clone(&storage));
+        let sid = "sess-long-promotion";
+        set_workspace_owner(
+            &ctx,
+            sid,
+            WorkspaceOwner::Promoting {
+                since: now_ms(),
+                reset_gen: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut wait_fut = Box::pin(wait_for_promotion_settle(&ctx, sid));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for _ in 0..150 {
+            assert!(wait_fut.as_mut().poll(&mut cx).is_pending());
+        }
+
+        set_workspace_owner(&ctx, sid, WorkspaceOwner::Container { reset_gen: 0 })
+            .await
+            .unwrap();
+        let settled = wait_fut.await.unwrap();
+        assert_eq!(settled, WorkspaceOwner::Container { reset_gen: 0 });
     });
 }
