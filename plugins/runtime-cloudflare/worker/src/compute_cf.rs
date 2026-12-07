@@ -92,6 +92,41 @@ async fn call_void<Req: Serialize>(
     Ok(())
 }
 
+async fn ensure_awake_for_owner(
+    env: &Env,
+    sid: &str,
+    already_container: bool,
+    owner_reset_gen: u64,
+) -> Result<compute_ops::HealthIdentity, KernelError> {
+    compute_ops::ensure_container_awake(
+        already_container,
+        owner_reset_gen,
+        || {
+            let health_sid = sid.to_owned();
+            async move {
+                container_cf::fetch_health_raw(env, &health_sid)
+                    .await
+                    .map_err(|err| KernelError::plugin(&err.code, err.message))
+            }
+        },
+        |reset_gen| {
+            let hydrate_sid = sid.to_owned();
+            async move {
+                container_cf::hydrate_for_ensure(
+                    env,
+                    &hydrate_sid,
+                    std::collections::BTreeMap::new(),
+                    None,
+                    reset_gen,
+                )
+                .await
+                .map_err(|err| KernelError::plugin(&err.code, err.message))
+            }
+        },
+    )
+    .await
+}
+
 async fn handle_ensure(
     env: &Env,
     ctx: &Context,
@@ -141,33 +176,7 @@ async fn handle_ensure(
             )
             .await?;
         }
-        compute_ops::ensure_container_awake(
-            already_container,
-            owner_reset_gen,
-            || {
-                let health_sid = sid.clone();
-                async move {
-                    container_cf::fetch_health_raw(env, &health_sid)
-                        .await
-                        .map_err(|err| KernelError::plugin(&err.code, err.message))
-                }
-            },
-            |reset_gen| {
-                let hydrate_sid = sid.clone();
-                async move {
-                    container_cf::hydrate_for_ensure(
-                        env,
-                        &hydrate_sid,
-                        std::collections::BTreeMap::new(),
-                        None,
-                        reset_gen,
-                    )
-                    .await
-                    .map_err(|err| KernelError::plugin(&err.code, err.message))
-                }
-            },
-        )
-        .await
+        ensure_awake_for_owner(env, &sid, already_container, owner_reset_gen).await
     })
     .await?;
     Payload::json(&res)
