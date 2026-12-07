@@ -300,13 +300,22 @@ fn accepts_double_dot_repo_name_and_encodes_branch_segments() {
         .ends_with("/repos/octocat/demo..repo/git/refs/heads/feat/a%23b%25c"));
 }
 
+fn assert_pre_publish(err: &HostError, detail: &str) {
+    assert_eq!(err.code, "pre_publish_failed");
+    assert!(
+        err.message.contains(detail),
+        "expected `{detail}` in `{}`",
+        err.message
+    );
+}
+
 #[test]
 fn fails_fast_when_branch_tip_differs_from_parent_sha() {
     let host = FakeHost::configured();
     host.enqueue(200, json!({"object": {"sha": OTHER_SHA}}));
 
     let err = run(commit_files(&host, sample_args())).unwrap_err();
-    assert_eq!(err.code, "branch_head_mismatch");
+    assert_pre_publish(&err, "branch_head_mismatch");
     assert_eq!(host.recorded().len(), 1);
 }
 
@@ -316,8 +325,7 @@ fn fails_fast_when_existing_branch_is_missing() {
     host.enqueue(404, json!({"message": "Not Found"}));
 
     let err = run(commit_files(&host, sample_args())).unwrap_err();
-    assert_eq!(err.code, "branch_head_check_failed");
-    assert!(err.message.contains("404"));
+    assert_pre_publish(&err, "404");
     assert_eq!(host.recorded().len(), 1);
 }
 
@@ -356,13 +364,13 @@ fn rejects_empty_changeset_and_blank_message_before_http() {
         deleted_paths: Vec::new(),
         ..sample_args()
     };
-    assert_eq!(run(commit_files(&host, empty)).unwrap_err().code, "empty_commit");
+    assert_pre_publish(&run(commit_files(&host, empty)).unwrap_err(), "empty_commit");
 
     let blank = CommitFilesArgs {
         message: "   \n\t  ".to_owned(),
         ..sample_args()
     };
-    assert_eq!(run(commit_files(&host, blank)).unwrap_err().code, "invalid_message");
+    assert_pre_publish(&run(commit_files(&host, blank)).unwrap_err(), "invalid_message");
     assert!(host.recorded().is_empty());
 }
 
@@ -374,11 +382,7 @@ fn rejects_invalid_repo_branch_and_parent_sha_before_http() {
             repo: bad_repo.to_owned(),
             ..sample_args()
         };
-        assert_eq!(
-            run(commit_files(&host, args)).unwrap_err().code,
-            "invalid_argument",
-            "repo `{bad_repo}` should be rejected"
-        );
+        assert_pre_publish(&run(commit_files(&host, args)).unwrap_err(), "invalid_argument");
     }
     for bad_branch in [
         "",
@@ -406,11 +410,7 @@ fn rejects_invalid_repo_branch_and_parent_sha_before_http() {
                 create_branch,
                 ..sample_args()
             };
-            assert_eq!(
-                run(commit_files(&host, args)).unwrap_err().code,
-                "invalid_argument",
-                "branch `{bad_branch}` (create_branch={create_branch}) should be rejected"
-            );
+            assert_pre_publish(&run(commit_files(&host, args)).unwrap_err(), "invalid_argument");
         }
     }
     for bad_sha in ["", "abc", "111111111111111111111111111111111111111G", "111111111111111111111111111111111111111A"] {
@@ -418,11 +418,7 @@ fn rejects_invalid_repo_branch_and_parent_sha_before_http() {
             parent_sha: bad_sha.to_owned(),
             ..sample_args()
         };
-        assert_eq!(
-            run(commit_files(&host, args)).unwrap_err().code,
-            "invalid_parent_sha",
-            "sha `{bad_sha}` should be rejected"
-        );
+        assert_pre_publish(&run(commit_files(&host, args)).unwrap_err(), "invalid_parent_sha");
     }
     assert!(host.recorded().is_empty());
 }
@@ -440,11 +436,7 @@ fn rejects_unnormalized_and_duplicate_paths_before_http() {
             }],
             ..sample_args()
         };
-        assert_eq!(
-            run(commit_files(&host, args)).unwrap_err().code,
-            "invalid_path",
-            "path `{bad_path}` should be rejected"
-        );
+        assert_pre_publish(&run(commit_files(&host, args)).unwrap_err(), "invalid_path");
     }
     let dup_files = CommitFilesArgs {
         files: vec![
@@ -463,13 +455,13 @@ fn rejects_unnormalized_and_duplicate_paths_before_http() {
         ],
         ..sample_args()
     };
-    assert_eq!(run(commit_files(&host, dup_files)).unwrap_err().code, "duplicate_path");
+    assert_pre_publish(&run(commit_files(&host, dup_files)).unwrap_err(), "duplicate_path");
 
     let cross_dup = CommitFilesArgs {
         deleted_paths: vec!["README.md".to_owned()],
         ..sample_args()
     };
-    assert_eq!(run(commit_files(&host, cross_dup)).unwrap_err().code, "duplicate_path");
+    assert_pre_publish(&run(commit_files(&host, cross_dup)).unwrap_err(), "duplicate_path");
     assert!(host.recorded().is_empty());
 }
 
@@ -481,7 +473,7 @@ fn rejects_size_entry_count_and_base64_violations_before_http() {
         deleted_paths: (0..=MAX_FILES_PER_COMMIT).map(|i| format!("f{i}.txt")).collect(),
         ..sample_args()
     };
-    assert_eq!(run(commit_files(&host, too_many)).unwrap_err().code, "too_many_files");
+    assert_pre_publish(&run(commit_files(&host, too_many)).unwrap_err(), "too_many_files");
 
     let oversized = CommitFilesArgs {
         files: vec![CommitFileInput {
@@ -492,7 +484,7 @@ fn rejects_size_entry_count_and_base64_violations_before_http() {
         }],
         ..sample_args()
     };
-    assert_eq!(run(commit_files(&host, oversized)).unwrap_err().code, "file_too_large");
+    assert_pre_publish(&run(commit_files(&host, oversized)).unwrap_err(), "file_too_large");
 
     let bad_b64 = CommitFilesArgs {
         files: vec![CommitFileInput {
@@ -503,7 +495,7 @@ fn rejects_size_entry_count_and_base64_violations_before_http() {
         }],
         ..sample_args()
     };
-    assert_eq!(run(commit_files(&host, bad_b64)).unwrap_err().code, "invalid_base64");
+    assert_pre_publish(&run(commit_files(&host, bad_b64)).unwrap_err(), "invalid_base64");
 
     let half_plus = (MAX_BATCH_BYTES / 2) + 1;
     let over_batch = CommitFilesArgs {
@@ -523,7 +515,7 @@ fn rejects_size_entry_count_and_base64_violations_before_http() {
         ],
         ..sample_args()
     };
-    assert_eq!(run(commit_files(&host, over_batch)).unwrap_err().code, "batch_too_large");
+    assert_pre_publish(&run(commit_files(&host, over_batch)).unwrap_err(), "batch_too_large");
     assert!(host.recorded().is_empty());
 }
 
@@ -571,9 +563,9 @@ fn verifies_expected_tree_sha_before_publishing_ref() {
         expected_tree_sha: Some("not-a-sha".to_owned()),
         ..sample_args()
     };
-    assert_eq!(
-        run(commit_files(&host, bad)).unwrap_err().code,
-        "invalid_expected_tree_sha"
+    assert_pre_publish(
+        &run(commit_files(&host, bad)).unwrap_err(),
+        "invalid_expected_tree_sha",
     );
     assert!(host.recorded().is_empty());
 

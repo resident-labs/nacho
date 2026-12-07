@@ -85,12 +85,9 @@ pub(crate) async fn commit_files<H: Host>(
     host: &H,
     args: CommitFilesArgs,
 ) -> Result<Value, HostError> {
-    let repo_prefix = validate_args(&args)?;
-    let cfg = client::require_config(host).await?;
-    if !args.create_branch {
-        verify_branch_head(host, &cfg, &repo_prefix, &args.branch, &args.parent_sha).await?;
-    }
-    let base_tree = fetch_base_tree(host, &cfg, &repo_prefix, &args.parent_sha).await?;
+    let (repo_prefix, cfg, base_tree) = prepare_commit(host, &args)
+        .await
+        .map_err(|err| HostError::new("pre_publish_failed", format!("{}: {}", err.code, err.message)))?;
     let entries = create_tree_entries(host, &cfg, &repo_prefix, &args).await?;
     let tree_sha = create_tree(host, &cfg, &repo_prefix, &base_tree, entries).await?;
     if let Some(expected) = args.expected_tree_sha.as_deref()
@@ -112,6 +109,19 @@ pub(crate) async fn commit_files<H: Host>(
         "files_deleted": args.deleted_paths.len(),
         "created_branch": args.create_branch,
     }))
+}
+
+async fn prepare_commit<H: Host>(
+    host: &H,
+    args: &CommitFilesArgs,
+) -> Result<(String, GithubConfig, String), HostError> {
+    let repo_prefix = validate_args(args)?;
+    let cfg = client::require_config(host).await?;
+    if !args.create_branch {
+        verify_branch_head(host, &cfg, &repo_prefix, &args.branch, &args.parent_sha).await?;
+    }
+    let base_tree = fetch_base_tree(host, &cfg, &repo_prefix, &args.parent_sha).await?;
+    Ok((repo_prefix, cfg, base_tree))
 }
 
 fn validate_args(args: &CommitFilesArgs) -> Result<String, HostError> {
@@ -292,9 +302,7 @@ async fn verify_branch_head<H: Host>(
         "{repo_prefix}/git/ref/heads/{}",
         url::encode_path_segments(branch),
     );
-    let res = client::request_json(host, cfg, "GET", &path, None)
-        .await
-        .map_err(|err| HostError::new("branch_head_check_failed", err.message))?;
+    let res = client::request_json(host, cfg, "GET", &path, None).await?;
     let head_sha = require_str(
         &res["object"]["sha"],
         "missing_ref_sha",
