@@ -849,6 +849,11 @@ test("pre-upgrade transient health failures stop after MAX_SLEEP_RETRIES and fai
   assert.equal(container.state.startCount, startsBeforeLost);
 
   container.state.healthStatus = 200;
+  const lostEnsure = await restarted.doInstance.fetch(makeReq("/health", { method: "GET", sessionId: "legacy-unhealthy" }));
+  assert.equal(lostEnsure.status, 503);
+  assert.equal((await lostEnsure.json()).code, "workspace_lost_unexpectedly");
+  assert.equal(container.state.startCount, startsBeforeLost);
+
   const freshAfterReset = await restarted.doInstance.fetch(makeReq("/hydrate", { method: "POST", sessionId: "legacy-unhealthy", body: {} }));
   assert.equal(freshAfterReset.status, 200);
 });
@@ -1957,7 +1962,10 @@ test("ensure/wake admission resets confirmed workspace loss once; next ensure bo
 
   const wakeResp = await h.doInstance.fetch(makeReq("/health", { method: "GET" }));
   assert.equal(wakeResp.status, 200);
-  const oldGen = (await wakeResp.json()).generation;
+  const wakeData = await wakeResp.json();
+  const oldGen = wakeData.generation;
+  const oldWs = wakeData.workspace_id;
+  assert.ok(typeof oldWs === "string" && oldWs.length > 0);
 
   h.container.state.running = false;
   h.container.state.generation = null;
@@ -1972,16 +1980,34 @@ test("ensure/wake admission resets confirmed workspace loss once; next ensure bo
   assert.equal(rowAfterReset.last_admitted_generation, null);
   assert.equal(rowAfterReset.snapshot_kind, "absent");
 
+  const unhydratedResp = await h.doInstance.fetch(makeReq("/health", { method: "GET" }));
+  assert.equal(unhydratedResp.status, 200);
+  const unhydratedData = await unhydratedResp.json();
+  assert.notEqual(unhydratedData.generation, oldGen);
+  assert.equal(unhydratedData.hydrated, false);
+  assert.equal(unhydratedData.workspace_id, null);
+  assert.equal(h.container.state.startCount, startsBeforeLoss + 1);
+
+  const rehydrateResp = await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  assert.equal(rehydrateResp.status, 200);
+  const rehydrateData = await rehydrateResp.json();
+  assert.ok(typeof rehydrateData.workspace_id === "string" && rehydrateData.workspace_id.length > 0);
+  assert.notEqual(rehydrateData.workspace_id, oldWs);
+  assert.equal(h.container.state.startCount, startsBeforeLoss + 1);
+
   const freshResp = await h.doInstance.fetch(makeReq("/health", { method: "GET" }));
   assert.equal(freshResp.status, 200);
   const freshData = await freshResp.json();
-  assert.notEqual(freshData.generation, oldGen);
-  assert.equal(freshData.hydrated, false);
+  assert.equal(freshData.generation, unhydratedData.generation);
+  assert.equal(freshData.workspace_id, rehydrateData.workspace_id);
+  assert.equal(freshData.hydrated, true);
   assert.equal(h.container.state.startCount, startsBeforeLoss + 1);
 
   const secondResp = await h.doInstance.fetch(makeReq("/health", { method: "GET" }));
   assert.equal(secondResp.status, 200);
-  assert.equal((await secondResp.json()).generation, freshData.generation);
+  const secondData = await secondResp.json();
+  assert.equal(secondData.generation, freshData.generation);
+  assert.equal(secondData.workspace_id, freshData.workspace_id);
   assert.equal(h.container.state.startCount, startsBeforeLoss + 1);
 });
 
@@ -2103,4 +2129,63 @@ test("lost-workspace reset commits fresh row even when second R2 delete fails, a
     freshGen,
   );
   h.container.destroy = origDestroy;
+});
+
+test("background /exec/stream probe fails on loss without resetting; foreground ensure consumes loss once and next promotion hydrates fresh", async () => {
+  const h = createHarness();
+  const hydrate1 = await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  assert.equal(hydrate1.status, 200);
+  const ws1 = (await hydrate1.json()).workspace_id;
+  const gen1 = h.container.state.generation;
+  assert.ok(typeof ws1 === "string" && ws1.length > 0);
+
+  const sleepResp = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(sleepResp.status, 200);
+  const savedSnapKey = h.sqlStorage.exec("SELECT snapshot_r2_key FROM workspace_lifecycle WHERE id = 1").toArray()[0].snapshot_r2_key;
+  assert.ok(savedSnapKey && h.bucket.objects.has(savedSnapKey));
+
+  const wakeResp = await h.doInstance.fetch(makeReq("/health", { method: "GET" }));
+  assert.equal(wakeResp.status, 200);
+  const gen2 = (await wakeResp.json()).generation;
+
+  h.container.state.running = false;
+  h.container.state.generation = null;
+  const startsBeforeLoss = h.container.state.startCount;
+
+  const probeResp = await h.doInstance.fetch(makeReq("/exec/stream", {
+    method: "POST",
+    body: { command: "true" },
+  }));
+  assert.equal(probeResp.status, 503);
+  assert.equal((await probeResp.json()).code, "workspace_lost_unexpectedly");
+  assert.equal(h.container.state.startCount, startsBeforeLoss);
+  assert.equal(h.bucket.objects.has(savedSnapKey), true);
+  assert.equal(
+    h.sqlStorage.exec("SELECT last_admitted_generation FROM workspace_lifecycle WHERE id = 1").toArray()[0].last_admitted_generation,
+    gen2,
+  );
+
+  const ensureLost = await h.doInstance.fetch(makeReq("/health", { method: "GET" }));
+  assert.equal(ensureLost.status, 503);
+  assert.equal((await ensureLost.json()).code, "workspace_lost_unexpectedly");
+  assert.equal(h.container.state.startCount, startsBeforeLoss);
+  assert.equal(h.bucket.objects.has(savedSnapKey), false);
+  const rowAfterReset = h.sqlStorage.exec("SELECT last_admitted_generation, snapshot_kind FROM workspace_lifecycle WHERE id = 1").toArray()[0];
+  assert.equal(rowAfterReset.last_admitted_generation, null);
+  assert.equal(rowAfterReset.snapshot_kind, "absent");
+
+  const rehydrate = await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  assert.equal(rehydrate.status, 200);
+  const rehydrateData = await rehydrate.json();
+  assert.ok(typeof rehydrateData.workspace_id === "string" && rehydrateData.workspace_id.length > 0);
+  assert.notEqual(rehydrateData.workspace_id, ws1);
+
+  const ensureFresh = await h.doInstance.fetch(makeReq("/health", { method: "GET" }));
+  assert.equal(ensureFresh.status, 200);
+  const freshData = await ensureFresh.json();
+  assert.notEqual(freshData.generation, gen1);
+  assert.notEqual(freshData.generation, gen2);
+  assert.equal(freshData.workspace_id, rehydrateData.workspace_id);
+  assert.equal(freshData.hydrated, true);
+  assert.equal(h.container.state.startCount, startsBeforeLoss + 1);
 });
