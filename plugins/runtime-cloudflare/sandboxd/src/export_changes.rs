@@ -104,6 +104,8 @@ pub struct MarkPublishedReq {
     #[serde(default)]
     pub repo_subpath: Option<String>,
     #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
     pub snapshot_tree_sha: String,
     #[serde(default)]
     pub expected_generation: String,
@@ -335,6 +337,7 @@ pub async fn mark_published(
     let (expected_gen, expected_ws) =
         validate_identity_inputs(&req.expected_generation, &req.expected_workspace_id)?;
     let snapshot_tree_sha = validate_oid(&req.snapshot_tree_sha, "snapshot_tree_sha")?;
+    let pin_ref = resolve_published_ref(req.branch.as_deref())?;
     let _writer_guard = state.try_enter_writer().ok_or_else(|| {
         export_err(
             StatusCode::CONFLICT,
@@ -356,7 +359,7 @@ pub async fn mark_published(
             &[
                 "update-ref",
                 "--no-deref",
-                "refs/nacho/published",
+                &pin_ref,
                 &snapshot_tree_sha,
             ],
             None,
@@ -380,6 +383,21 @@ pub async fn mark_published(
         workspace_id,
         published_tree_sha: snapshot_tree_sha,
     }))
+}
+
+fn resolve_published_ref(branch: Option<&str>) -> ExportResult<String> {
+    let Some(branch) = branch else {
+        return Ok("refs/nacho/published".to_owned());
+    };
+    if branch.is_empty() || branch.chars().any(char::is_control) {
+        return Err(export_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_branch",
+            "branch must be non-empty without control characters",
+        ));
+    }
+    let hex = crate::archive::sha256_hex(branch.as_bytes());
+    Ok(format!("refs/nacho/published-branches/{hex}"))
 }
 
 fn serialize_bounded_response(res: &ExportChangesRes) -> ExportResult<Response> {

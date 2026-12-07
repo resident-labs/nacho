@@ -171,6 +171,8 @@ struct WorkerExportChangesReq {
 struct WorkerMarkPublishedReq {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repo_subpath: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
     snapshot_tree_sha: String,
     expected_generation: String,
     expected_workspace_id: String,
@@ -441,6 +443,7 @@ pub fn parse_mark_published_forward(raw: &str) -> Result<ValidatedChangesForward
     let snapshot_tree_sha = validate_oid_field(&req.snapshot_tree_sha, "snapshot_tree_sha")?;
     let forward = WorkerMarkPublishedReq {
         repo_subpath: req.repo_subpath.filter(|s| !s.is_empty()),
+        branch: req.branch,
         snapshot_tree_sha,
         expected_generation: expected_generation.clone(),
         expected_workspace_id: expected_workspace_id.clone(),

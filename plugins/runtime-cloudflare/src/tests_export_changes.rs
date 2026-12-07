@@ -125,6 +125,7 @@ fn export_changes_and_mark_published_roundtrip_over_streaming_http() {
         let pub_req = MarkPublishedReq {
             session_id: "sess-1".to_owned(),
             repo_subpath: Some("owner/repo".to_owned()),
+            branch: Some("root-topic-a".to_owned()),
             snapshot_tree_sha: SNAP_TREE.to_owned(),
             expected_generation: "boot-1".to_owned(),
             expected_workspace_id: "ws-1".to_owned(),
@@ -141,6 +142,7 @@ fn export_changes_and_mark_published_roundtrip_over_streaming_http() {
         assert!(reqs[0].to_ascii_lowercase().contains("authorization: bearer tok-123"));
         assert!(!reqs[0].contains("\"session_id\""));
         assert!(reqs[1].starts_with("POST /compute/sessions/sess-1/changes/published HTTP/"));
+        assert!(reqs[1].contains("\"branch\":\"root-topic-a\""));
     });
 }
 

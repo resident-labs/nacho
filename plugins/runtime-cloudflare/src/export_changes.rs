@@ -72,6 +72,8 @@ pub struct MarkPublishedReq {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_subpath: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub snapshot_tree_sha: String,
     pub expected_generation: String,
     pub expected_workspace_id: String,
@@ -501,6 +503,9 @@ pub(crate) async fn mark_published_direct(
     let mut map = Map::new();
     if let Some(subpath) = req.repo_subpath.as_deref().filter(|s| !s.is_empty()) {
         map.insert("repo_subpath".to_owned(), Value::String(subpath.to_owned()));
+    }
+    if let Some(branch) = req.branch.as_deref() {
+        map.insert("branch".to_owned(), Value::String(branch.to_owned()));
     }
     map.insert(
         "snapshot_tree_sha".to_owned(),
