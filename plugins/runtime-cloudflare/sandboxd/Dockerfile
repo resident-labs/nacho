@@ -15,6 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     npm \
     pkg-config \
     cmake \
+    clang \
+    libclang-dev \
     libssl-dev \
     ca-certificates \
     curl \
