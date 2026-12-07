@@ -72,6 +72,8 @@ pub struct MarkPublishedReq {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_subpath: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub snapshot_tree_sha: String,
     pub expected_generation: String,
     pub expected_workspace_id: String,
@@ -498,9 +500,15 @@ pub(crate) async fn mark_published_direct(
     if let Some(subpath) = req.repo_subpath.as_deref().filter(|s| !s.is_empty()) {
         validate_rel_path(subpath)?;
     }
+    if let Some(branch) = req.branch.as_deref() {
+        validate_branch_ref(branch)?;
+    }
     let mut map = Map::new();
     if let Some(subpath) = req.repo_subpath.as_deref().filter(|s| !s.is_empty()) {
         map.insert("repo_subpath".to_owned(), Value::String(subpath.to_owned()));
+    }
+    if let Some(branch) = req.branch.as_deref() {
+        map.insert("branch".to_owned(), Value::String(branch.to_owned()));
     }
     map.insert(
         "snapshot_tree_sha".to_owned(),
@@ -758,6 +766,31 @@ fn validate_file_entry(
                 "exported changeset exceeds max_total_bytes limit",
             )
         })?;
+    Ok(())
+}
+
+fn validate_branch_ref(branch: &str) -> Result<(), StreamExecError> {
+    let invalid = branch.is_empty()
+        || branch == "@"
+        || branch.starts_with('/')
+        || branch.ends_with('/')
+        || branch.ends_with('.')
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+        || branch.split('/').any(|seg| {
+            seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') || seg.ends_with(".lock")
+        });
+    if invalid {
+        return Err(StreamExecError::new(
+            "invalid_branch",
+            format!("invalid branch `{branch}`"),
+        ));
+    }
     Ok(())
 }
 
