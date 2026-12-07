@@ -19,9 +19,9 @@ pub const PROMOTION_STALE_MS: u64 = 120_000;
 pub const RESETTING_STALE_MS: u64 = 120_000;
 const OWNER_NAMESPACE: &str = "compute_cf_owner";
 const WORKSPACE_ROOT: &str = "/workspace";
-const PROMOTION_WAIT_MAX_ATTEMPTS: usize = 100;
+const PROMOTION_WAIT_MAX_ATTEMPTS: usize = 240;
 #[cfg(target_arch = "wasm32")]
-const PROMOTION_WAIT_STEP_MS: u64 = 50;
+const PROMOTION_WAIT_STEP_MS: u64 = 250;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceOwner {
