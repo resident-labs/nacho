@@ -24,9 +24,6 @@ mod anthropic_cache_tests;
 mod request_headers_tests;
 
 #[cfg(test)]
-mod tool_images_tests;
-
-#[cfg(test)]
 mod tests;
 
 pub const ID: &str = "nacho.llm";

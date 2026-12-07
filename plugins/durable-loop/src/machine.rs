@@ -147,9 +147,7 @@ pub(crate) fn accept_tool_result(
     output: &str,
     images: Vec<ImageAttachment>,
 ) -> LoopPhase {
-    checkpoint
-        .messages
-        .push(tool_message(call_id, output, images));
+    checkpoint.messages.push(tool_message(call_id, output, images));
     checkpoint.step += 1;
     if checkpoint.step >= checkpoint.max_steps {
         answer_pending_calls(&mut checkpoint.messages, NOT_RUN_STEP_LIMIT);

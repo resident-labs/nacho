@@ -71,14 +71,14 @@ pub(crate) struct ListPrsArgs {
     pub repo: String,
     #[serde(default = "default_open")]
     pub state: String,
-    #[serde(default)]
-    pub page: Option<u32>,
-    #[serde(default)]
-    pub per_page: Option<u32>,
+    #[serde(default = "default_page")]
+    pub page: u64,
+    #[serde(default = "default_per_page")]
+    pub per_page: u64,
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct RepoNumberArgs {
+pub(crate) struct ReadPrArgs {
     pub owner: String,
     pub repo: String,
     pub number: u64,
@@ -110,10 +110,17 @@ pub(crate) struct ListIssuesArgs {
     pub repo: String,
     #[serde(default = "default_open")]
     pub state: String,
-    #[serde(default)]
-    pub page: Option<u32>,
-    #[serde(default)]
-    pub per_page: Option<u32>,
+    #[serde(default = "default_page")]
+    pub page: u64,
+    #[serde(default = "default_per_page")]
+    pub per_page: u64,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ReadIssueArgs {
+    pub owner: String,
+    pub repo: String,
+    pub number: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -138,6 +145,27 @@ fn default_open() -> String {
 
 fn default_squash() -> String {
     "squash".to_owned()
+}
+
+fn default_page() -> u64 {
+    1
+}
+
+fn default_per_page() -> u64 {
+    20
+}
+
+fn validate_pagination(page: u64, per_page: u64) -> Result<(), HostError> {
+    if page == 0 {
+        return Err(HostError::new("invalid_argument", "page must be >= 1"));
+    }
+    if !(1..=100).contains(&per_page) {
+        return Err(HostError::new(
+            "invalid_argument",
+            "per_page must be between 1 and 100",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) async fn whoami<H: Host>(host: &H) -> Result<GithubStatusRes, HostError> {
@@ -286,24 +314,27 @@ pub(crate) async fn create_pr<H: Host>(host: &H, args: CreatePrArgs) -> Result<V
 pub(crate) async fn list_prs<H: Host>(host: &H, args: ListPrsArgs) -> Result<Value, HostError> {
     let prefix = repo_prefix(&args.owner, &args.repo)?;
     let state = validate_state(&args.state)?;
-    let (page, per_page) = resolve_pagination(args.page, args.per_page)?;
+    validate_pagination(args.page, args.per_page)?;
     let cfg = client::require_config(host).await?;
-    let path = format!("{prefix}/pulls?state={state}&per_page={per_page}&page={page}");
+    let path = format!(
+        "{prefix}/pulls?state={state}&page={}&per_page={}",
+        args.page, args.per_page,
+    );
     let res = client::request_json(host, &cfg, "GET", &path, None).await?;
-    let raw = res.as_array();
-    let raw_count = raw.map_or(0, Vec::len);
-    let items: Vec<Value> = raw
+    let raw_len = res.as_array().map_or(0, Vec::len);
+    let items: Vec<Value> = res
+        .as_array()
         .map(|arr| arr.iter().map(pr_summary).collect())
         .unwrap_or_default();
     Ok(json!({
         "pull_requests": items,
-        "page": page,
-        "per_page": per_page,
-        "has_more": raw_count >= per_page as usize,
+        "page": args.page,
+        "per_page": args.per_page,
+        "has_more": raw_len >= args.per_page as usize,
     }))
 }
 
-pub(crate) async fn read_pr<H: Host>(host: &H, args: RepoNumberArgs) -> Result<Value, HostError> {
+pub(crate) async fn read_pr<H: Host>(host: &H, args: ReadPrArgs) -> Result<Value, HostError> {
     let prefix = repo_prefix(&args.owner, &args.repo)?;
     validate_positive_number(args.number)?;
     let cfg = client::require_config(host).await?;
@@ -367,13 +398,16 @@ pub(crate) async fn list_issues<H: Host>(
 ) -> Result<Value, HostError> {
     let prefix = repo_prefix(&args.owner, &args.repo)?;
     let state = validate_state(&args.state)?;
-    let (page, per_page) = resolve_pagination(args.page, args.per_page)?;
+    validate_pagination(args.page, args.per_page)?;
     let cfg = client::require_config(host).await?;
-    let path = format!("{prefix}/issues?state={state}&per_page={per_page}&page={page}");
+    let path = format!(
+        "{prefix}/issues?state={state}&page={}&per_page={}",
+        args.page, args.per_page,
+    );
     let res = client::request_json(host, &cfg, "GET", &path, None).await?;
-    let raw = res.as_array();
-    let raw_count = raw.map_or(0, Vec::len);
-    let items: Vec<Value> = raw
+    let raw_len = res.as_array().map_or(0, Vec::len);
+    let items: Vec<Value> = res
+        .as_array()
         .map(|arr| {
             arr.iter()
                 .filter(|item| item.get("pull_request").is_none())
@@ -383,25 +417,25 @@ pub(crate) async fn list_issues<H: Host>(
         .unwrap_or_default();
     Ok(json!({
         "issues": items,
-        "page": page,
-        "per_page": per_page,
-        "has_more": raw_count >= per_page as usize,
+        "page": args.page,
+        "per_page": args.per_page,
+        "has_more": raw_len >= args.per_page as usize,
     }))
 }
 
-pub(crate) async fn read_issue<H: Host>(
-    host: &H,
-    args: RepoNumberArgs,
-) -> Result<Value, HostError> {
+pub(crate) async fn read_issue<H: Host>(host: &H, args: ReadIssueArgs) -> Result<Value, HostError> {
     let prefix = repo_prefix(&args.owner, &args.repo)?;
     validate_positive_number(args.number)?;
     let cfg = client::require_config(host).await?;
     let path = format!("{prefix}/issues/{}", args.number);
     let issue = client::request_json(host, &cfg, "GET", &path, None).await?;
-    if issue.get("pull_request").is_some() {
+    if issue.get("pull_request").is_some_and(|v| !v.is_null()) {
         return Err(HostError::new(
             "not_an_issue",
-            "number refers to a pull request; use read_pr / github_read_pr instead",
+            format!(
+                "number {} is a pull request; use read_pr / github_read_pr instead",
+                args.number
+            ),
         ));
     }
     let mut summary = issue_summary(&issue);
@@ -423,24 +457,6 @@ pub(crate) async fn comment_issue<H: Host>(
         "id": res["id"],
         "html_url": res["html_url"],
     }))
-}
-
-fn resolve_pagination(
-    page: Option<u32>,
-    per_page: Option<u32>,
-) -> Result<(u32, u32), HostError> {
-    let page = page.unwrap_or(1);
-    let per_page = per_page.unwrap_or(20);
-    if page < 1 {
-        return Err(HostError::new("invalid_argument", "page must be >= 1"));
-    }
-    if !(1..=100).contains(&per_page) {
-        return Err(HostError::new(
-            "invalid_argument",
-            "per_page must be between 1 and 100",
-        ));
-    }
-    Ok((page, per_page))
 }
 
 fn label_names(item: &Value) -> Vec<String> {

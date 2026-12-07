@@ -7,6 +7,22 @@ pub enum MessagePart<'a> {
     Image(&'a ImageAttachment),
 }
 
+pub fn tool_result_text(message: &ChatMessage) -> String {
+    if message.images.is_empty() {
+        return message.content.clone();
+    }
+    let marker = if message.images.len() == 1 {
+        "[image omitted: tool result images are not sent to this model]"
+    } else {
+        "[images omitted: tool result images are not sent to this model]"
+    };
+    if message.content.trim().is_empty() {
+        marker.to_owned()
+    } else {
+        format!("{}\n{marker}", message.content)
+    }
+}
+
 pub fn parts(message: &ChatMessage) -> Vec<MessagePart<'_>> {
     if message.images.is_empty() {
         return vec![MessagePart::Text(&message.content)];
@@ -67,33 +83,5 @@ fn match_mention<'a>(token: &str, images: &'a [ImageAttachment]) -> Option<&'a I
 fn push_text<'a>(out: &mut Vec<MessagePart<'a>>, slice: &'a str) {
     if !slice.is_empty() {
         out.push(MessagePart::Text(slice));
-    }
-}
-
-pub fn normalize_image_mime(mime: &str) -> &str {
-    let base = mime.split(';').next().unwrap_or(mime).trim();
-    if base.eq_ignore_ascii_case("image/jpg") {
-        "image/jpeg"
-    } else {
-        base
-    }
-}
-
-pub fn tool_text_omitting_images(message: &ChatMessage) -> String {
-    if message.images.is_empty() {
-        return message.content.clone();
-    }
-    let note = if message.images.len() == 1 {
-        "[1 tool image omitted: this adapter does not support images in tool results]".to_owned()
-    } else {
-        format!(
-            "[{} tool images omitted: this adapter does not support images in tool results]",
-            message.images.len()
-        )
-    };
-    if message.content.trim().is_empty() {
-        note
-    } else {
-        format!("{}\n{note}", message.content)
     }
 }

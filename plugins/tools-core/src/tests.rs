@@ -115,7 +115,7 @@ impl FakeHost {
             (services::STORAGE, "kv_list") => self.list(input),
             (services::COMPUTE, "capabilities") => self.compute_capabilities(input),
             (services::COMPUTE, "invoke_tool") => self.compute_invoke(input),
-            ("service.custom", "invoke_tool") => Ok(external_result()),
+            ("service.custom", "invoke_tool") => Ok(external_tool_result(&input)),
             ("service.custom_alt", "invoke_tool") => Ok(alt_external_result()),
             ("service.custom_run", "invoke_tool") => Ok(json!({
                 "ok": true,
@@ -646,8 +646,128 @@ fn tool_names(host: &FakeHost) -> Vec<String> {
         .collect()
 }
 
+fn external_tool_result(input: &Value) -> Value {
+    let name = input
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if name == "good_images" {
+        return json!({
+            "ok": true,
+            "summary": "screenshot taken",
+            "output": "screenshot taken",
+            "images": [{
+                "id": "img-1",
+                "name": "shot.png",
+                "mime_type": "image/png",
+                "size_bytes": 0,
+                "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+            }]
+        });
+    }
+    if name == "bad_images" {
+        return json!({
+            "ok": true,
+            "summary": "screenshot taken",
+            "output": "screenshot taken",
+            "images": [{
+                "id": "img-1",
+                "name": "shot.png",
+                "mime_type": "image/jpeg",
+                "size_bytes": 0,
+                "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+            }]
+        });
+    }
+    if name == "schema_bad_images" {
+        return json!({
+            "ok": true,
+            "summary": "screenshot taken",
+            "output": "screenshot taken",
+            "images": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        });
+    }
+    external_result()
+}
+
 mod run_id;
-mod tool_images;
+
+#[test]
+fn external_tool_images_are_validated_and_normalized() {
+    let host = FakeHost::new();
+    register(&host, "plugin.custom", "good_images", "service.custom");
+    let response = invoke(&host, "good_images", json!({}));
+    assert!(response.ok);
+    assert_eq!(response.images.len(), 1);
+    assert_eq!(response.images[0].mime_type, "image/png");
+    assert_eq!(response.images[0].size_bytes, 68);
+}
+
+#[test]
+fn external_tool_with_malformed_images_fails_without_leaking_data() {
+    let host = FakeHost::new();
+    register(&host, "plugin.custom", "bad_images", "service.custom");
+    let response = invoke(&host, "bad_images", json!({}));
+    assert!(!response.ok);
+    assert!(response.images.is_empty());
+    assert!(!response.output.contains("iVBOR"));
+    assert!(response.output.contains("mime type"));
+}
+
+#[test]
+fn external_tool_with_schema_malformed_images_fails_without_leaking_data() {
+    let host = FakeHost::new();
+    register(&host, "plugin.custom", "schema_bad_images", "service.custom");
+    let response = invoke(&host, "schema_bad_images", json!({}));
+    assert!(!response.ok);
+    assert!(response.images.is_empty());
+    assert!(!response.output.contains("iVBOR"));
+    assert!(response.output.contains("malformed"));
+}
+
+#[test]
+fn pre_invoke_and_compute_results_also_validate_images() {
+    let bad_img = json!({
+        "id": "img-1",
+        "name": "shot.png",
+        "mime_type": "image/jpeg",
+        "size_bytes": 0,
+        "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+    });
+    let pre_invoke_host = FakeHost::with_emit_hook(move |topic, mut data| {
+        if topic == topics::TOOLS_PRE_INVOKE {
+            data["result"] = json!({
+                "ok": true,
+                "summary": "intercepted",
+                "output": "ok",
+                "images": [bad_img.clone()]
+            });
+        }
+        Ok(data)
+    });
+    let pre_invoke = invoke(&pre_invoke_host, "read_file", json!({"path": "a.txt"}));
+    assert!(!pre_invoke.ok);
+    assert!(pre_invoke.images.is_empty());
+    assert!(!pre_invoke.output.contains("iVBOR"));
+
+    let compute_host = FakeHost::new();
+    compute_host.set_compute_raw_response(json!({
+        "ok": true,
+        "summary": "computed",
+        "output": "ok",
+        "images": [{
+            "id": "img-1",
+            "name": "shot.png",
+            "mime_type": "image/jpeg",
+            "size_bytes": 0,
+            "data_base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        }]
+    }));
+    let compute = invoke(&compute_host, "read_file", json!({"path": "a.txt"}));
+    assert!(!compute.ok);
+    assert!(compute.images.is_empty());
+    assert!(!compute.output.contains("iVBOR"));
+}
 
 #[test]
 fn unknown_method_is_rejected() {

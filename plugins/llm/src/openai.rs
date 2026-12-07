@@ -143,7 +143,7 @@ fn message(message: &ChatMessage) -> Value {
 
 fn message_content(message: &ChatMessage) -> Value {
     if message.role == "tool" {
-        return Value::from(multimodal::tool_text_omitting_images(message));
+        return Value::from(multimodal::tool_result_text(message));
     }
     if message.images.is_empty() {
         return Value::from(message.content.clone());
@@ -356,7 +356,86 @@ fn append_calls(state: &mut StreamState, delta: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_response;
+    use nacho_contracts::llm::{
+        ChatMessage, CompleteReq, ImageAttachment, ModelConfig, ToolCall, ToolDef,
+    };
+    use serde_json::{Value, json};
+
+    use super::{build_request, parse_response};
+
+    fn request() -> CompleteReq {
+        CompleteReq {
+            config: ModelConfig {
+                provider: "openai".to_owned(),
+                model: "gpt-5".to_owned(),
+                base_url: None,
+                api_key: Some("sk-test".to_owned()),
+                max_tokens: None,
+                reasoning_effort: None,
+                account_id: None,
+            },
+            messages: vec![
+                ChatMessage {
+                    role: "user".to_owned(),
+                    content: "hello".to_owned(),
+                    images: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                ChatMessage {
+                    role: "assistant".to_owned(),
+                    content: String::new(),
+                    images: Vec::new(),
+                    tool_calls: vec![ToolCall {
+                        id: "call_1".to_owned(),
+                        name: "code_exec".to_owned(),
+                        arguments: "{\"code\":\"ls\"}".to_owned(),
+                    }],
+                    tool_call_id: None,
+                },
+            ],
+            tools: vec![ToolDef {
+                name: "code_exec".to_owned(),
+                description: "run code".to_owned(),
+                parameters: json!({ "type": "object" }),
+            }],
+            stream_session_id: None,
+            headers: Default::default(),
+        }
+    }
+
+    fn body(raw: &str) -> Value {
+        serde_json::from_str(raw).unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn tool_message_with_images_stays_text_only() {
+        let mut request = request();
+        request.messages.push(ChatMessage {
+            role: "tool".to_owned(),
+            content: "a.txt".to_owned(),
+            images: vec![ImageAttachment {
+                id: "img-1".to_owned(),
+                name: "shot.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                size_bytes: 68,
+                data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+                    .to_owned(),
+            }],
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_1".to_owned()),
+        });
+        let built = build_request(&request);
+        let body = body(built.body.as_deref().unwrap_or_default());
+        let tool_message = &body["messages"][2];
+        assert_eq!(tool_message["role"], json!("tool"));
+        assert_eq!(tool_message["tool_call_id"], json!("call_1"));
+        assert_eq!(
+            tool_message["content"],
+            json!("a.txt\n[image omitted: tool result images are not sent to this model]")
+        );
+        assert!(!built.body.as_deref().unwrap_or_default().contains("image_url"));
+    }
 
     #[test]
     fn parses_openai_and_deepseek_cached_token_fields() {
