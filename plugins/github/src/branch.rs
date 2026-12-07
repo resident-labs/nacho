@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use crate::client;
 use crate::commit;
 use crate::host::{Host, HostError};
+use crate::url::{encode_path_segments, repo_prefix, validate_ref_name};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReadBranchArgs {
@@ -67,7 +68,7 @@ async fn resolve_branch_name<H: Host>(
 ) -> Result<String, HostError> {
     match explicit {
         Some(branch) => {
-            commit::validate_branch_name(branch)?;
+            validate_branch_name(branch)?;
             Ok(branch.to_owned())
         }
         None => {
@@ -77,27 +78,14 @@ async fn resolve_branch_name<H: Host>(
                 .ok_or_else(|| {
                     HostError::new("missing_default_branch", "could not resolve default branch")
                 })?;
-            commit::validate_branch_name(default_branch)?;
+            validate_branch_name(default_branch)?;
             Ok(default_branch.to_owned())
         }
     }
 }
 
-fn repo_prefix(owner: &str, repo: &str) -> Result<String, HostError> {
-    commit::validate_repo_segment("owner", owner)?;
-    commit::validate_repo_segment("repo", repo)?;
-    Ok(format!(
-        "/repos/{}/{}",
-        commit::percent_encode_segment(owner),
-        commit::percent_encode_segment(repo),
-    ))
-}
-
-fn encode_path_segments(raw: &str) -> String {
-    raw.split('/')
-        .map(commit::percent_encode_segment)
-        .collect::<Vec<_>>()
-        .join("/")
+fn validate_branch_name(raw: &str) -> Result<(), HostError> {
+    validate_ref_name("branch", raw).map_err(|err| HostError::new("invalid_branch", err.message))
 }
 
 fn parse_hex_field<'a>(value: &'a Value, code: &str, label: &str) -> Result<&'a str, HostError> {

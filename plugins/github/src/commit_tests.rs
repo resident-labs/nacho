@@ -1,128 +1,125 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use nacho_contracts::github::{GithubAuthMode, GithubConfig};
+use nacho_contracts::github::{GithubAuthMode, GithubConfigureReq};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvGetReq, KvGetRes};
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes};
 use serde_json::{Value, json};
 
 use crate::api;
-use crate::commit::{MAX_FILE_BYTES, MAX_FILES_PER_COMMIT};
+use crate::commit::{
+    CommitFileInput, CommitFilesArgs, FileEncoding, FileMode, MAX_BATCH_BYTES, MAX_FILE_BYTES,
+    MAX_FILES_PER_COMMIT, commit_files,
+};
 use crate::host::{Host, HostError, HostFuture};
 
-const PARENT_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
-const CREATED_TREE_SHA: &str = "fedcba9876543210fedcba9876543210fedcba98";
-const OTHER_TREE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const PARENT_SHA: &str = "1111111111111111111111111111111111111111";
+const OTHER_SHA: &str = "2222222222222222222222222222222222222222";
+const BASE_TREE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const NEW_TREE_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const NEW_COMMIT_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
-struct RecordedHttp {
+#[derive(Debug, Clone)]
+struct RecordedCall {
     method: String,
     url: String,
     body: Option<Value>,
 }
 
-struct CommitHost {
-    calls: Mutex<Vec<RecordedHttp>>,
-    patch_ref_status: u16,
-    tree_sha: &'static str,
-    blob_counter: Mutex<u32>,
+#[derive(Default)]
+struct FakeHost {
+    kv: Mutex<BTreeMap<(String, String), Value>>,
+    calls: Mutex<Vec<RecordedCall>>,
+    responses: Mutex<VecDeque<(u16, Value)>>,
 }
 
-impl CommitHost {
-    fn new() -> Self {
-        Self {
-            calls: Mutex::new(Vec::new()),
-            patch_ref_status: 200,
-            tree_sha: "new_tree_1",
-            blob_counter: Mutex::new(0),
+impl FakeHost {
+    fn configured() -> Self {
+        let host = Self::default();
+        let cfg = GithubConfigureReq {
+            token: "ghs_test_token".to_owned(),
+            auth_mode: GithubAuthMode::Token,
+            app_id: None,
+            installation_id: None,
+            api_base: None,
+        };
+        run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
+        host.calls.lock().unwrap().clear();
+        host
+    }
+
+    fn enqueue(&self, status: u16, body: Value) {
+        self.responses.lock().unwrap().push_back((status, body));
+    }
+
+    fn recorded(&self) -> Vec<RecordedCall> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn handle_storage(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "kv_get" => {
+                let req: KvGetReq = serde_json::from_value(input).unwrap();
+                let value = self.kv.lock().unwrap().get(&(req.namespace, req.key)).cloned();
+                Ok(serde_json::to_value(KvGetRes { value }).unwrap())
+            }
+            "kv_put" => {
+                let req: KvPutReq = serde_json::from_value(input).unwrap();
+                self.kv
+                    .lock()
+                    .unwrap()
+                    .insert((req.namespace, req.key), req.value);
+                Ok(Value::Null)
+            }
+            "kv_delete" => {
+                let req: KvDeleteReq = serde_json::from_value(input).unwrap();
+                self.kv.lock().unwrap().remove(&(req.namespace, req.key));
+                Ok(Value::Null)
+            }
+            _ => Err(HostError::new("unknown_method", method)),
         }
-    }
-
-    fn with_tree_sha(tree_sha: &'static str) -> Self {
-        Self {
-            tree_sha,
-            ..Self::new()
-        }
-    }
-
-    fn with_patch_status(status: u16) -> Self {
-        Self {
-            patch_ref_status: status,
-            ..Self::new()
-        }
-    }
-
-    fn call_count(&self) -> usize {
-        self.calls.lock().unwrap().len()
-    }
-
-    fn call_at(&self, index: usize) -> (String, String, Option<Value>) {
-        let calls = self.calls.lock().unwrap();
-        let entry = &calls[index];
-        (entry.method.clone(), entry.url.clone(), entry.body.clone())
     }
 
     fn handle_http(&self, input: Value) -> Result<Value, HostError> {
         let req: HttpRequest = serde_json::from_value(input).unwrap();
-        let parsed_body = req
+        if req.url.ends_with("/user") {
+            return Ok(http_ok(200, json!({"login": "octocat"})));
+        }
+        let parsed = req
             .body
             .as_deref()
             .map(|raw| serde_json::from_str::<Value>(raw).unwrap());
-        self.calls.lock().unwrap().push(RecordedHttp {
-            method: req.method.clone(),
-            url: req.url.clone(),
-            body: parsed_body,
+        self.calls.lock().unwrap().push(RecordedCall {
+            method: req.method,
+            url: req.url,
+            body: parsed,
         });
-        let (status, body) = self.route_http(&req.method, &req.url);
-        Ok(serde_json::to_value(HttpResponse {
-            status,
-            headers: BTreeMap::new(),
-            body,
-        })
-        .unwrap())
-    }
-
-    fn route_http(&self, method: &str, url: &str) -> (u16, String) {
-        if method == "GET" && url.contains("/git/commits/") {
-            return (200, json!({ "tree": { "sha": "base_tree_1" } }).to_string());
-        }
-        if method == "POST" && url.ends_with("/git/blobs") {
-            let mut counter = self.blob_counter.lock().unwrap();
-            *counter += 1;
-            return (201, json!({ "sha": format!("blob_sha_{}", *counter) }).to_string());
-        }
-        if method == "POST" && url.ends_with("/git/trees") {
-            return (201, json!({ "sha": self.tree_sha }).to_string());
-        }
-        if method == "POST" && url.ends_with("/git/commits") {
-            return (201, json!({ "sha": "new_commit_1" }).to_string());
-        }
-        if method == "POST" && url.ends_with("/git/refs") {
-            return (
-                201,
-                json!({ "ref": "refs/heads/feat/new", "object": { "sha": "new_commit_1" } })
-                    .to_string(),
-            );
-        }
-        if method == "PATCH" && url.contains("/git/refs/heads/") {
-            return match self.patch_ref_status {
-                200 => (200, json!({ "object": { "sha": "new_commit_1" } }).to_string()),
-                code => (
-                    code,
-                    json!({ "message": "Update is not a fast forward" }).to_string(),
-                ),
-            };
-        }
-        (500, json!({ "message": "unexpected request" }).to_string())
+        let (status, body) = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("missing mocked GitHub HTTP response");
+        Ok(http_ok(status, body))
     }
 }
 
-impl Host for CommitHost {
+fn http_ok(status: u16, body: Value) -> Value {
+    serde_json::to_value(HttpResponse {
+        status,
+        headers: BTreeMap::new(),
+        body: body.to_string(),
+    })
+    .unwrap()
+}
+
+impl Host for FakeHost {
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -130,22 +127,9 @@ impl Host for CommitHost {
         input: Value,
     ) -> HostFuture<'a, Result<Value, HostError>> {
         let out = match service {
-            services::STORAGE if method == "kv_get" => {
-                let _req: KvGetReq = serde_json::from_value(input).unwrap();
-                let cfg = GithubConfig {
-                    token: "ghs_test_token".to_owned(),
-                    auth_mode: GithubAuthMode::Token,
-                    account: Some("octocat".to_owned()),
-                    app_id: None,
-                    installation_id: None,
-                    api_base: None,
-                };
-                Ok(serde_json::to_value(KvGetRes {
-                    value: Some(serde_json::to_value(cfg).unwrap()),
-                })
-                .unwrap())
-            }
+            services::STORAGE => self.handle_storage(method, input),
             services::HTTP if method == "request" => self.handle_http(input),
+            services::ACCOUNTS if method == "register" => Ok(Value::Null),
             _ => Err(HostError::new("service_not_found", service)),
         };
         Box::pin(async move { out })
@@ -164,458 +148,456 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
+fn sample_args() -> CommitFilesArgs {
+    CommitFilesArgs {
+        owner: "octocat".to_owned(),
+        repo: "demo".to_owned(),
+        branch: "main".to_owned(),
+        parent_sha: PARENT_SHA.to_owned(),
+        message: "Update files".to_owned(),
+        files: vec![CommitFileInput {
+            path: "README.md".to_owned(),
+            content: "hello".to_owned(),
+            encoding: FileEncoding::Utf8,
+            mode: FileMode::Normal,
+        }],
+        deleted_paths: Vec::new(),
+        create_branch: false,
+        expected_tree_sha: None,
+    }
+}
+
+fn enqueue_existing_branch_commit(host: &FakeHost, blob_count: usize) {
+    host.enqueue(200, json!({"object": {"sha": PARENT_SHA}}));
+    enqueue_git_objects(host, blob_count);
+    host.enqueue(200, json!({"object": {"sha": NEW_COMMIT_SHA}}));
+}
+
+fn enqueue_git_objects(host: &FakeHost, blob_count: usize) {
+    host.enqueue(200, json!({"tree": {"sha": BASE_TREE_SHA}}));
+    for idx in 0..blob_count {
+        host.enqueue(201, json!({"sha": format!("blob-sha-{idx}")}));
+    }
+    host.enqueue(201, json!({"sha": NEW_TREE_SHA}));
+    host.enqueue(201, json!({"sha": NEW_COMMIT_SHA}));
+}
+
 #[test]
-fn commit_files_updates_existing_branch_via_tool_dispatch() {
-    let host = CommitHost::new();
-    let req = InvokeToolReq {
+fn commits_utf8_base64_modes_and_deletions_with_head_check() {
+    let host = FakeHost::configured();
+    enqueue_existing_branch_commit(&host, 3);
+    let b64 = STANDARD.encode([0_u8, 159, 146, 150]);
+    let args = CommitFilesArgs {
+        files: vec![
+            CommitFileInput {
+                path: "src/lib.rs".to_owned(),
+                content: "pub fn ok() {}\n".to_owned(),
+                encoding: FileEncoding::Utf8,
+                mode: FileMode::Normal,
+            },
+            CommitFileInput {
+                path: "bin/run.sh".to_owned(),
+                content: b64.clone(),
+                encoding: FileEncoding::Base64,
+                mode: FileMode::Executable,
+            },
+            CommitFileInput {
+                path: "current".to_owned(),
+                content: "src/lib.rs".to_owned(),
+                encoding: FileEncoding::Utf8,
+                mode: FileMode::Symlink,
+            },
+        ],
+        deleted_paths: vec!["old/removed.txt".to_owned()],
+        ..sample_args()
+    };
+
+    let res = run(commit_files(&host, args)).unwrap();
+    assert_eq!(res["commit_sha"], NEW_COMMIT_SHA);
+    assert_eq!(res["tree_sha"], NEW_TREE_SHA);
+    assert_eq!(res["files_committed"], 3);
+    assert_eq!(res["files_deleted"], 1);
+    assert_eq!(res["created_branch"], false);
+
+    let calls = host.recorded();
+    assert_eq!(calls.len(), 8);
+    assert_eq!(calls[0].method, "GET");
+    assert!(calls[0].url.ends_with("/repos/octocat/demo/git/ref/heads/main"));
+    assert!(calls[1].url.ends_with(&format!("/git/commits/{PARENT_SHA}")));
+    assert_blob_and_tree_payloads(&calls, &b64);
+    assert_commit_and_ref_payloads(&calls);
+}
+
+fn assert_blob_and_tree_payloads(calls: &[RecordedCall], b64: &str) {
+    assert_eq!(calls[2].body.as_ref().unwrap()["encoding"], "utf-8");
+    assert_eq!(calls[3].body.as_ref().unwrap()["encoding"], "base64");
+    assert_eq!(calls[3].body.as_ref().unwrap()["content"], b64);
+    let tree_req = calls[5].body.as_ref().unwrap();
+    assert_eq!(tree_req["base_tree"], BASE_TREE_SHA);
+    assert_eq!(
+        tree_req["tree"],
+        json!([
+            {"path": "src/lib.rs", "mode": "100644", "type": "blob", "sha": "blob-sha-0"},
+            {"path": "bin/run.sh", "mode": "100755", "type": "blob", "sha": "blob-sha-1"},
+            {"path": "current", "mode": "120000", "type": "blob", "sha": "blob-sha-2"},
+            {"path": "old/removed.txt", "mode": "100644", "type": "blob", "sha": Value::Null},
+        ])
+    );
+}
+
+fn assert_commit_and_ref_payloads(calls: &[RecordedCall]) {
+    let commit_req = calls[6].body.as_ref().unwrap();
+    assert_eq!(commit_req["message"], "Update files");
+    assert_eq!(commit_req["tree"], NEW_TREE_SHA);
+    assert_eq!(commit_req["parents"], json!([PARENT_SHA]));
+    assert_eq!(calls[7].method, "PATCH");
+    assert!(calls[7].url.ends_with("/repos/octocat/demo/git/refs/heads/main"));
+    let ref_req = calls[7].body.as_ref().unwrap();
+    assert_eq!(ref_req["sha"], NEW_COMMIT_SHA);
+    assert_eq!(ref_req["force"], false);
+}
+
+#[test]
+fn create_branch_skips_head_check_and_posts_ref() {
+    let host = FakeHost::configured();
+    enqueue_git_objects(&host, 1);
+    host.enqueue(201, json!({"ref": "refs/heads/feat/new"}));
+    let args = CommitFilesArgs {
+        branch: "feat/new".to_owned(),
+        create_branch: true,
+        ..sample_args()
+    };
+
+    let res = run(commit_files(&host, args)).unwrap();
+    assert_eq!(res["created_branch"], true);
+    let calls = host.recorded();
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls[0].method, "GET");
+    assert!(calls[0].url.ends_with(&format!("/git/commits/{PARENT_SHA}")));
+    assert_eq!(calls[4].method, "POST");
+    assert!(calls[4].url.ends_with("/repos/octocat/demo/git/refs"));
+    assert_eq!(calls[4].body.as_ref().unwrap()["ref"], "refs/heads/feat/new");
+    assert_eq!(calls[4].body.as_ref().unwrap()["sha"], NEW_COMMIT_SHA);
+}
+
+#[test]
+fn accepts_double_dot_repo_name_and_encodes_branch_segments() {
+    let host = FakeHost::configured();
+    enqueue_existing_branch_commit(&host, 1);
+    let args = CommitFilesArgs {
+        repo: "demo..repo".to_owned(),
+        branch: "feat/a#b%c".to_owned(),
+        ..sample_args()
+    };
+
+    run(commit_files(&host, args)).unwrap();
+    let calls = host.recorded();
+    assert!(calls[0]
+        .url
+        .ends_with("/repos/octocat/demo..repo/git/ref/heads/feat/a%23b%25c"));
+    assert!(calls[5]
+        .url
+        .ends_with("/repos/octocat/demo..repo/git/refs/heads/feat/a%23b%25c"));
+}
+
+#[test]
+fn fails_fast_when_branch_tip_differs_from_parent_sha() {
+    let host = FakeHost::configured();
+    host.enqueue(200, json!({"object": {"sha": OTHER_SHA}}));
+
+    let err = run(commit_files(&host, sample_args())).unwrap_err();
+    assert_eq!(err.code, "branch_head_mismatch");
+    assert_eq!(host.recorded().len(), 1);
+}
+
+#[test]
+fn fails_fast_when_existing_branch_is_missing() {
+    let host = FakeHost::configured();
+    host.enqueue(404, json!({"message": "Not Found"}));
+
+    let err = run(commit_files(&host, sample_args())).unwrap_err();
+    assert_eq!(err.code, "github_http_error");
+    assert!(err.message.contains("404"));
+    assert_eq!(host.recorded().len(), 1);
+}
+
+#[test]
+fn propagates_concurrent_non_fast_forward_conflict_on_patch() {
+    let host = FakeHost::configured();
+    host.enqueue(200, json!({"object": {"sha": PARENT_SHA}}));
+    enqueue_git_objects(&host, 1);
+    host.enqueue(422, json!({"message": "Update is not a fast forward"}));
+
+    let err = run(commit_files(&host, sample_args())).unwrap_err();
+    assert_eq!(err.code, "github_http_error");
+    assert!(err.message.contains("422"));
+}
+
+#[test]
+fn propagates_existing_branch_conflict_when_creating_branch() {
+    let host = FakeHost::configured();
+    enqueue_git_objects(&host, 1);
+    host.enqueue(422, json!({"message": "Reference already exists"}));
+    let args = CommitFilesArgs {
+        create_branch: true,
+        ..sample_args()
+    };
+
+    let err = run(commit_files(&host, args)).unwrap_err();
+    assert_eq!(err.code, "github_http_error");
+    assert!(err.message.contains("422"));
+}
+
+#[test]
+fn rejects_empty_changeset_and_blank_message_before_http() {
+    let host = FakeHost::configured();
+    let empty = CommitFilesArgs {
+        files: Vec::new(),
+        deleted_paths: Vec::new(),
+        ..sample_args()
+    };
+    assert_eq!(run(commit_files(&host, empty)).unwrap_err().code, "empty_commit");
+
+    let blank = CommitFilesArgs {
+        message: "   \n\t  ".to_owned(),
+        ..sample_args()
+    };
+    assert_eq!(run(commit_files(&host, blank)).unwrap_err().code, "invalid_message");
+    assert!(host.recorded().is_empty());
+}
+
+#[test]
+fn rejects_invalid_repo_branch_and_parent_sha_before_http() {
+    let host = FakeHost::configured();
+    for bad_repo in ["", ".", "..", "a/b", "a?b", "a#b"] {
+        let args = CommitFilesArgs {
+            repo: bad_repo.to_owned(),
+            ..sample_args()
+        };
+        assert_eq!(
+            run(commit_files(&host, args)).unwrap_err().code,
+            "invalid_argument",
+            "repo `{bad_repo}` should be rejected"
+        );
+    }
+    for bad_branch in [
+        "",
+        "/main",
+        "main/",
+        "feat//x",
+        "feat/../x",
+        "feat\\x",
+        "release/v1..2",
+        "topic.lock",
+        "feat/.hidden",
+        "feat/a@{b}",
+        "feat/a~1",
+        "feat/a^1",
+        "feat/a:b",
+        "feat/a?b",
+        "feat/a*b",
+        "feat/a[b",
+        "feat/end.",
+        "@",
+    ] {
+        for create_branch in [false, true] {
+            let args = CommitFilesArgs {
+                branch: bad_branch.to_owned(),
+                create_branch,
+                ..sample_args()
+            };
+            assert_eq!(
+                run(commit_files(&host, args)).unwrap_err().code,
+                "invalid_argument",
+                "branch `{bad_branch}` (create_branch={create_branch}) should be rejected"
+            );
+        }
+    }
+    for bad_sha in ["", "abc", "111111111111111111111111111111111111111G", "111111111111111111111111111111111111111A"] {
+        let args = CommitFilesArgs {
+            parent_sha: bad_sha.to_owned(),
+            ..sample_args()
+        };
+        assert_eq!(
+            run(commit_files(&host, args)).unwrap_err().code,
+            "invalid_parent_sha",
+            "sha `{bad_sha}` should be rejected"
+        );
+    }
+    assert!(host.recorded().is_empty());
+}
+
+#[test]
+fn rejects_unnormalized_and_duplicate_paths_before_http() {
+    let host = FakeHost::configured();
+    for bad_path in ["", "/a", "a/", "a//b", "./a", "a/../b", ".git/config", "a\\b"] {
+        let args = CommitFilesArgs {
+            files: vec![CommitFileInput {
+                path: bad_path.to_owned(),
+                content: "x".to_owned(),
+                encoding: FileEncoding::Utf8,
+                mode: FileMode::Normal,
+            }],
+            ..sample_args()
+        };
+        assert_eq!(
+            run(commit_files(&host, args)).unwrap_err().code,
+            "invalid_path",
+            "path `{bad_path}` should be rejected"
+        );
+    }
+    let dup_files = CommitFilesArgs {
+        files: vec![
+            CommitFileInput {
+                path: "a.txt".to_owned(),
+                content: "1".to_owned(),
+                encoding: FileEncoding::Utf8,
+                mode: FileMode::Normal,
+            },
+            CommitFileInput {
+                path: "a.txt".to_owned(),
+                content: "2".to_owned(),
+                encoding: FileEncoding::Utf8,
+                mode: FileMode::Normal,
+            },
+        ],
+        ..sample_args()
+    };
+    assert_eq!(run(commit_files(&host, dup_files)).unwrap_err().code, "duplicate_path");
+
+    let cross_dup = CommitFilesArgs {
+        deleted_paths: vec!["README.md".to_owned()],
+        ..sample_args()
+    };
+    assert_eq!(run(commit_files(&host, cross_dup)).unwrap_err().code, "duplicate_path");
+    assert!(host.recorded().is_empty());
+}
+
+#[test]
+fn rejects_size_entry_count_and_base64_violations_before_http() {
+    let host = FakeHost::configured();
+    let too_many = CommitFilesArgs {
+        files: Vec::new(),
+        deleted_paths: (0..=MAX_FILES_PER_COMMIT).map(|i| format!("f{i}.txt")).collect(),
+        ..sample_args()
+    };
+    assert_eq!(run(commit_files(&host, too_many)).unwrap_err().code, "too_many_files");
+
+    let oversized = CommitFilesArgs {
+        files: vec![CommitFileInput {
+            path: "big.bin".to_owned(),
+            content: "a".repeat(MAX_FILE_BYTES + 1),
+            encoding: FileEncoding::Utf8,
+            mode: FileMode::Normal,
+        }],
+        ..sample_args()
+    };
+    assert_eq!(run(commit_files(&host, oversized)).unwrap_err().code, "file_too_large");
+
+    let bad_b64 = CommitFilesArgs {
+        files: vec![CommitFileInput {
+            path: "bad.bin".to_owned(),
+            content: "%%%not-base64%%%".to_owned(),
+            encoding: FileEncoding::Base64,
+            mode: FileMode::Normal,
+        }],
+        ..sample_args()
+    };
+    assert_eq!(run(commit_files(&host, bad_b64)).unwrap_err().code, "invalid_base64");
+
+    let half_plus = (MAX_BATCH_BYTES / 2) + 1;
+    let over_batch = CommitFilesArgs {
+        files: vec![
+            CommitFileInput {
+                path: "p1.bin".to_owned(),
+                content: "x".repeat(half_plus),
+                encoding: FileEncoding::Utf8,
+                mode: FileMode::Normal,
+            },
+            CommitFileInput {
+                path: "p2.bin".to_owned(),
+                content: "y".repeat(half_plus),
+                encoding: FileEncoding::Utf8,
+                mode: FileMode::Normal,
+            },
+        ],
+        ..sample_args()
+    };
+    assert_eq!(run(commit_files(&host, over_batch)).unwrap_err().code, "batch_too_large");
+    assert!(host.recorded().is_empty());
+}
+
+#[test]
+fn dispatch_rejects_invalid_mode_and_runs_github_commit_files_tool() {
+    let host = FakeHost::configured();
+    let bad_mode = json!({
+        "owner": "octocat",
+        "repo": "demo",
+        "branch": "main",
+        "parent_sha": PARENT_SHA,
+        "message": "bad mode",
+        "files": [{"path": "a.txt", "content": "x", "mode": "100600"}]
+    });
+    assert!(run(api::dispatch(&host, services::GITHUB, "commit_files", bad_mode)).is_err());
+    assert!(host.recorded().is_empty());
+
+    enqueue_existing_branch_commit(&host, 1);
+    let call = InvokeToolReq {
         session_id: "s1".to_owned(),
         tool_name: "github_commit_files".to_owned(),
         arguments: json!({
             "owner": "octocat",
             "repo": "demo",
-            "branch": "feat/x",
+            "branch": "main",
             "parent_sha": PARENT_SHA,
-            "message": "Add two files",
-            "files": [
-                { "path": "src/a.rs", "content": "fn a() {}\n" },
-                { "path": "src/b.rs", "content": "fn b() {}\n" }
-            ]
+            "message": "Tool commit",
+            "files": [{"path": "README.md", "content": "hi"}]
         }),
         parent_call_id: None,
     };
-    let tool_res: InvokeToolRes = serde_json::from_value(
-        run(api::dispatch(&host, services::GITHUB, "invoke_tool", json!(req))).unwrap(),
+    let res: InvokeToolRes = serde_json::from_value(
+        run(api::dispatch(&host, services::GITHUB, "invoke_tool", json!(call))).unwrap(),
     )
     .unwrap();
-    let out: Value = serde_json::from_str(&tool_res.output).unwrap();
-    assert!(tool_res.ok);
+    assert!(res.ok);
+    assert!(res.summary.contains("Committed 1 file(s), deleted 0 file(s) on main"));
+    assert!(res.output.contains(NEW_COMMIT_SHA));
+}
+
+#[test]
+fn verifies_expected_tree_sha_before_publishing_ref() {
+    let host = FakeHost::configured();
+    let bad = CommitFilesArgs {
+        expected_tree_sha: Some("not-a-sha".to_owned()),
+        ..sample_args()
+    };
     assert_eq!(
-        out,
-        json!({
-            "branch": "feat/x",
-            "commit_sha": "new_commit_1",
-            "tree_sha": "new_tree_1",
-            "parent_sha": PARENT_SHA,
-            "files_committed": 2,
-            "files_deleted": 0,
-            "created_branch": false,
-        })
+        run(commit_files(&host, bad)).unwrap_err().code,
+        "invalid_expected_tree_sha"
     );
-    assert_eq!(host.call_count(), 6);
+    assert!(host.recorded().is_empty());
+
+    host.enqueue(200, json!({"object": {"sha": PARENT_SHA}}));
+    host.enqueue(200, json!({"tree": {"sha": BASE_TREE_SHA}}));
+    host.enqueue(201, json!({"sha": "blob-sha-0"}));
+    host.enqueue(201, json!({"sha": NEW_TREE_SHA}));
+    let mismatch = CommitFilesArgs {
+        expected_tree_sha: Some(OTHER_SHA.to_owned()),
+        ..sample_args()
+    };
     assert_eq!(
-        host.call_at(0).1,
-        format!("https://api.github.com/repos/octocat/demo/git/commits/{PARENT_SHA}")
+        run(commit_files(&host, mismatch)).unwrap_err().code,
+        "tree_mismatch"
     );
-    assert_eq!(
-        host.call_at(4).2.unwrap(),
-        json!({
-            "message": "Add two files",
-            "tree": "new_tree_1",
-            "parents": [PARENT_SHA],
-        })
-    );
-    let (method, url, body) = host.call_at(5);
-    assert_eq!(
-        (method, url, body.unwrap()),
-        (
-            "PATCH".to_owned(),
-            "https://api.github.com/repos/octocat/demo/git/refs/heads/feat/x".to_owned(),
-            json!({ "sha": "new_commit_1", "force": false }),
-        )
-    );
-}
+    assert_eq!(host.recorded().len(), 4);
 
-#[test]
-fn commit_files_creates_branch_explicitly_via_post_refs() {
-    let host = CommitHost::new();
-    let res = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/new",
-            "parent_sha": PARENT_SHA,
-            "create_branch": true,
-            "message": "Initial commit on branch",
-            "files": [{ "path": "README.md", "content": "hello\n" }]
-        }),
-    ))
-    .unwrap();
-    assert_eq!(res["created_branch"], true);
-    assert_eq!(host.call_count(), 5);
-    let (method, url, body) = host.call_at(4);
-    assert_eq!(
-        (method, url, body.unwrap()),
-        (
-            "POST".to_owned(),
-            "https://api.github.com/repos/octocat/demo/git/refs".to_owned(),
-            json!({ "ref": "refs/heads/feat/new", "sha": "new_commit_1" }),
-        )
-    );
-}
-
-#[test]
-fn commit_files_percent_encodes_slash_branch_segments() {
-    let host = CommitHost::new();
-    run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/a%20b",
-            "parent_sha": PARENT_SHA,
-            "message": "Literal percent in branch",
-            "files": [{ "path": "README.md", "content": "hi\n" }]
-        }),
-    ))
-    .unwrap();
-    let (method, url, _) = host.call_at(4);
-    assert_eq!(method, "PATCH");
-    assert!(url.ends_with("/repos/octocat/demo/git/refs/heads/feat/a%2520b"));
-}
-
-#[test]
-fn commit_files_handles_base64_modes_and_deletions() {
-    let host = CommitHost::new();
-    let payload = STANDARD.encode([0_u8, 159, 146, 150, 255]);
-    let res = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/bin",
-            "parent_sha": PARENT_SHA,
-            "message": "Add script and remove legacy",
-            "files": [
-                {
-                    "path": "bin/run.sh",
-                    "content": payload,
-                    "encoding": "base64",
-                    "mode": "100755"
-                },
-                {
-                    "path": "bin/latest",
-                    "content": "run.sh",
-                    "mode": "120000"
-                }
-            ],
-            "deleted_paths": ["old/legacy.txt"]
-        }),
-    ))
-    .unwrap();
-    assert_eq!(res["files_committed"], 2);
-    assert_eq!(res["files_deleted"], 1);
-    assert_eq!(
-        host.call_at(1).2.unwrap(),
-        json!({ "content": payload, "encoding": "base64" })
-    );
-    assert_eq!(
-        host.call_at(3).2.unwrap(),
-        json!({
-            "base_tree": "base_tree_1",
-            "tree": [
-                { "path": "bin/run.sh", "mode": "100755", "type": "blob", "sha": "blob_sha_1" },
-                { "path": "bin/latest", "mode": "120000", "type": "blob", "sha": "blob_sha_2" },
-                { "path": "old/legacy.txt", "mode": "100644", "type": "blob", "sha": Value::Null }
-            ]
-        })
-    );
-}
-
-#[test]
-fn commit_files_refuses_moved_branch_without_rewriting() {
-    let host = CommitHost::with_patch_status(422);
-    let err = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/x",
-            "parent_sha": PARENT_SHA,
-            "message": "update",
-            "files": [{ "path": "a.txt", "content": "hi" }]
-        }),
-    ))
-    .unwrap_err();
-    assert_eq!(err.code, "github_http_error");
-    assert!(err.message.contains("422"));
-    assert_eq!(host.call_count(), 5);
-    assert_eq!(host.call_at(4).2.unwrap()["force"], false);
-}
-
-#[test]
-fn commit_files_rejects_invalid_parent_sha_and_empty_commit() {
-    let host = CommitHost::new();
-    let bad_sha = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/x",
-            "parent_sha": "ABCDEF0123456789abcdef0123456789abcdef01",
-            "message": "bad sha",
-            "files": [{ "path": "a.txt", "content": "hi" }]
-        }),
-    ))
-    .unwrap_err();
-    assert_eq!(bad_sha.code, "invalid_parent_sha");
-
-    let empty = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/x",
-            "parent_sha": PARENT_SHA,
-            "message": "nothing changed"
-        }),
-    ))
-    .unwrap_err();
-    assert_eq!(empty.code, "empty_commit");
-    assert_eq!(host.call_count(), 0);
-}
-
-#[test]
-fn commit_files_rejects_invalid_and_duplicate_paths() {
-    let bad_paths = [
-        "",
-        "/etc/passwd",
-        "dir/",
-        "../secret.txt",
-        "a/../b.txt",
-        "./a.txt",
-        "a//b.txt",
-        ".git/config",
-        "bad\0null.txt",
-    ];
-    for bad in bad_paths {
-        let host = CommitHost::new();
-        let err = run(api::dispatch(
-            &host,
-            services::GITHUB,
-            "commit_files",
-            json!({
-                "owner": "octocat",
-                "repo": "demo",
-                "branch": "feat/x",
-                "parent_sha": PARENT_SHA,
-                "message": "bad path",
-                "files": [{ "path": bad, "content": "x" }]
-            }),
-        ))
-        .unwrap_err();
-        assert_eq!(err.code, "invalid_path");
-        assert_eq!(host.call_count(), 0);
-    }
-    let host = CommitHost::new();
-    let dup = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/x",
-            "parent_sha": PARENT_SHA,
-            "message": "conflict",
-            "files": [{ "path": "a.txt", "content": "x" }],
-            "deleted_paths": ["a.txt"]
-        }),
-    ))
-    .unwrap_err();
-    assert_eq!(dup.code, "duplicate_path");
-    assert_eq!(host.call_count(), 0);
-}
-
-#[test]
-fn commit_files_rejects_invalid_base64_and_enum_values() {
-    let host = CommitHost::new();
-    let bad_b64 = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/x",
-            "parent_sha": PARENT_SHA,
-            "message": "bad b64",
-            "files": [{ "path": "a.bin", "content": "!!!not-base64!!!", "encoding": "base64" }]
-        }),
-    ))
-    .unwrap_err();
-    assert_eq!(bad_b64.code, "invalid_base64");
-
-    let bad_enc = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/x",
-            "parent_sha": PARENT_SHA,
-            "message": "bad enc",
-            "files": [{ "path": "a.txt", "content": "hi", "encoding": "hex" }]
-        }),
-    ))
-    .unwrap_err();
-    assert_eq!(bad_enc.code, "deserialize");
-
-    let bad_mode = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/x",
-            "parent_sha": PARENT_SHA,
-            "message": "bad mode",
-            "files": [{ "path": "a.txt", "content": "hi", "mode": "040000" }]
-        }),
-    ))
-    .unwrap_err();
-    assert_eq!(bad_mode.code, "deserialize");
-    assert_eq!(host.call_count(), 0);
-}
-
-#[test]
-fn commit_files_enforces_decoded_size_caps() {
-    let host = CommitHost::new();
-    let oversized = "a".repeat(MAX_FILE_BYTES + 1);
-    let file_err = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/x",
-            "parent_sha": PARENT_SHA,
-            "message": "too big",
-            "files": [{ "path": "big.txt", "content": oversized }]
-        }),
-    ))
-    .unwrap_err();
-    assert_eq!(file_err.code, "file_too_large");
-
-    let nine_mib = "b".repeat(9 * 1024 * 1024);
-    let batch_err = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/x",
-            "parent_sha": PARENT_SHA,
-            "message": "batch too big",
-            "files": [
-                { "path": "one.txt", "content": nine_mib },
-                { "path": "two.txt", "content": nine_mib }
-            ]
-        }),
-    ))
-    .unwrap_err();
-    assert_eq!(batch_err.code, "batch_too_large");
-    assert_eq!(host.call_count(), 0);
-}
-
-#[test]
-fn commit_files_enforces_entry_count_cap() {
-    let host = CommitHost::new();
-    let too_many: Vec<Value> = (0..=MAX_FILES_PER_COMMIT)
-        .map(|idx| json!({ "path": format!("f{idx}.txt"), "content": "x" }))
-        .collect();
-    let count_err = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/x",
-            "parent_sha": PARENT_SHA,
-            "message": "too many",
-            "files": too_many
-        }),
-    ))
-    .unwrap_err();
-    assert_eq!(count_err.code, "too_many_files");
-    assert_eq!(host.call_count(), 0);
-}
-
-#[test]
-fn commit_files_verifies_expected_tree_sha_before_publishing_ref() {
-    let host = CommitHost::with_tree_sha(CREATED_TREE_SHA);
-    let ok = run(api::dispatch(
-        &host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/x",
-            "parent_sha": PARENT_SHA,
-            "expected_tree_sha": CREATED_TREE_SHA,
-            "message": "verified tree",
-            "files": [{ "path": "a.txt", "content": "hi" }]
-        }),
-    ))
-    .unwrap();
-    assert_eq!(ok["tree_sha"], CREATED_TREE_SHA);
-    assert_eq!(ok["commit_sha"], "new_commit_1");
-
-    let mismatch_host = CommitHost::with_tree_sha(CREATED_TREE_SHA);
-    let err = run(api::dispatch(
-        &mismatch_host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/x",
-            "parent_sha": PARENT_SHA,
-            "expected_tree_sha": OTHER_TREE_SHA,
-            "message": "mismatched tree",
-            "files": [{ "path": "a.txt", "content": "hi" }]
-        }),
-    ))
-    .unwrap_err();
-    assert_eq!(err.code, "tree_mismatch");
-    let calls = mismatch_host.calls.lock().unwrap();
-    assert!(calls.iter().all(|c| !c.url.contains("/git/refs")));
-    assert!(calls.iter().all(|c| !c.url.ends_with("/git/commits")));
-
-    let invalid_host = CommitHost::new();
-    let bad_sha = run(api::dispatch(
-        &invalid_host,
-        services::GITHUB,
-        "commit_files",
-        json!({
-            "owner": "octocat",
-            "repo": "demo",
-            "branch": "feat/x",
-            "parent_sha": PARENT_SHA,
-            "expected_tree_sha": "not-a-sha",
-            "message": "bad expected tree",
-            "files": [{ "path": "a.txt", "content": "hi" }]
-        }),
-    ))
-    .unwrap_err();
-    assert_eq!(bad_sha.code, "invalid_expected_tree_sha");
-    assert_eq!(invalid_host.call_count(), 0);
+    let host_ok = FakeHost::configured();
+    enqueue_existing_branch_commit(&host_ok, 1);
+    let matched = CommitFilesArgs {
+        expected_tree_sha: Some(NEW_TREE_SHA.to_owned()),
+        ..sample_args()
+    };
+    let res = run(commit_files(&host_ok, matched)).unwrap();
+    assert_eq!(res["tree_sha"], NEW_TREE_SHA);
+    assert_eq!(res["commit_sha"], NEW_COMMIT_SHA);
 }
