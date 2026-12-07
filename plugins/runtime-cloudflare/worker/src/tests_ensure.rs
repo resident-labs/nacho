@@ -29,10 +29,11 @@ use nacho_tools_core::ToolsCoreNativePlugin;
 use serde_json::{Value, json};
 
 use crate::compute_ops::{
-    CF_COMPUTE_SERVICE, CF_PROVIDER_ID, ClearAdmission, HealthIdentity, PROMOTION_STALE_MS,
-    RESETTING_STALE_MS, WorkspaceOwner, admit_workspace_route, admit_workspace_route_kernel,
-    begin_workspace_clear, dispatch_compute_sleep, dispatch_session_sleep, ensure_session,
-    finish_workspace_clear, invoke_tool, is_session_promoted, now_ms, parse_deployment_kind,
+    CF_COMPUTE_SERVICE, CF_PROVIDER_ID, ClearAdmission, EnsureHealth, HealthIdentity,
+    PROMOTION_STALE_MS, RESETTING_STALE_MS, WorkspaceOwner, admit_workspace_route,
+    admit_workspace_route_kernel, begin_workspace_clear, dispatch_compute_sleep,
+    dispatch_session_sleep, ensure_container_awake, ensure_session, finish_workspace_clear,
+    invoke_tool, is_session_promoted, now_ms, parse_deployment_kind, parse_ensure_health,
     parse_health_identity, parse_workspace_owner, plugin_error_status, provider_capabilities,
     provider_container_capabilities, provider_tier, requires_container_wake, reset_completed,
     resolve_ensure_owner, rollback_workspace_clear_on_busy, set_workspace_owner,
@@ -2498,5 +2499,174 @@ fn explicit_sleep_production_dispatch_paths_refuse_resetting_without_invoking_co
         .unwrap();
         assert_eq!(service_ok["state"], "sleeping");
         assert_eq!(sleep_calls.load(Ordering::SeqCst), 2);
+    });
+}
+
+#[test]
+fn ensure_from_persisted_wedged_container_hydrates_empty_with_reset_gen_and_returns_workspace_id() {
+    run(async {
+        let (kernel, storage, _backend, _cf_clear) = boot_mounted_sandbox_kernel();
+        let ctx = boot_ctx_with_storage(Arc::clone(&storage));
+        let sid = "sess-persisted-wedge";
+
+        set_workspace_owner(&ctx, sid, WorkspaceOwner::Container { reset_gen: 7 })
+            .await
+            .unwrap();
+
+        let owner = resolve_ensure_owner(&ctx, sid, true, || async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(owner, WorkspaceOwner::Container { reset_gen: 7 });
+
+        let health_calls = Arc::new(AtomicUsize::new(0));
+        let hydrate_gens = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        let hc = Arc::clone(&health_calls);
+        let hg = Arc::clone(&hydrate_gens);
+        let req = ComputeEnsureReq {
+            session_id: sid.to_owned(),
+            min_tier: Some(ComputeTier::Container),
+            required_capabilities: Vec::new(),
+        };
+        let res = ensure_session(req, true, move |_sid| {
+            let hc = Arc::clone(&hc);
+            let hg = Arc::clone(&hg);
+            async move {
+                ensure_container_awake(
+                    owner.is_container(),
+                    owner.reset_gen(),
+                    move || {
+                        let n = hc.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            if n == 0 {
+                                Ok(r#"{"ok":true,"generation":"gen-2","hydrated":false,"workspace_id":null}"#.to_owned())
+                            } else {
+                                Ok(r#"{"ok":true,"generation":"gen-2","hydrated":true,"workspace_id":"ws-2"}"#.to_owned())
+                            }
+                        }
+                    },
+                    move |reset_gen| {
+                        let hg = Arc::clone(&hg);
+                        async move {
+                            hg.lock().unwrap().push(reset_gen);
+                            Ok(())
+                        }
+                    },
+                )
+                .await
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(res.tier, ComputeTier::Container);
+        assert_eq!(res.generation.as_deref(), Some("gen-2"));
+        assert_eq!(res.workspace_id.as_deref(), Some("ws-2"));
+        assert_eq!(health_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*hydrate_gens.lock().unwrap(), vec![7]);
+        assert_eq!(
+            workspace_owner_kernel(&kernel, sid).await.unwrap(),
+            WorkspaceOwner::Container { reset_gen: 7 }
+        );
+    });
+}
+
+#[test]
+fn ensure_container_awake_refuses_empty_hydrate_on_initial_promotion_loss_or_malformed_health() {
+    run(async {
+        assert_eq!(
+            parse_ensure_health(r#"{"ok":true,"generation":"g1","hydrated":false,"workspace_id":null}"#),
+            Ok(EnsureHealth::Unhydrated)
+        );
+        assert!(parse_ensure_health(r#"{"ok":true,"generation":"g1","hydrated":true,"workspace_id":null}"#).is_err());
+        assert!(parse_ensure_health(r#"{"ok":true,"generation":"g1","hydrated":false,"workspace_id":"  "}"#).is_err());
+        assert!(parse_ensure_health(r#"{"ok":true,"generation":"g1"}"#).is_err());
+
+        let hydrate_calls = Arc::new(AtomicUsize::new(0));
+
+        let hc1 = Arc::clone(&hydrate_calls);
+        let init_err = ensure_container_awake(
+            false,
+            0,
+            || async {
+                Ok(r#"{"ok":true,"generation":"g1","hydrated":false,"workspace_id":null}"#.to_owned())
+            },
+            move |_| {
+                let hc1 = Arc::clone(&hc1);
+                async move {
+                    hc1.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(init_err, KernelError::Plugin { ref code, .. } if code == "ensure_failed"));
+
+        let hc2 = Arc::clone(&hydrate_calls);
+        let loss_err = ensure_container_awake(
+            true,
+            3,
+            || async {
+                Err(KernelError::plugin(
+                    "workspace_lost_unexpectedly",
+                    "container stopped without a committed workspace snapshot",
+                ))
+            },
+            move |_| {
+                let hc2 = Arc::clone(&hc2);
+                async move {
+                    hc2.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(loss_err, KernelError::Plugin { ref code, .. } if code == "workspace_lost_unexpectedly")
+        );
+
+        let hc3 = Arc::clone(&hydrate_calls);
+        let malformed_err = ensure_container_awake(
+            true,
+            3,
+            || async {
+                Ok(r#"{"ok":true,"generation":"g1","hydrated":true,"workspace_id":null}"#.to_owned())
+            },
+            move |_| {
+                let hc3 = Arc::clone(&hc3);
+                async move {
+                    hc3.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(malformed_err, KernelError::Plugin { ref code, .. } if code == "ensure_failed")
+        );
+        assert_eq!(hydrate_calls.load(Ordering::SeqCst), 0);
+
+        let fence_err = ensure_container_awake(
+            true,
+            3,
+            || async {
+                Ok(r#"{"ok":true,"generation":"g1","hydrated":false,"workspace_id":null}"#.to_owned())
+            },
+            |reset_gen| async move {
+                assert_eq!(reset_gen, 3);
+                Err(KernelError::plugin(
+                    "workspace_reset",
+                    "Session workspace was reset during promotion; retry the request",
+                ))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(fence_err, KernelError::Plugin { ref code, .. } if code == "workspace_reset")
+        );
     });
 }

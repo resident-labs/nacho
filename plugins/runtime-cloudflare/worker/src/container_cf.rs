@@ -302,10 +302,7 @@ pub async fn hydrate_for_ensure(
     Ok(())
 }
 
-pub async fn ensure_awake(
-    env: &Env,
-    session_id: &str,
-) -> Result<crate::compute_ops::HealthIdentity, DoHttpError> {
+pub async fn fetch_health_raw(env: &Env, session_id: &str) -> Result<String, DoHttpError> {
     let stub = container_stub(env, session_id).map_err(|message| DoHttpError {
         status: 503,
         code: "compute_unavailable".to_owned(),
@@ -326,8 +323,7 @@ pub async fn ensure_awake(
             message,
         });
     }
-    crate::compute_ops::parse_health_identity(&text)
-        .map_err(|e| do_internal_error("ensure_failed", e))
+    Ok(text)
 }
 
 fn isolate_only_status(session_id: &str) -> ComputeStatus {

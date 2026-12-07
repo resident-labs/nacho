@@ -127,6 +127,7 @@ export function createSandboxContainer(BaseClass) {
       this.inFlight = 0;
       this.admissionClosed = false;
       this.wakePromise = null;
+      this.wakeResetsOnLoss = false;
       this.sleepPromise = null;
       this.clearPromise = null;
       this.sessionId = null;
@@ -585,13 +586,24 @@ export function createSandboxContainer(BaseClass) {
       throw new LifecycleError(503, "sandbox_start_timeout", "nacho-sandboxd start attempts exhausted");
     }
 
-    async ensureRunning() {
-      if (this.wakePromise) {
-        return await this.wakePromise;
+    async ensureRunning({ resetOnLoss = false } = {}) {
+      while (this.wakePromise) {
+        if (!resetOnLoss || this.wakeResetsOnLoss) {
+          return await this.wakePromise;
+        }
+        try {
+          return await this.wakePromise;
+        } catch (err) {
+          if (!(err instanceof LifecycleError) || err.code !== "workspace_lost_unexpectedly") {
+            throw err;
+          }
+        }
       }
-      const promise = this._ensureRunningInner().finally(() => {
+      this.wakeResetsOnLoss = resetOnLoss;
+      const promise = this._ensureRunningInner({ resetOnLoss }).finally(() => {
         if (this.wakePromise === promise) {
           this.wakePromise = null;
+          this.wakeResetsOnLoss = false;
         }
       });
       this.wakePromise = promise;
@@ -653,7 +665,7 @@ export function createSandboxContainer(BaseClass) {
       }
     }
 
-    async _ensureRunningInner() {
+    async _ensureRunningInner({ resetOnLoss = false } = {}) {
       const container = this.ctx.container;
       if (!container) {
         throw new LifecycleError(
@@ -666,7 +678,7 @@ export function createSandboxContainer(BaseClass) {
       try {
         decision = await this.verifyAdmittedState(container, { adoptPreUpgrade: true });
       } catch (err) {
-        if (err instanceof LifecycleError && err.code === "workspace_lost_unexpectedly") {
+        if (resetOnLoss && err instanceof LifecycleError && err.code === "workspace_lost_unexpectedly") {
           const row = this.readLifecycleRow();
           try {
             await this.resetLostWorkspace(container, row);
@@ -1663,7 +1675,8 @@ export function createSandboxContainer(BaseClass) {
       let ticker = null;
       let handedToStream = false;
       try {
-        const { container } = await this.ensureRunning();
+        const resetOnLoss = url.pathname === "/health" || url.pathname === "/hydrate";
+        const { container } = await this.ensureRunning({ resetOnLoss });
         const port = container.getTcpPort(SANDBOX_PORT);
         const targetUrl = `http://sandbox.internal${url.pathname}${url.search}`;
         const headers = new Headers(request.headers);

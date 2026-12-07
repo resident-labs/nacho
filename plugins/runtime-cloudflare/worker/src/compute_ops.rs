@@ -901,7 +901,13 @@ pub struct HealthIdentity {
     pub workspace_id: String,
 }
 
-pub fn parse_health_identity(body: &str) -> Result<HealthIdentity, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnsureHealth {
+    Ready(HealthIdentity),
+    Unhydrated,
+}
+
+pub fn parse_ensure_health(body: &str) -> Result<EnsureHealth, String> {
     let parsed: Value = serde_json::from_str(body)
         .map_err(|err| format!("invalid container health payload: {err}"))?;
     let generation = parsed
@@ -911,17 +917,66 @@ pub fn parse_health_identity(body: &str) -> Result<HealthIdentity, String> {
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| "container health payload missing generation".to_owned())?;
-    let workspace_id = parsed
-        .get("workspace_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| "container health payload missing workspace_id".to_owned())?;
-    Ok(HealthIdentity {
-        generation,
-        workspace_id,
-    })
+    let workspace_id = match parsed.get("workspace_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("container health payload missing workspace_id".to_owned());
+            }
+            Some(trimmed.to_owned())
+        }
+        Some(_) => return Err("container health payload missing workspace_id".to_owned()),
+    };
+    if let Some(workspace_id) = workspace_id {
+        return Ok(EnsureHealth::Ready(HealthIdentity {
+            generation,
+            workspace_id,
+        }));
+    }
+    if parsed.get("hydrated").and_then(Value::as_bool) == Some(false) {
+        return Ok(EnsureHealth::Unhydrated);
+    }
+    Err("container health payload missing workspace_id".to_owned())
+}
+
+pub fn parse_health_identity(body: &str) -> Result<HealthIdentity, String> {
+    match parse_ensure_health(body)? {
+        EnsureHealth::Ready(identity) => Ok(identity),
+        EnsureHealth::Unhydrated => {
+            Err("container health payload missing workspace_id".to_owned())
+        }
+    }
+}
+
+pub async fn ensure_container_awake<F, Fut, H, HFut>(
+    already_container: bool,
+    reset_gen: u64,
+    mut fetch_health: F,
+    hydrate_empty: H,
+) -> Result<HealthIdentity, KernelError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<String, KernelError>>,
+    H: FnOnce(u64) -> HFut,
+    HFut: Future<Output = Result<(), KernelError>>,
+{
+    let first = fetch_health().await?;
+    match parse_ensure_health(&first)
+        .map_err(|err| KernelError::plugin("ensure_failed", err))?
+    {
+        EnsureHealth::Ready(identity) => Ok(identity),
+        EnsureHealth::Unhydrated if already_container => {
+            hydrate_empty(reset_gen).await?;
+            let second = fetch_health().await?;
+            parse_health_identity(&second)
+                .map_err(|err| KernelError::plugin("ensure_failed", err))
+        }
+        EnsureHealth::Unhydrated => Err(KernelError::plugin(
+            "ensure_failed",
+            "container health payload missing workspace_id",
+        )),
+    }
 }
 
 pub async fn resolve_ensure_owner<F, Fut>(
