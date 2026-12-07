@@ -207,30 +207,30 @@ fn assistant_blocks(message: &ChatMessage) -> Vec<Value> {
 }
 
 fn tool_blocks(message: &ChatMessage) -> Vec<Value> {
-    let tool_use_id = message.tool_call_id.clone().unwrap_or_default();
     if message.images.is_empty() {
         return vec![json!({
             "type": "tool_result",
-            "tool_use_id": tool_use_id,
+            "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
             "content": message.content
         })];
     }
-    let mut content = Vec::with_capacity(message.images.len() + 1);
-    content.push(json!({ "type": "text", "text": message.content }));
-    for img in &message.images {
-        let media_type = multimodal::normalize_image_mime(&img.mime_type);
+    let mut content = Vec::new();
+    if !message.content.is_empty() {
+        content.push(json!({ "type": "text", "text": message.content }));
+    }
+    for image in &message.images {
         content.push(json!({
             "type": "image",
             "source": {
                 "type": "base64",
-                "media_type": media_type,
-                "data": img.data_base64
+                "media_type": image.mime_type,
+                "data": image.data_base64
             }
         }));
     }
     vec![json!({
         "type": "tool_result",
-        "tool_use_id": tool_use_id,
+        "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
         "content": content
     })]
 }
@@ -489,7 +489,9 @@ fn message_delta(state: &mut StreamState, event: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use nacho_contracts::llm::{ChatMessage, CompleteReq, ModelConfig, ToolCall, ToolDef};
+    use nacho_contracts::llm::{
+        ChatMessage, CompleteReq, ImageAttachment, ModelConfig, ToolCall, ToolDef,
+    };
     use serde_json::{Value, json};
 
     use super::{build_request, parse_response};
@@ -601,6 +603,55 @@ mod tests {
         assert_eq!(
             body["messages"][2]["content"][0]["tool_use_id"],
             json!("call_1")
+        );
+    }
+
+    #[test]
+    fn tool_result_with_images_uses_image_blocks_directly() {
+        let mut request = request(Some(256));
+        request.messages.push(ChatMessage {
+            role: "assistant".to_owned(),
+            content: String::new(),
+            images: Vec::new(),
+            tool_calls: vec![ToolCall {
+                id: "call_1".to_owned(),
+                name: "code_exec".to_owned(),
+                arguments: "{\"code\":\"ls\"}".to_owned(),
+            }],
+            tool_call_id: None,
+        });
+        request.messages.push(ChatMessage {
+            role: "tool".to_owned(),
+            content: "[Image: shot ref=img-1]".to_owned(),
+            images: vec![ImageAttachment {
+                id: "img-1".to_owned(),
+                name: "shot.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                size_bytes: 68,
+                data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+                    .to_owned(),
+            }],
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_1".to_owned()),
+        });
+        let built = build_request(&request);
+        let body = body(built.body.as_deref().unwrap_or_default());
+        let content = &body["messages"][2]["content"];
+        assert_eq!(content[0]["type"], json!("tool_result"));
+        assert_eq!(content[0]["tool_use_id"], json!("call_1"));
+        assert_eq!(content[0]["content"][0]["type"], json!("text"));
+        assert_eq!(
+            content[0]["content"][0]["text"],
+            json!("[Image: shot ref=img-1]")
+        );
+        assert_eq!(content[0]["content"][1]["type"], json!("image"));
+        assert_eq!(
+            content[0]["content"][1]["source"]["media_type"],
+            json!("image/png")
+        );
+        assert_eq!(
+            content[0]["content"][1]["source"]["data"],
+            json!("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=")
         );
     }
 

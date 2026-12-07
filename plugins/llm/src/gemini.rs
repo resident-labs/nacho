@@ -230,7 +230,7 @@ fn assistant_parts(message: &ChatMessage) -> Vec<Value> {
 
 fn tool_parts(message: &ChatMessage, messages: &[ChatMessage], index: usize) -> Vec<Value> {
     let name = tool_name(messages, index, message.tool_call_id.as_deref());
-    let content = multimodal::tool_text_omitting_images(message);
+    let content = multimodal::tool_result_text(message);
     vec![json!({
         "functionResponse": {
             "name": name,
@@ -434,7 +434,9 @@ fn append_parts(state: &mut StreamState, candidate: &Value) {
 
 #[cfg(test)]
 mod tests {
-    use nacho_contracts::llm::{ChatMessage, CompleteReq, ModelConfig, ToolCall, ToolDef};
+    use nacho_contracts::llm::{
+        ChatMessage, CompleteReq, ImageAttachment, ModelConfig, ToolCall, ToolDef,
+    };
     use serde_json::{Value, json};
 
     use super::{build_request, parse_response};
@@ -542,6 +544,44 @@ mod tests {
             body["contents"][2]["parts"][0]["functionResponse"]["response"]["content"],
             json!("a.txt")
         );
+    }
+
+    #[test]
+    fn tool_result_with_images_stays_text_only_with_note() {
+        let mut request = request(Some(128));
+        request.messages.push(ChatMessage {
+            role: "assistant".to_owned(),
+            content: String::new(),
+            images: Vec::new(),
+            tool_calls: vec![ToolCall {
+                id: "call_2".to_owned(),
+                name: "code_exec".to_owned(),
+                arguments: "{\"code\":\"ls\"}".to_owned(),
+            }],
+            tool_call_id: None,
+        });
+        request.messages.push(ChatMessage {
+            role: "tool".to_owned(),
+            content: "a.txt".to_owned(),
+            images: vec![ImageAttachment {
+                id: "img-1".to_owned(),
+                name: "shot.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                size_bytes: 68,
+                data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+                    .to_owned(),
+            }],
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_2".to_owned()),
+        });
+        let built = build_request(&request);
+        let body = body(built.body.as_deref().unwrap_or_default());
+        let response = &body["contents"][2]["parts"][0]["functionResponse"]["response"];
+        assert_eq!(
+            response["content"],
+            json!("a.txt\n[image omitted: tool result images are not sent to this model]")
+        );
+        assert!(response.get("inlineData").is_none());
     }
 
     #[test]

@@ -1,10 +1,127 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Mutex;
+
+use nacho_contracts::github::{GithubAuthMode, GithubConfigureReq};
+use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use serde_json::{Value, json};
 
 use crate::api;
-use crate::tests_list::{configured_host, run};
+use crate::host::{Host, HostError, HostFuture};
+
+#[derive(Default)]
+struct UrlFakeHost {
+    kv: Mutex<BTreeMap<(String, String), Value>>,
+    http_calls: Mutex<Vec<(String, String)>>,
+    responses: Mutex<VecDeque<(u16, Value)>>,
+}
+
+impl UrlFakeHost {
+    fn enqueue(&self, status: u16, body: Value) {
+        self.responses.lock().unwrap().push_back((status, body));
+    }
+
+    fn take_urls(&self) -> Vec<String> {
+        self.http_calls
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|(_, url)| url)
+            .collect()
+    }
+
+    fn handle_storage(&self, method: &str, input: Value) -> Result<Value, HostError> {
+        match method {
+            "kv_get" => {
+                let req: KvGetReq = serde_json::from_value(input).unwrap();
+                let value = self.kv.lock().unwrap().get(&(req.namespace, req.key)).cloned();
+                Ok(serde_json::to_value(KvGetRes { value }).unwrap())
+            }
+            "kv_put" => {
+                let req: KvPutReq = serde_json::from_value(input).unwrap();
+                self.kv
+                    .lock()
+                    .unwrap()
+                    .insert((req.namespace, req.key), req.value);
+                Ok(Value::Null)
+            }
+            "kv_delete" => {
+                let req: KvDeleteReq = serde_json::from_value(input).unwrap();
+                self.kv.lock().unwrap().remove(&(req.namespace, req.key));
+                Ok(Value::Null)
+            }
+            _ => Err(HostError::new("unknown_method", method)),
+        }
+    }
+
+    fn handle_http(&self, input: Value) -> Result<Value, HostError> {
+        let req: HttpRequest = serde_json::from_value(input).unwrap();
+        let (status, body) = if req.url.ends_with("/user") {
+            (200, json!({"login": "octocat"}))
+        } else {
+            self.http_calls
+                .lock()
+                .unwrap()
+                .push((req.method, req.url));
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or((200, json!([])))
+        };
+        Ok(serde_json::to_value(HttpResponse {
+            status,
+            headers: BTreeMap::new(),
+            body: body.to_string(),
+        })
+        .unwrap())
+    }
+}
+
+impl Host for UrlFakeHost {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        let out = match service {
+            services::STORAGE => self.handle_storage(method, input),
+            services::HTTP if method == "request" => self.handle_http(input),
+            services::ACCOUNTS if method == "register" => Ok(Value::Null),
+            _ => Err(HostError::new("service_not_found", service)),
+        };
+        Box::pin(async move { out })
+    }
+
+    fn emit<'a>(&'a self, _topic: &'a str, _data: Value) -> HostFuture<'a, Result<(), HostError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn run<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+fn configured_host() -> UrlFakeHost {
+    let host = UrlFakeHost::default();
+    let cfg = GithubConfigureReq {
+        token: "ghp_test".to_owned(),
+        auth_mode: GithubAuthMode::Token,
+        app_id: None,
+        installation_id: None,
+        api_base: None,
+    };
+    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
+    host
+}
 
 fn repo_payload(method: &str, owner: &str, repo: &str) -> Value {
     match method {
@@ -28,7 +145,7 @@ fn repo_payload(method: &str, owner: &str, repo: &str) -> Value {
             "title": "Test PR",
             "head": "feat/new"
         }),
-        "read_pr" | "merge_pr" => json!({ "owner": owner, "repo": repo, "number": 1 }),
+        "read_pr" | "merge_pr" | "read_issue" => json!({ "owner": owner, "repo": repo, "number": 1 }),
         "create_issue" => json!({ "owner": owner, "repo": repo, "title": "Test issue" }),
         "comment_issue" => json!({
             "owner": owner,
@@ -51,6 +168,7 @@ fn malformed_owner_and_repo_rejected_without_http_calls() {
         "list_issues",
         "create_pr",
         "read_pr",
+        "read_issue",
         "merge_pr",
         "create_issue",
         "comment_issue",
@@ -192,6 +310,10 @@ fn zero_number_rejected_without_http_calls() {
             json!({ "owner": "octocat", "repo": "demo", "number": 0 }),
         ),
         (
+            "read_issue",
+            json!({ "owner": "octocat", "repo": "demo", "number": 0 }),
+        ),
+        (
             "merge_pr",
             json!({ "owner": "octocat", "repo": "demo", "number": 0 }),
         ),
@@ -241,7 +363,7 @@ fn dot_github_repo_and_encoded_file_path_succeed() {
     .unwrap();
     assert_eq!(
         host.take_urls(),
-        vec!["https://api.github.com/repos/org/.github/pulls?state=closed&per_page=20&page=1"]
+        vec!["https://api.github.com/repos/org/.github/pulls?state=closed&page=1&per_page=20"]
     );
 }
 

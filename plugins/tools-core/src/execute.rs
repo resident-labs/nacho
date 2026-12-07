@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 
 use crate::builtin;
 use crate::host::{Host, HostError, encode};
+use crate::images::validate_tool_images;
 use crate::store;
-use crate::tool_images::validate_tool_images;
 
 pub(crate) fn normalized_parent_call_id(parent_call_id: Option<&str>) -> Option<&str> {
     parent_call_id.map(str::trim).filter(|id| !id.is_empty())
@@ -46,8 +46,7 @@ pub(crate) async fn dispatch_tool<H: Host>(
     } else {
         external_tool(host, request).await?
     };
-    validate_tool_images(&mut response.images)
-        .map_err(|reason| HostError::new("invalid_tool_images", format!("invalid_tool_images: {reason}")))?;
+    response.images = validate_tool_images(&response.images)?;
     Ok(response)
 }
 

@@ -53,48 +53,144 @@ impl FakeHost {
             .lock()
             .unwrap()
             .push((req.method.clone(), req.url.clone()));
-        let (status, body) = if req.url.ends_with("/user") {
-            (200, json!({"login": "octocat"}).to_string())
-        } else if req.url.ends_with("/user/repos") {
-            (
-                201,
-                json!({
-                    "full_name": "octocat/demo",
-                    "html_url": "https://github.com/octocat/demo",
-                    "clone_url": "https://github.com/octocat/demo.git",
-                    "private": true,
-                    "default_branch": "main"
-                })
-                .to_string(),
-            )
-        } else if req.url.ends_with("/pulls") && req.method == "POST" {
-            (
-                201,
-                json!({
-                    "number": 7,
-                    "title": "Add feature",
-                    "state": "open",
-                    "draft": false,
-                    "html_url": "https://github.com/octocat/demo/pull/7",
-                    "head": {"ref": "feat/x", "sha": "abc123"},
-                    "base": {"ref": "main"}
-                })
-                .to_string(),
-            )
-        } else if req.url.ends_with("/pulls/7/merge") {
-            (
-                200,
-                json!({"merged": true, "sha": "def456", "message": "Pull Request successfully merged"}).to_string(),
-            )
-        } else {
-            (200, json!({}).to_string())
-        };
+        let (status, body) = mock_response(&req);
         Ok(serde_json::to_value(HttpResponse {
             status,
             headers: BTreeMap::new(),
             body,
         })
         .unwrap())
+    }
+}
+
+fn mock_response(req: &HttpRequest) -> (u16, String) {
+    if let Some(found) = mock_list_response(req) {
+        return found;
+    }
+    if let Some(found) = mock_issue_response(&req.url) {
+        return found;
+    }
+    if req.url.ends_with("/user") {
+        (200, json!({"login": "octocat"}).to_string())
+    } else if req.url.ends_with("/user/repos") {
+        (
+            201,
+            json!({
+                "full_name": "octocat/demo",
+                "html_url": "https://github.com/octocat/demo",
+                "clone_url": "https://github.com/octocat/demo.git",
+                "private": true,
+                "default_branch": "main"
+            })
+            .to_string(),
+        )
+    } else if req.url.ends_with("/pulls") && req.method == "POST" {
+        (
+            201,
+            json!({
+                "number": 7,
+                "title": "Add feature",
+                "state": "open",
+                "draft": false,
+                "html_url": "https://github.com/octocat/demo/pull/7",
+                "head": {"ref": "feat/x", "sha": "abc123"},
+                "base": {"ref": "main"}
+            })
+            .to_string(),
+        )
+    } else if req.url.ends_with("/pulls/7/merge") {
+        (
+            200,
+            json!({"merged": true, "sha": "def456", "message": "Pull Request successfully merged"})
+                .to_string(),
+        )
+    } else {
+        (200, json!({}).to_string())
+    }
+}
+
+fn mock_list_response(req: &HttpRequest) -> Option<(u16, String)> {
+    if req.url.contains("/pulls?state=") {
+        let count = if req.url.contains("per_page=2") { 2 } else { 0 };
+        let items: Vec<Value> = (0..count)
+            .map(|i| {
+                json!({
+                    "number": i + 1,
+                    "title": format!("PR {}", i + 1),
+                    "state": "open",
+                    "draft": false,
+                    "html_url": format!("https://github.com/octocat/demo/pull/{}", i + 1),
+                    "head": {"ref": "feat/x", "sha": "abc123"},
+                    "base": {"ref": "main"}
+                })
+            })
+            .collect();
+        Some((200, Value::Array(items).to_string()))
+    } else if req.url.contains("/issues?state=") {
+        let items: Vec<Value> = if req.url.contains("per_page=2") {
+            vec![
+                json!({
+                    "number": 11,
+                    "title": "Real issue",
+                    "state": "open",
+                    "html_url": "https://github.com/octocat/demo/issues/11"
+                }),
+                json!({
+                    "number": 12,
+                    "title": "A pull request",
+                    "state": "open",
+                    "html_url": "https://github.com/octocat/demo/pull/12",
+                    "pull_request": {"url": "https://api.github.com/repos/octocat/demo/pulls/12"}
+                }),
+            ]
+        } else {
+            Vec::new()
+        };
+        Some((200, Value::Array(items).to_string()))
+    } else {
+        None
+    }
+}
+
+fn mock_issue_response(url: &str) -> Option<(u16, String)> {
+    if url.ends_with("/issues/5") {
+        Some((
+            200,
+            json!({
+                "number": 5,
+                "title": "Something is broken",
+                "state": "open",
+                "html_url": "https://github.com/octocat/demo/issues/5",
+                "body": "Steps to reproduce..."
+            })
+            .to_string(),
+        ))
+    } else if url.ends_with("/issues/6") {
+        Some((
+            200,
+            json!({
+                "number": 6,
+                "title": "Add feature",
+                "state": "open",
+                "html_url": "https://github.com/octocat/demo/pull/6",
+                "pull_request": {"url": "https://api.github.com/repos/octocat/demo/pulls/6"}
+            })
+            .to_string(),
+        ))
+    } else if url.ends_with("/issues/7") {
+        Some((
+            200,
+            json!({
+                "number": 7,
+                "title": "No body yet",
+                "state": "open",
+                "html_url": "https://github.com/octocat/demo/issues/7",
+                "body": null
+            })
+            .to_string(),
+        ))
+    } else {
+        None
     }
 }
 
@@ -202,6 +298,165 @@ fn configure_and_invoke_repo_and_pr_tools() {
 }
 
 #[test]
+fn list_prs_and_issues_page_and_report_has_more() {
+    let host = FakeHost::default();
+    let cfg = GithubConfigureReq {
+        token: "ghs_test_token".to_owned(),
+        auth_mode: GithubAuthMode::AppInstallation,
+        app_id: Some("12345".to_owned()),
+        installation_id: Some("999".to_owned()),
+        api_base: None,
+    };
+    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
+    take_urls(&host);
+    let prs: Value = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "list_prs",
+        json!({"owner": "octocat", "repo": "demo", "page": 2, "per_page": 2}),
+    ))
+    .unwrap();
+    assert_eq!(prs["page"], 2);
+    assert_eq!(prs["per_page"], 2);
+    assert_eq!(prs["has_more"], true);
+    assert_eq!(prs["pull_requests"].as_array().map_or(0, Vec::len), 2);
+    assert_eq!(
+        take_urls(&host),
+        vec!["https://api.github.com/repos/octocat/demo/pulls?state=open&page=2&per_page=2"]
+    );
+    let prs: Value = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "list_prs",
+        json!({"owner": "octocat", "repo": "demo"}),
+    ))
+    .unwrap();
+    assert_eq!(prs["page"], 1);
+    assert_eq!(prs["per_page"], 20);
+    assert_eq!(prs["has_more"], false);
+    assert_eq!(
+        take_urls(&host),
+        vec!["https://api.github.com/repos/octocat/demo/pulls?state=open&page=1&per_page=20"]
+    );
+    let issues: Value = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "list_issues",
+        json!({"owner": "octocat", "repo": "demo", "page": 1, "per_page": 2}),
+    ))
+    .unwrap();
+    assert_eq!(issues["page"], 1);
+    assert_eq!(issues["per_page"], 2);
+    assert_eq!(issues["has_more"], true);
+    assert_eq!(issues["issues"].as_array().map_or(0, Vec::len), 1);
+}
+
+#[test]
+fn list_pagination_out_of_range_rejected_without_http_calls() {
+    let host = FakeHost::default();
+    let cfg = GithubConfigureReq {
+        token: "ghs_test_token".to_owned(),
+        auth_mode: GithubAuthMode::AppInstallation,
+        app_id: Some("12345".to_owned()),
+        installation_id: Some("999".to_owned()),
+        api_base: None,
+    };
+    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
+    take_urls(&host);
+    for (method, payload) in [
+        (
+            "list_prs",
+            json!({"owner": "octocat", "repo": "demo", "page": 0}),
+        ),
+        (
+            "list_issues",
+            json!({"owner": "octocat", "repo": "demo", "per_page": 101}),
+        ),
+        (
+            "list_prs",
+            json!({"owner": "octocat", "repo": "demo", "per_page": 0}),
+        ),
+    ] {
+        let err = run(api::dispatch(&host, services::GITHUB, method, payload)).unwrap_err();
+        assert_eq!(err.code, "invalid_argument");
+    }
+    assert!(take_urls(&host).is_empty());
+}
+
+fn take_urls(host: &FakeHost) -> Vec<String> {
+    host.http_calls
+        .lock()
+        .unwrap()
+        .drain(..)
+        .map(|(_, url)| url)
+        .collect()
+}
+
+#[test]
+fn read_issue_returns_summary_and_body_and_rejects_pull_requests() {
+    let host = FakeHost::default();
+    let cfg = GithubConfigureReq {
+        token: "ghs_test_token".to_owned(),
+        auth_mode: GithubAuthMode::AppInstallation,
+        app_id: Some("12345".to_owned()),
+        installation_id: Some("999".to_owned()),
+        api_base: None,
+    };
+    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
+    let res: Value = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "read_issue",
+        json!({"owner": "octocat", "repo": "demo", "number": 5}),
+    ))
+    .unwrap();
+    assert_eq!(res["number"], 5);
+    assert_eq!(res["title"], "Something is broken");
+    assert_eq!(res["body"], "Steps to reproduce...");
+    assert_eq!(res["html_url"], "https://github.com/octocat/demo/issues/5");
+    let pr = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "read_issue",
+        json!({"owner": "octocat", "repo": "demo", "number": 6}),
+    ));
+    assert_eq!(pr.unwrap_err().code, "not_an_issue");
+}
+
+#[test]
+fn read_issue_via_tool_and_null_body() {
+    let host = FakeHost::default();
+    let cfg = GithubConfigureReq {
+        token: "ghs_test_token".to_owned(),
+        auth_mode: GithubAuthMode::AppInstallation,
+        app_id: Some("12345".to_owned()),
+        installation_id: Some("999".to_owned()),
+        api_base: None,
+    };
+    run(api::dispatch(&host, services::GITHUB, "configure", json!(cfg))).unwrap();
+    let tool_call = InvokeToolReq {
+        session_id: "s1".to_owned(),
+        tool_name: "github_read_issue".to_owned(),
+        arguments: json!({"owner": "octocat", "repo": "demo", "number": 5}),
+        parent_call_id: None,
+    };
+    let via_tool: InvokeToolRes = serde_json::from_value(
+        run(api::dispatch(&host, services::GITHUB, "invoke_tool", json!(tool_call))).unwrap(),
+    )
+    .unwrap();
+    assert!(via_tool.ok);
+    assert!(via_tool.output.contains("Something is broken"));
+    let no_body: Value = run(api::dispatch(
+        &host,
+        services::GITHUB,
+        "read_issue",
+        json!({"owner": "octocat", "repo": "demo", "number": 7}),
+    ))
+    .unwrap();
+    assert!(no_body["body"].is_null());
+}
+
+#[test]
 fn auto_discovers_gh_cli_token_on_mount() {
     let host = FakeHost::default();
     *host.gh_token.lock().unwrap() = Some("gho_cli_token".to_owned());
@@ -240,14 +495,4 @@ fn get_credential_enforces_strict_host_allowlist() {
         json!({ "host": "evil.example.com", "scopes": ["repo"] }),
     ));
     assert!(blocked.is_err());
-}
-
-#[test]
-fn native_tool_defs_accessor_returns_stock_definitions() {
-    let defs = crate::tool_defs();
-    let names: Vec<&str> = defs.iter().map(|def| def.name.as_str()).collect();
-    assert_eq!(defs.len(), 14);
-    assert!(names.contains(&"github_create_pr"));
-    assert!(names.contains(&"github_read_issue"));
-    assert!(names.contains(&"github_commit_files"));
 }

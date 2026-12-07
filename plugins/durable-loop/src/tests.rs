@@ -44,7 +44,6 @@ mod healing;
 mod interrupted;
 mod midstream_stop;
 mod run_id;
-mod tool_images;
 mod pairing;
 mod prompt_hook;
 mod resume;
@@ -230,6 +229,132 @@ fn exec_result_at_limit_fails() {
 }
 
 #[test]
+fn tool_result_images_land_on_the_tool_message() {
+    let mut state = checkpoint(5);
+    let image = ImageAttachment {
+        id: "img-1".to_owned(),
+        name: "shot.png".to_owned(),
+        mime_type: "image/png".to_owned(),
+        size_bytes: 68,
+        data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+            .to_owned(),
+    };
+    let phase = machine::accept_tool_result(
+        &mut state,
+        "call-1",
+        "{\"ok\":true,\"summary\":\"shot\",\"output\":\"screenshot taken\"}",
+        vec![image],
+    );
+    assert_eq!(phase, LoopPhase::PendingModel);
+    let message = state.messages.last().expect("tool message");
+    assert_eq!(message.role, "tool");
+    assert_eq!(message.images.len(), 1);
+    assert_eq!(message.images[0].mime_type, "image/png");
+    assert_eq!(message.images[0].size_bytes, 68);
+    assert_eq!(message.tool_call_id.as_deref(), Some("call-1"));
+}
+
+#[test]
+fn tool_result_images_are_stripped_from_serialized_content() {
+    let mut host = FakeHost {
+        tools: true,
+        ..FakeHost::default()
+    };
+    host.extra_tools.push("screenshot".to_owned());
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response(
+            "",
+            vec![named_call(
+                "call-1",
+                "screenshot",
+                json!({"path": "a.png"}),
+            )],
+        ));
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response("done", Vec::new()));
+    let turn = block_on(driver::run_turn(&host, request(4, None))).expect("turn");
+    assert!(matches!(turn.phase, LoopPhase::Completed { .. }));
+    let saved = host
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .expect("saved checkpoint");
+    let message = saved
+        .messages
+        .iter()
+        .find(|item| item.role == "tool")
+        .expect("tool message");
+    assert_eq!(message.images.len(), 1);
+    assert_eq!(message.images[0].mime_type, "image/png");
+    let content: Value = serde_json::from_str(&message.content).expect("tool json");
+    assert!(content.get("images").is_none());
+    assert_eq!(content["output"], json!("tool-ok"));
+    let event = host
+        .events
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .find(|(kind, _)| kind == "tool_result")
+        .expect("tool_result event")
+        .1
+        .clone();
+    assert_eq!(
+        event["result"]["images"].as_array().map(Vec::len),
+        Some(1)
+    );
+}
+
+#[test]
+fn failed_tool_result_preserves_code_in_checkpoint_and_event() {
+    let host = FakeHost {
+        tools: true,
+        ..FakeHost::default()
+    };
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response(
+            "",
+            vec![named_call("call-1", "missing_tool", json!({}))],
+        ));
+    host.completions
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push_back(response("done", Vec::new()));
+    let turn = block_on(driver::run_turn(&host, request(4, None))).expect("turn");
+    assert!(matches!(turn.phase, LoopPhase::Completed { .. }));
+    let saved = host
+        .checkpoint
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+        .expect("saved checkpoint");
+    let message = saved
+        .messages
+        .iter()
+        .find(|item| item.role == "tool")
+        .expect("tool message");
+    let content: Value = serde_json::from_str(&message.content).expect("tool json");
+    assert_eq!(content["ok"], json!(false));
+    assert_eq!(content["code"], json!("tool_unavailable"));
+    let event = host
+        .events
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .find(|(kind, _)| kind == "tool_result")
+        .expect("tool_result event")
+        .1
+        .clone();
+    assert_eq!(event["result"]["code"], json!("tool_unavailable"));
+}
+
+#[test]
 fn terminal_phases() {
     assert!(machine::terminal(&LoopPhase::Completed {
         answer: String::new()
@@ -253,7 +378,6 @@ struct FakeHost {
     execs: Mutex<VecDeque<CodeModeRunRes>>,
     storage: Mutex<std::collections::BTreeMap<(String, String), Value>>,
     invocations: Mutex<Vec<String>>,
-    tool_images: Mutex<Vec<ImageAttachment>>,
     tools: bool,
     empty_tools: Mutex<bool>,
     codemode_calls: Mutex<usize>,
@@ -493,11 +617,18 @@ impl FakeHost {
             .push(request.tool_name.clone());
         let ok = request.tool_name != "run_command";
         let run_id = (request.tool_name == "code_exec").then(|| "run_99".to_owned());
-        let images = self
-            .tool_images
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
+        let images = if request.tool_name == "screenshot" {
+            vec![ImageAttachment {
+                id: "img-1".to_owned(),
+                name: "shot.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                size_bytes: 68,
+                data_base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII="
+                    .to_owned(),
+            }]
+        } else {
+            Vec::new()
+        };
         encode(&InvokeToolRes {
             ok,
             summary: format!("invoked {}", request.tool_name),

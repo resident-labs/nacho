@@ -4,6 +4,8 @@ mod api;
 mod builtin;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod execute;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod images;
 #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
 mod guest;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
@@ -14,7 +16,6 @@ mod manifest;
 mod native;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod store;
-pub mod tool_images;
 #[cfg(all(test, feature = "native"))]
 mod tests;
 
