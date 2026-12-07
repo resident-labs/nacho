@@ -558,11 +558,13 @@ fn spawn_command(
 }
 
 fn build_ws_command(state: &AppState, start: &WsStartMsg, cwd: &Path) -> Command {
-    let mut cmd = Command::new("bash");
-    cmd.arg("-lc")
+    let path_env = crate::exec::build_path_env(&state.cargo_home);
+    let mut cmd = Command::new("/bin/bash");
+    cmd.arg("-c")
         .arg(&start.command)
         .current_dir(cwd)
         .env("CARGO_HOME", &state.cargo_home)
+        .env("PATH", path_env)
         .env("NACHO_PERSIST_DIR", &state.persist_dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())

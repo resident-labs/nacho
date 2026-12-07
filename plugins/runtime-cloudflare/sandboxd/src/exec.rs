@@ -222,7 +222,7 @@ async fn pump_stream<R: AsyncRead + Unpin>(
     acc
 }
 
-fn build_path_env(cargo_home: &Path) -> String {
+pub(crate) fn build_path_env(cargo_home: &Path) -> String {
     let base = std::env::var("PATH").unwrap_or_else(|_| {
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned()
     });

@@ -761,12 +761,17 @@ async fn ws_exec_stalled_guest_ipc_reader_terminates_cleanly() {
 }
 
 #[cfg(unix)]
-async fn run_ws_cwd_case(addr: SocketAddr, gen_id: &str, cwd: &str) -> (String, Option<Value>) {
+async fn run_ws_command_case(
+    addr: SocketAddr,
+    gen_id: &str,
+    command: &str,
+    cwd: &str,
+) -> (String, Option<Value>) {
     let (mut ws, _) = connect_async(ws_request(addr, Some(gen_id)))
         .await
         .unwrap_or_else(|_| unreachable!());
     ws.send(Message::Text(
-        json!({ "command": "pwd", "cwd": cwd }).to_string().into(),
+        json!({ "command": command, "cwd": cwd }).to_string().into(),
     ))
     .await
     .unwrap_or_else(|_| unreachable!());
@@ -784,6 +789,11 @@ async fn run_ws_cwd_case(addr: SocketAddr, gen_id: &str, cwd: &str) -> (String, 
         }
     }
     (stdout, terminal)
+}
+
+#[cfg(unix)]
+async fn run_ws_cwd_case(addr: SocketAddr, gen_id: &str, cwd: &str) -> (String, Option<Value>) {
+    run_ws_command_case(addr, gen_id, "pwd", cwd).await
 }
 
 #[cfg(unix)]
@@ -827,5 +837,35 @@ async fn ws_exec_honors_workspace_subdirectory_cwd_and_rejects_missing_or_escapi
         term_escape.as_ref().and_then(|v| v["code"].as_str()),
         Some("invalid_cwd")
     );
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ws_exec_preserves_cargo_paths_without_login_shell_reset() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, addr, gen_id, server) = spawn_test_server().await;
+    let cargo_bin = dir.path().join("cargo").join("bin");
+    std::fs::create_dir_all(&cargo_bin).unwrap_or_else(|_| unreachable!());
+    let fake_cargo = cargo_bin.join("fake-cargo");
+    std::fs::write(&fake_cargo, "#!/bin/sh\necho fake-cargo-ok\n")
+        .unwrap_or_else(|_| unreachable!());
+    std::fs::set_permissions(&fake_cargo, std::fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|_| unreachable!());
+
+    let (path_out, path_term) =
+        run_ws_command_case(addr, &gen_id, "printf '%s' \"$PATH\"", ".").await;
+    assert_eq!(path_term.as_ref().and_then(|v| v["code"].as_i64()), Some(0));
+    let expected_prefix = format!("{}:/usr/local/cargo/bin:", cargo_bin.display());
+    assert!(
+        path_out.starts_with(&expected_prefix),
+        "expected PATH to start with {expected_prefix}, got {path_out}"
+    );
+
+    let (bin_out, bin_term) = run_ws_command_case(addr, &gen_id, "fake-cargo", ".").await;
+    assert_eq!(bin_term.as_ref().and_then(|v| v["code"].as_i64()), Some(0));
+    assert_eq!(bin_out.trim(), "fake-cargo-ok");
+
     server.abort();
 }
