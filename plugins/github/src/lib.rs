@@ -32,6 +32,8 @@ mod tests_read_issue;
 mod tests_url_safety;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod tools;
+#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
+mod url;
 
 #[cfg(feature = "native")]
 pub use native::GithubNativePlugin;

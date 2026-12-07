@@ -191,6 +191,18 @@ fn read_branch_rejects_empty_branch_and_distinguishes_errors() {
     .unwrap_err();
     assert_eq!(empty_err.code, "invalid_branch");
 
+    for bad in ["release/v1..2", "topic.lock"] {
+        let err = run(api::dispatch(
+            &host,
+            services::GITHUB,
+            "read_branch",
+            json!({ "owner": "octocat", "repo": "demo", "branch": bad }),
+        ))
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_branch");
+    }
+    assert!(host.urls.lock().unwrap().is_empty());
+
     let inaccessible = BranchHost::with_statuses(404, 404);
     assert!(
         run(api::dispatch(

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 use crate::client;
 use crate::host::{Host, HostError};
+use crate::url;
 
 pub(crate) const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 pub(crate) const MAX_BATCH_BYTES: usize = 16 * 1024 * 1024;
@@ -80,27 +81,26 @@ pub(crate) struct CommitFilesArgs {
     pub expected_tree_sha: Option<String>,
 }
 
+pub(crate) fn pre_publish_error(err: HostError) -> HostError {
+    HostError::new("pre_publish_failed", format!("{}: {}", err.code, err.message))
+}
+
 pub(crate) async fn commit_files<H: Host>(
     host: &H,
     args: CommitFilesArgs,
 ) -> Result<Value, HostError> {
-    validate_args(&args)?;
-    let cfg = client::require_config(host).await?;
-    let repo_prefix = format!(
-        "/repos/{}/{}",
-        percent_encode_segment(&args.owner),
-        percent_encode_segment(&args.repo),
-    );
-    let base_tree = fetch_base_tree(host, &cfg, &repo_prefix, &args.parent_sha).await?;
+    let (repo_prefix, cfg, base_tree) = prepare_commit(host, &args)
+        .await
+        .map_err(pre_publish_error)?;
     let entries = create_tree_entries(host, &cfg, &repo_prefix, &args).await?;
     let tree_sha = create_tree(host, &cfg, &repo_prefix, &base_tree, entries).await?;
     if let Some(expected) = args.expected_tree_sha.as_deref()
         && tree_sha != expected
     {
-        return Err(HostError::new(
+        return Err(pre_publish_error(HostError::new(
             "tree_mismatch",
             format!("created tree `{tree_sha}` did not match expected_tree_sha `{expected}`"),
-        ));
+        )));
     }
     let commit_sha = create_commit_object(host, &cfg, &repo_prefix, &args, &tree_sha).await?;
     publish_branch_ref(host, &cfg, &repo_prefix, &args, &commit_sha).await?;
@@ -115,11 +115,23 @@ pub(crate) async fn commit_files<H: Host>(
     }))
 }
 
-fn validate_args(args: &CommitFilesArgs) -> Result<(), HostError> {
-    validate_repo_segment("owner", &args.owner)?;
-    validate_repo_segment("repo", &args.repo)?;
-    validate_branch_name(&args.branch)?;
-    validate_commit_sha(&args.parent_sha)?;
+async fn prepare_commit<H: Host>(
+    host: &H,
+    args: &CommitFilesArgs,
+) -> Result<(String, GithubConfig, String), HostError> {
+    let repo_prefix = validate_args(args)?;
+    let cfg = client::require_config(host).await?;
+    if !args.create_branch {
+        verify_branch_head(host, &cfg, &repo_prefix, &args.branch, &args.parent_sha).await?;
+    }
+    let base_tree = fetch_base_tree(host, &cfg, &repo_prefix, &args.parent_sha).await?;
+    Ok((repo_prefix, cfg, base_tree))
+}
+
+fn validate_args(args: &CommitFilesArgs) -> Result<String, HostError> {
+    let repo_prefix = url::repo_prefix(&args.owner, &args.repo)?;
+    validate_branch_ref(&args.branch)?;
+    validate_hex_sha(&args.parent_sha, "invalid_parent_sha", "parent_sha")?;
     if let Some(expected) = args.expected_tree_sha.as_deref() {
         validate_hex_sha(expected, "invalid_expected_tree_sha", "expected_tree_sha")?;
     }
@@ -144,45 +156,32 @@ fn validate_args(args: &CommitFilesArgs) -> Result<(), HostError> {
     }
     let mut seen = BTreeSet::new();
     validate_files(&args.files, &mut seen)?;
-    validate_deleted_paths(&args.deleted_paths, &mut seen)
+    validate_deleted_paths(&args.deleted_paths, &mut seen)?;
+    Ok(repo_prefix)
 }
 
-pub(crate) fn validate_repo_segment(label: &str, raw: &str) -> Result<(), HostError> {
-    let invalid = raw.is_empty()
-        || raw == "."
-        || raw == ".."
-        || raw.chars().any(|ch| {
-            ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '\\' | '?' | '#')
-        });
-    if invalid {
+pub(crate) fn validate_branch_ref(branch: &str) -> Result<(), HostError> {
+    url::validate_ref_name("branch", branch)?;
+    let bad_git_ref = branch == "@"
+        || branch.contains("..")
+        || branch.contains("@{")
+        || branch.ends_with('.')
+        || branch
+            .chars()
+            .any(|ch| matches!(ch, '~' | '^' | ':' | '?' | '*' | '['))
+        || branch
+            .split('/')
+            .any(|seg| seg.starts_with('.') || seg.ends_with(".lock"));
+    if bad_git_ref {
         return Err(HostError::new(
             "invalid_argument",
-            format!("invalid {label} `{raw}`"),
+            format!("invalid branch `{branch}`"),
         ));
     }
     Ok(())
 }
 
-pub(crate) fn validate_branch_name(raw: &str) -> Result<(), HostError> {
-    let bad_chars = raw.is_empty()
-        || raw.starts_with('/')
-        || raw.ends_with('/')
-        || raw.contains("..")
-        || raw.chars().any(|ch| ch.is_control() || ch.is_whitespace());
-    if bad_chars || raw.split('/').any(|seg| seg.is_empty() || seg == ".") {
-        return Err(HostError::new(
-            "invalid_branch",
-            format!("invalid branch `{raw}`"),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_commit_sha(sha: &str) -> Result<(), HostError> {
-    validate_hex_sha(sha, "invalid_parent_sha", "parent_sha")
-}
-
-pub(crate) fn validate_hex_sha(sha: &str, code: &str, field: &str) -> Result<(), HostError> {
+pub(crate) fn validate_hex_sha(sha: &str, code: &str, label: &str) -> Result<(), HostError> {
     let valid = sha.len() == 40
         && sha
             .bytes()
@@ -190,7 +189,7 @@ pub(crate) fn validate_hex_sha(sha: &str, code: &str, field: &str) -> Result<(),
     if !valid {
         return Err(HostError::new(
             code,
-            format!("{field} must be a 40-character lowercase hex SHA, got `{sha}`"),
+            format!("{label} must be a 40-character lowercase hex SHA, got `{sha}`"),
         ));
     }
     Ok(())
@@ -200,7 +199,7 @@ fn validate_file_path(path: &str) -> Result<(), HostError> {
     if path.is_empty()
         || path.starts_with('/')
         || path.ends_with('/')
-        || path.chars().any(char::is_control)
+        || path.chars().any(|ch| ch.is_control() || ch == '\\')
     {
         return Err(HostError::new(
             "invalid_path",
@@ -275,7 +274,7 @@ fn validate_file_size(
             if content.len() > MAX_BASE64_LEN {
                 return Err(file_too_large(path));
             }
-            let decoded = STANDARD.decode(content.as_bytes()).map_err(|error| {
+            let decoded = STANDARD.decode(content).map_err(|error| {
                 HostError::new(
                     "invalid_base64",
                     format!("invalid base64 content for `{path}`: {error}"),
@@ -296,27 +295,30 @@ fn file_too_large(path: &str) -> HostError {
     )
 }
 
-pub(crate) fn percent_encode_segment(segment: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(segment.len());
-    for byte in segment.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[usize::from(byte >> 4)]));
-            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
+async fn verify_branch_head<H: Host>(
+    host: &H,
+    cfg: &GithubConfig,
+    repo_prefix: &str,
+    branch: &str,
+    parent_sha: &str,
+) -> Result<(), HostError> {
+    let path = format!(
+        "{repo_prefix}/git/ref/heads/{}",
+        url::encode_path_segments(branch),
+    );
+    let res = client::request_json(host, cfg, "GET", &path, None).await?;
+    let head_sha = require_str(
+        &res["object"]["sha"],
+        "missing_ref_sha",
+        "could not resolve branch head SHA",
+    )?;
+    if head_sha != parent_sha {
+        return Err(HostError::new(
+            "branch_head_mismatch",
+            format!("branch `{branch}` is at {head_sha}, expected {parent_sha}"),
+        ));
     }
-    out
-}
-
-fn encode_branch_path(branch: &str) -> String {
-    branch
-        .split('/')
-        .map(percent_encode_segment)
-        .collect::<Vec<_>>()
-        .join("/")
+    Ok(())
 }
 
 async fn fetch_base_tree<H: Host>(
@@ -429,7 +431,7 @@ async fn publish_branch_ref<H: Host>(
     } else {
         let path = format!(
             "{repo_prefix}/git/refs/heads/{}",
-            encode_branch_path(&args.branch),
+            url::encode_path_segments(&args.branch),
         );
         let body = json!({
             "sha": commit_sha,

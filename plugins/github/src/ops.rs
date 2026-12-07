@@ -5,8 +5,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::client;
-use crate::commit;
 use crate::host::{Host, HostError};
+use crate::url::{
+    encode_path_segments, percent_encode_segment, repo_prefix, validate_and_encode_file_path,
+    validate_positive_number, validate_ref_name, validate_state,
+};
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct CreateRepoArgs {
@@ -200,7 +203,7 @@ pub(crate) async fn get_file<H: Host>(host: &H, args: GetFileArgs) -> Result<Val
     let encoded_ref = match args.ref_name.as_deref().filter(|v| !v.is_empty()) {
         Some(reference) => {
             validate_ref_name("ref_name", reference)?;
-            Some(commit::percent_encode_segment(reference))
+            Some(percent_encode_segment(reference))
         }
         None => None,
     };
@@ -233,7 +236,7 @@ pub(crate) async fn put_file<H: Host>(host: &H, args: PutFileArgs) -> Result<Val
     let encoded_branch = match branch.as_deref() {
         Some(name) => {
             validate_ref_name("branch", name)?;
-            Some(commit::percent_encode_segment(name))
+            Some(percent_encode_segment(name))
         }
         None => None,
     };
@@ -312,7 +315,7 @@ pub(crate) async fn read_pr<H: Host>(host: &H, args: RepoNumberArgs) -> Result<V
     } else {
         let check_path = format!(
             "{prefix}/commits/{}/check-runs",
-            commit::percent_encode_segment(sha),
+            percent_encode_segment(sha),
         );
         client::request_json(host, &cfg, "GET", &check_path, None)
             .await
@@ -420,78 +423,6 @@ pub(crate) async fn comment_issue<H: Host>(
         "id": res["id"],
         "html_url": res["html_url"],
     }))
-}
-
-fn repo_prefix(owner: &str, repo: &str) -> Result<String, HostError> {
-    commit::validate_repo_segment("owner", owner)?;
-    commit::validate_repo_segment("repo", repo)?;
-    Ok(format!(
-        "/repos/{}/{}",
-        commit::percent_encode_segment(owner),
-        commit::percent_encode_segment(repo),
-    ))
-}
-
-fn validate_and_encode_file_path(path: &str) -> Result<String, HostError> {
-    let trimmed = path.trim_start_matches('/');
-    let bad_chars = trimmed.is_empty()
-        || trimmed.ends_with('/')
-        || trimmed.chars().any(|ch| ch.is_control() || ch == '\\');
-    if bad_chars
-        || trimmed
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(HostError::new(
-            "invalid_argument",
-            format!("invalid file path `{path}`"),
-        ));
-    }
-    Ok(encode_path_segments(trimmed))
-}
-
-fn validate_ref_name(label: &str, raw: &str) -> Result<(), HostError> {
-    let bad_chars = raw.is_empty()
-        || raw.starts_with('/')
-        || raw.ends_with('/')
-        || raw
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\');
-    if bad_chars
-        || raw
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
-        return Err(HostError::new(
-            "invalid_argument",
-            format!("invalid {label} `{raw}`"),
-        ));
-    }
-    Ok(())
-}
-
-fn encode_path_segments(raw: &str) -> String {
-    raw.split('/')
-        .map(commit::percent_encode_segment)
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-fn validate_state(state: &str) -> Result<&str, HostError> {
-    match state {
-        "open" | "closed" | "all" => Ok(state),
-        _ => Err(HostError::new(
-            "invalid_argument",
-            format!("state must be one of `open`, `closed`, or `all`, got `{state}`"),
-        )),
-    }
-}
-
-fn validate_positive_number(number: u64) -> Result<(), HostError> {
-    if number == 0 {
-        return Err(HostError::new("invalid_argument", "number must be >= 1"));
-    }
-    Ok(())
 }
 
 fn resolve_pagination(
