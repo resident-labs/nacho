@@ -598,6 +598,61 @@ export function createSandboxContainer(BaseClass) {
       return await promise;
     }
 
+    freshLifecycleRow(baseRow, resetGen) {
+      return {
+        ...baseRow,
+        last_admitted_generation: null,
+        restore_pending: false,
+        clear_pending: false,
+        snapshot_kind: "absent",
+        snapshot_r2_key: null,
+        snapshot_sha256: null,
+        snapshot_bytes: 0,
+        snapshot_generation: null,
+        meta_r2_key: null,
+        meta_sha256: null,
+        sleep_error: null,
+        sleep_retry_count: 0,
+        reset_gen: resetGen,
+      };
+    }
+
+    async resetLostWorkspace(container, row) {
+      if (container && container.running) {
+        await container.destroy();
+      }
+      const keysToDelete = [];
+      if (row && row.snapshot_kind === "present" && row.snapshot_r2_key) {
+        keysToDelete.push(row.snapshot_r2_key);
+      }
+      if (row && row.meta_r2_key) {
+        keysToDelete.push(row.meta_r2_key);
+      }
+      const baseRow = row ? { ...row } : this.defaultRow(this.sessionId);
+      if (this.sessionId && baseRow.session_id === "unknown") {
+        baseRow.session_id = this.sessionId;
+      }
+      this.writeLifecycleRow(this.freshLifecycleRow(baseRow, Number(baseRow.reset_gen || 0)));
+      try {
+        await this.clearPreUpgradeRetry();
+      } catch (_) {}
+      this.hydrated = false;
+      this.hydratedGeneration = null;
+      this.generation = null;
+      this.workspaceId = null;
+      try {
+        await this.ctx.storage.deleteAlarm();
+      } catch (_) {}
+      const bucket = this.r2Bucket();
+      if (bucket && keysToDelete.length > 0) {
+        for (const key of keysToDelete) {
+          try {
+            await bucket.delete(key);
+          } catch (_) {}
+        }
+      }
+    }
+
     async _ensureRunningInner() {
       const container = this.ctx.container;
       if (!container) {
@@ -607,7 +662,24 @@ export function createSandboxContainer(BaseClass) {
           "ctx.container is unavailable on this Durable Object",
         );
       }
-      const decision = await this.verifyAdmittedState(container, { adoptPreUpgrade: true });
+      let decision;
+      try {
+        decision = await this.verifyAdmittedState(container, { adoptPreUpgrade: true });
+      } catch (err) {
+        if (err instanceof LifecycleError && err.code === "workspace_lost_unexpectedly") {
+          const row = this.readLifecycleRow();
+          try {
+            await this.resetLostWorkspace(container, row);
+          } catch (resetErr) {
+            throw new LifecycleError(
+              503,
+              "workspace_reset_failed",
+              `workspace lost and reset failed: ${resetErr?.message || resetErr}`,
+            );
+          }
+        }
+        throw err;
+      }
       if (decision.kind === "admitted") {
         await this.renewTimeout(container);
         return { container, row: decision.row };
@@ -1113,22 +1185,7 @@ export function createSandboxContainer(BaseClass) {
           }
         }
       }
-      this.writeLifecycleRow({
-        ...baseRow,
-        last_admitted_generation: null,
-        restore_pending: false,
-        clear_pending: false,
-        snapshot_kind: "absent",
-        snapshot_r2_key: null,
-        snapshot_sha256: null,
-        snapshot_bytes: 0,
-        snapshot_generation: null,
-        meta_r2_key: null,
-        meta_sha256: null,
-        sleep_error: null,
-        sleep_retry_count: 0,
-        reset_gen: nextResetGen,
-      });
+      this.writeLifecycleRow(this.freshLifecycleRow(baseRow, nextResetGen));
       await this.clearPreUpgradeRetry();
       this.hydrated = false;
       this.hydratedGeneration = null;
