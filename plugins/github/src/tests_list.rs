@@ -88,7 +88,7 @@ impl Host for ListFakeHost {
     }
 }
 
-pub(super) fn run<F: std::future::Future>(future: F) -> F::Output {
+fn run<F: std::future::Future>(future: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -96,7 +96,7 @@ pub(super) fn run<F: std::future::Future>(future: F) -> F::Output {
         .block_on(future)
 }
 
-pub(super) fn configured_host() -> ListFakeHost {
+fn configured_host() -> ListFakeHost {
     let host = ListFakeHost::default();
     let cfg = GithubConfigureReq {
         token: "ghp_test".to_owned(),
