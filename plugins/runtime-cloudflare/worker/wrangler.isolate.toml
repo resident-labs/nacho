@@ -1,7 +1,7 @@
 name = "nacho-host-cf"
 main = "entry.mjs"
 compatibility_date = "2026-11-01"
-compatibility_flags = ["nodejs_compat"]
+compatibility_flags = ["nodejs_compat", "enable_request_signal"]
 
 [build]
 command = "(command -v worker-build >/dev/null 2>&1 || cargo install -q worker-build) && worker-build --release"

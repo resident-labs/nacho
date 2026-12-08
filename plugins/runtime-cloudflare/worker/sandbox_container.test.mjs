@@ -1004,6 +1004,8 @@ function createMockWebSocket() {
     close(code = 1000, reason = "") {
       if (this.closed) return;
       this.closed = true;
+      this.closeCode = code;
+      this.closeReason = reason;
       for (const fn of listeners.get("close") || []) fn({ code, reason });
     },
     emitClose(code = 1000, reason = "done") {
@@ -1901,7 +1903,7 @@ test("clear stores monotonic reset_gen and refuses stale hydrate before waking s
   await h.flushPending();
 });
 
-test("clear rejects malformed reset_gen with 400 and refuses busy admission when work enters before claim", async () => {
+test("clear rejects malformed reset_gen with 400 and refuses busy admission when sleep enters before claim", async () => {
   const h = createHarness();
   await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
   const destroysBefore = h.container.state.destroyCount;
@@ -1929,22 +1931,13 @@ test("clear rejects malformed reset_gen with 400 and refuses busy admission when
   assert.equal(h.container.state.destroyCount, destroysBefore);
   assert.equal(h.doInstance.admissionClosed, false);
 
-  let releaseExec;
-  const execStarted = new Promise((resolve) => {
-    const origGetTcpPort = h.container.getTcpPort.bind(h.container);
-    h.container.getTcpPort = () => {
-      const port = origGetTcpPort();
-      return {
-        async fetch(req) {
-          if (new URL(req.url).pathname === "/exec") {
-            resolve();
-            await new Promise((r) => {
-              releaseExec = r;
-            });
-          }
-          return port.fetch(req);
-        },
-      };
+  let releaseExport;
+  const exportStarted = new Promise((resolve) => {
+    h.container.state.onExport = () => {
+      resolve();
+      return new Promise((r) => {
+        releaseExport = r;
+      });
     };
   });
 
@@ -1966,8 +1959,8 @@ test("clear rejects malformed reset_gen with 400 and refuses busy admission when
     }),
   );
 
-  const execPromise = h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo hi" } }));
-  await execStarted;
+  const sleepPromise = h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  await exportStarted;
   releaseBody();
 
   const busyResp = await clearPromise;
@@ -1975,9 +1968,10 @@ test("clear rejects malformed reset_gen with 400 and refuses busy admission when
   assert.equal((await busyResp.json()).code, "container_busy");
   assert.equal(h.container.state.destroyCount, destroysBefore);
 
-  releaseExec();
-  const execResp = await execPromise;
-  assert.equal(execResp.status, 200);
+  releaseExport();
+  const sleepResp = await sleepPromise;
+  assert.equal(sleepResp.status, 200);
+  h.container.state.onExport = null;
   await h.flushPending();
 });
 
@@ -2582,4 +2576,289 @@ test("startAndWaitReady stops waiting when monitor rejects with capacity error a
   } finally {
     console.error = origError;
   }
+});
+
+test("clear destroys directly through open exec WS without /reset, drains inFlight, and does not re-arm alarm", async () => {
+  const origWebSocketPair = globalThis.WebSocketPair;
+  const origResponse = globalThis.Response;
+  let containerWs = null;
+  let hostWs = null;
+  globalThis.WebSocketPair = class {
+    constructor() {
+      this[0] = createMockWebSocket();
+      this[1] = createMockWebSocket();
+      hostWs = this[1];
+    }
+  };
+  globalThis.Response = class extends origResponse {
+    constructor(body, init) {
+      if (init && init.status === 101) {
+        super(null, { status: 200, headers: init.headers });
+        this.statusCode101 = 101;
+        this.webSocket = init.webSocket;
+      } else {
+        super(body, init);
+      }
+    }
+  };
+  try {
+    const h = createHarness();
+    await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+    const resetsBefore = h.container.state.resetCount;
+    h.container.state.onExecWs = (_req, st) => {
+      containerWs = createMockWebSocket();
+      return {
+        status: 101,
+        webSocket: containerWs,
+        headers: new Headers({ "x-nacho-sandbox-generation": st.generation }),
+      };
+    };
+    const origDestroy = h.container.destroy.bind(h.container);
+    h.container.destroy = async () => {
+      await origDestroy();
+      containerWs?.emitClose(1006, "container_destroyed");
+    };
+
+    const wsResp = await h.doInstance.fetch(new Request("https://sandbox.internal/exec/ws", {
+      method: "GET",
+      headers: {
+        upgrade: "websocket",
+        "x-nacho-session-id": "sess-1",
+        "x-nacho-expected-generation": "boot-gen-1",
+      },
+    }));
+    assert.equal(wsResp.statusCode101, 101);
+    const duringWs = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(duringWs.in_flight, 1);
+
+    const clearResp = await h.doInstance.fetch(makeReq("/__sandbox/clear", { method: "POST", body: {} }));
+    assert.equal(clearResp.status, 200);
+    assert.equal((await clearResp.json()).state, "sleeping");
+    await h.flushPending();
+    assert.equal(h.container.running, false);
+    assert.equal(h.container.state.resetCount, resetsBefore);
+    assert.equal(hostWs.closed, true);
+    assert.equal(h.doInstance.inFlight, 0);
+    assert.equal(h.getAlarm(), null);
+
+    const afterClear = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(afterClear.state, "sleeping");
+    assert.equal(afterClear.generation, null);
+    assert.equal(afterClear.in_flight, 0);
+    assert.equal(afterClear.clear_pending, false);
+  } finally {
+    globalThis.WebSocketPair = origWebSocketPair;
+    globalThis.Response = origResponse;
+  }
+});
+
+test("connected unread /exec/stream and open /exec/ws settle via maxExecMs ceiling and allow later sleep", async () => {
+  const h = createHarness();
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  h.doInstance.maxExecMs = 40;
+
+  const origGetTcpPort = h.container.getTcpPort.bind(h.container);
+  h.container.getTcpPort = () => {
+    const port = origGetTcpPort();
+    return {
+      async fetch(req) {
+        if (new URL(req.url).pathname === "/exec/stream") {
+          const producedAndDone = new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("data: {\"type\":\"done\"}\n\n"));
+              controller.close();
+            },
+          });
+          return new Response(producedAndDone, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return port.fetch(req);
+      },
+    };
+  };
+
+  const unreadResp = await h.doInstance.fetch(makeReq("/exec/stream", {
+    method: "POST",
+    body: { command: "echo done" },
+  }));
+  assert.equal(unreadResp.status, 200);
+  assert.equal(h.doInstance.inFlight, 1);
+
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  await h.flushPending();
+  assert.equal(h.doInstance.inFlight, 0);
+
+  const sleepResp = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+  assert.equal(sleepResp.status, 200);
+
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  const origWebSocketPair = globalThis.WebSocketPair;
+  const origResponse = globalThis.Response;
+  let containerWs = null;
+  let hostWs = null;
+  globalThis.WebSocketPair = class {
+    constructor() {
+      this[0] = createMockWebSocket();
+      this[1] = createMockWebSocket();
+      hostWs = this[1];
+    }
+  };
+  globalThis.Response = class extends origResponse {
+    constructor(body, init) {
+      if (init && init.status === 101) {
+        super(null, { status: 200, headers: init.headers });
+        this.statusCode101 = 101;
+        this.webSocket = init.webSocket;
+      } else {
+        super(body, init);
+      }
+    }
+  };
+  try {
+    h.container.state.onExecWs = (_req, st) => {
+      containerWs = createMockWebSocket();
+      return {
+        status: 101,
+        webSocket: containerWs,
+        headers: new Headers({ "x-nacho-sandbox-generation": st.generation }),
+      };
+    };
+    const wsResp = await h.doInstance.fetch(new Request("https://sandbox.internal/exec/ws", {
+      method: "GET",
+      headers: {
+        upgrade: "websocket",
+        "x-nacho-session-id": "sess-1",
+        "x-nacho-expected-generation": h.container.state.generation,
+      },
+    }));
+    assert.equal(wsResp.statusCode101, 101);
+    assert.equal(h.doInstance.inFlight, 1);
+
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    await h.flushPending();
+    assert.equal(containerWs.closed, true);
+    assert.equal(containerWs.closeCode, 1011);
+    assert.equal(containerWs.closeReason, "exec_timeout");
+    assert.equal(hostWs.closed, true);
+    assert.equal(h.doInstance.inFlight, 0);
+  } finally {
+    globalThis.WebSocketPair = origWebSocketPair;
+    globalThis.Response = origResponse;
+  }
+});
+
+test("request.signal cancels /hydrate body read and fetchHealth default timeout bounds hanging admission", async () => {
+  const h = createHarness();
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+
+  const origGetTcpPort = h.container.getTcpPort.bind(h.container);
+  let readerCancelled = false;
+  h.container.getTcpPort = () => {
+    const port = origGetTcpPort();
+    return {
+      async fetch(req) {
+        if (new URL(req.url).pathname === "/hydrate") {
+          const stalledBody = new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("{\"ok\":"));
+            },
+            cancel() {
+              readerCancelled = true;
+            },
+          });
+          return new Response(stalledBody, {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return port.fetch(req);
+      },
+    };
+  };
+
+  const clientAbort = new AbortController();
+  const hydratePromise = h.doInstance.fetch(new Request("https://sandbox.internal/hydrate", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-nacho-session-id": "sess-1" },
+    body: "{}",
+    signal: clientAbort.signal,
+  }));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  clientAbort.abort(new Error("client_disconnected"));
+  await assert.rejects(hydratePromise, /client_disconnected/);
+  assert.equal(readerCancelled, true);
+  assert.equal(h.doInstance.inFlight, 0);
+
+  h.doInstance.healthTimeoutMs = 30;
+  let healthAborted = false;
+  h.container.getTcpPort = () => {
+    const port = origGetTcpPort();
+    return {
+      async fetch(req) {
+        if (new URL(req.url).pathname === "/health") {
+          await new Promise((_resolve, reject) => {
+            req.signal?.addEventListener("abort", () => {
+              healthAborted = true;
+              reject(req.signal.reason);
+            }, { once: true });
+          });
+        }
+        return port.fetch(req);
+      },
+    };
+  };
+  const execResp = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "true" } }));
+  assert.equal(execResp.status, 503);
+  assert.equal((await execResp.json()).code, "workspace_health_check_failed");
+  assert.equal(healthAborted, true);
+  assert.equal(h.doInstance.inFlight, 0);
+  assert.equal(h.doInstance.wakePromise, null);
+});
+
+test("delayed old /hydrate completion after clear and fresh unhydrated boot does not mark new boot hydrated", async () => {
+  const h = createHarness();
+  await h.doInstance.fetch(makeReq("/health", { method: "GET" }));
+  const gen1 = h.container.state.generation;
+
+  let releaseOldHydrate;
+  let oldHydrateEntered;
+  const entered = new Promise((resolve) => { oldHydrateEntered = resolve; });
+  const origGetTcpPort = h.container.getTcpPort.bind(h.container);
+  let intercepted = false;
+  h.container.getTcpPort = () => {
+    const port = origGetTcpPort();
+    return {
+      async fetch(req) {
+        if (new URL(req.url).pathname === "/hydrate" && !intercepted) {
+          intercepted = true;
+          oldHydrateEntered();
+          await new Promise((resolve) => { releaseOldHydrate = resolve; });
+          return Response.json({ ok: true, generation: gen1, workspace_id: "ws-old" });
+        }
+        return port.fetch(req);
+      },
+    };
+  };
+
+  const oldHydratePromise = h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  await entered;
+
+  const clearResp = await h.doInstance.fetch(makeReq("/__sandbox/clear", { method: "POST", body: {} }));
+  assert.equal(clearResp.status, 200);
+
+  const boot2Resp = await h.doInstance.fetch(makeReq("/health", { method: "GET" }));
+  assert.equal(boot2Resp.status, 200);
+  const gen2 = h.container.state.generation;
+  assert.notEqual(gen2, gen1);
+
+  releaseOldHydrate();
+  await oldHydratePromise;
+
+  const statusAfter = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+  assert.equal(statusAfter.generation, gen2);
+  assert.equal(statusAfter.hydrated, false);
+  assert.equal(statusAfter.hydrated_generation, null);
+  assert.equal(statusAfter.in_flight, 0);
 });

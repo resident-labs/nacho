@@ -31,6 +31,8 @@ const READY_PROBE_TIMEOUT_MS = 3_000;
 const READY_POLL_MS = 150;
 const START_MAX_ATTEMPTS = 3;
 const START_RETRY_BACKOFF_MS = 500;
+export const MAX_EXEC_MS = 630_000;
+export const DEFAULT_HEALTH_TIMEOUT_MS = 10_000;
 const SESSION_ID_KEY = "session_id";
 const PRE_UPGRADE_RETRY_KEY = "pre_upgrade_sleep_retry";
 const LAST_EXIT_KEY = "last_exit";
@@ -63,18 +65,33 @@ function normalizeCloseCode(code) {
   return code;
 }
 
-async function readCappedText(response, maxBytes = MAX_HYDRATE_RESPONSE_BYTES) {
+async function readCappedText(response, maxBytes = MAX_HYDRATE_RESPONSE_BYTES, { signal = null } = {}) {
   if (!response.body) {
     return { text: "", truncated: false, bytesRead: 0 };
+  }
+  if (signal?.aborted) {
+    throw signal.reason || new Error("aborted");
   }
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let text = "";
   let total = 0;
   let truncated = false;
+  const onAbort = () => {
+    void reader.cancel(signal.reason).catch(() => {});
+  };
+  if (signal) {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
   try {
     while (true) {
+      if (signal?.aborted) {
+        throw signal.reason || new Error("aborted");
+      }
       const { value, done } = await reader.read();
+      if (signal?.aborted) {
+        throw signal.reason || new Error("aborted");
+      }
       if (done) {
         break;
       }
@@ -98,6 +115,9 @@ async function readCappedText(response, maxBytes = MAX_HYDRATE_RESPONSE_BYTES) {
       text += decoder.decode();
     }
   } finally {
+    if (signal) {
+      signal.removeEventListener("abort", onAbort);
+    }
     try {
       reader.releaseLock();
     } catch (_) {}
@@ -128,6 +148,8 @@ export function createSandboxContainer(BaseClass) {
       this.generation = null;
       this.workspaceId = null;
       this.inFlight = 0;
+      this.maxExecMs = MAX_EXEC_MS;
+      this.healthTimeoutMs = DEFAULT_HEALTH_TIMEOUT_MS;
       this.admissionClosed = false;
       this.wakePromise = null;
       this.wakeResetsOnLoss = false;
@@ -456,6 +478,9 @@ export function createSandboxContainer(BaseClass) {
     }
 
     async renewTimeout(container, alarmDelayMs = SLEEP_AFTER_MS, { strict = false } = {}) {
+      if (!strict && (!container || !container.running || this.clearPromise)) {
+        return;
+      }
       const maxAlarmDelay = Math.max(1_000, MAX_INACTIVITY_TIMEOUT_MS - PLATFORM_GRACE_MS);
       const boundedAlarm = Math.min(Math.max(alarmDelayMs, 1_000), maxAlarmDelay);
       const platformTimeout = Math.min(boundedAlarm + PLATFORM_GRACE_MS, MAX_INACTIVITY_TIMEOUT_MS);
@@ -469,18 +494,34 @@ export function createSandboxContainer(BaseClass) {
 
     async fetchHealth(container, { signal } = {}) {
       const port = container.getTcpPort(SANDBOX_PORT);
-      const req = signal
-        ? new Request("http://sandbox.internal/health", { signal })
-        : new Request("http://sandbox.internal/health");
-      const resp = await port.fetch(req);
-      if (!resp.ok) {
-        throw new Error(`sandboxd /health returned ${resp.status}`);
+      let ownController = null;
+      let timer = null;
+      let effectiveSignal = signal;
+      if (!effectiveSignal && this.healthTimeoutMs > 0) {
+        ownController = new AbortController();
+        effectiveSignal = ownController.signal;
+        timer = setTimeout(() => {
+          ownController.abort(new Error("health probe timed out"));
+        }, this.healthTimeoutMs);
       }
-      const data = await resp.json();
-      if (!data || typeof data.generation !== "string" || data.generation.length === 0) {
-        throw new Error("sandboxd /health missing generation");
+      try {
+        const req = effectiveSignal
+          ? new Request("http://sandbox.internal/health", { signal: effectiveSignal })
+          : new Request("http://sandbox.internal/health");
+        const resp = await port.fetch(req);
+        if (!resp.ok) {
+          throw new Error(`sandboxd /health returned ${resp.status}`);
+        }
+        const data = await resp.json();
+        if (!data || typeof data.generation !== "string" || data.generation.length === 0) {
+          throw new Error("sandboxd /health missing generation");
+        }
+        return data;
+      } finally {
+        if (timer !== null) {
+          clearTimeout(timer);
+        }
       }
-      return data;
     }
 
     async readPreUpgradeRetry() {
@@ -545,6 +586,13 @@ export function createSandboxContainer(BaseClass) {
         }
         if (!adoptPreUpgrade) {
           return { kind: "pre_upgrade_live", row: null, health };
+        }
+        if (this.readLifecycleRow() !== null) {
+          throw new LifecycleError(
+            409,
+            "clear_pending",
+            "workspace lifecycle state changed during adoption",
+          );
         }
         const adopted = {
           ...this.defaultRow(this.sessionId),
@@ -1320,27 +1368,6 @@ export function createSandboxContainer(BaseClass) {
       baseRow.reset_gen = nextResetGen;
       this.writeLifecycleRow({ ...baseRow, clear_pending: true, reset_gen: nextResetGen });
       if (container && container.running) {
-        const port = container.getTcpPort(SANDBOX_PORT);
-        let resetResp;
-        try {
-          resetResp = await port.fetch(
-            new Request("http://sandbox.internal/reset", {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: "{}",
-            }),
-          );
-        } catch (err) {
-          return errorJsonResponse(502, "clear_failed", `workspace reset failed: ${err?.message || err}`);
-        }
-        if (!resetResp.ok) {
-          const detail = await resetResp.text().catch(() => "");
-          return errorJsonResponse(
-            resetResp.status >= 400 ? resetResp.status : 502,
-            "clear_failed",
-            `workspace reset returned ${resetResp.status}: ${detail}`,
-          );
-        }
         try {
           await this.destroyContainer(container, "clear");
         } catch (err) {
@@ -1381,6 +1408,87 @@ export function createSandboxContainer(BaseClass) {
         await this.ctx.storage.deleteAlarm();
       } catch (_) {}
       return Response.json({ ok: true, state: container ? "sleeping" : "isolate_only" });
+    }
+
+    boundExecStream(container, body, ticker, signal = null) {
+      const reader = body.getReader();
+      let streamController = null;
+      let finished = false;
+      let ceilingTimer = null;
+      const onSignalAbort = () => {
+        abortStream("client_aborted");
+      };
+      const finish = () => {
+        if (finished) {
+          return;
+        }
+        finished = true;
+        if (ceilingTimer !== null) {
+          clearTimeout(ceilingTimer);
+          ceilingTimer = null;
+        }
+        if (signal) {
+          signal.removeEventListener("abort", onSignalAbort);
+        }
+        clearInterval(ticker);
+        this.inFlight = Math.max(0, this.inFlight - 1);
+        const renew = this.renewTimeout(container).catch(() => {});
+        if (typeof this.ctx.waitUntil === "function") {
+          this.ctx.waitUntil(renew);
+        }
+      };
+      const abortStream = (reason) => {
+        finish();
+        if (streamController) {
+          try {
+            streamController.error(new Error(reason));
+          } catch (_) {}
+        }
+        void reader.cancel(reason).catch(() => {});
+      };
+      ceilingTimer = setTimeout(() => {
+        abortStream("exec_timeout");
+      }, this.maxExecMs);
+      if (signal) {
+        if (signal.aborted) {
+          abortStream("client_aborted");
+        } else {
+          signal.addEventListener("abort", onSignalAbort, { once: true });
+        }
+      }
+      return new ReadableStream({
+        start(controller) {
+          streamController = controller;
+          if (finished) {
+            try {
+              controller.error(new Error("exec_aborted"));
+            } catch (_) {}
+          }
+        },
+        async pull(controller) {
+          try {
+            const { value, done } = await reader.read();
+            if (finished) {
+              return;
+            }
+            if (done) {
+              finish();
+              controller.close();
+              return;
+            }
+            controller.enqueue(value);
+          } catch (err) {
+            finish();
+            try {
+              controller.error(err);
+            } catch (_) {}
+          }
+        },
+        async cancel(reason) {
+          finish();
+          await reader.cancel(reason).catch(() => {});
+        },
+      });
     }
 
     async verifyAwakeAdmittedForDirectOp() {
@@ -1425,7 +1533,7 @@ export function createSandboxContainer(BaseClass) {
       try {
         const container = await this.verifyAwakeAdmittedForDirectOp();
         const port = container.getTcpPort(SANDBOX_PORT);
-        const proxied = await buildProxied(`http://sandbox.internal${targetPath}`);
+        const proxied = await buildProxied(`http://sandbox.internal${targetPath}`, request.signal);
         ticker = setInterval(() => {
           void this.renewTimeout(container);
         }, RENEW_INTERVAL_MS);
@@ -1434,8 +1542,9 @@ export function createSandboxContainer(BaseClass) {
           const { readable, writable } = new TransformStream();
           const activeTicker = ticker;
           handedToStream = true;
+          const pipeOpts = request.signal ? { signal: request.signal } : undefined;
           const done = resp.body
-            .pipeTo(writable)
+            .pipeTo(writable, pipeOpts)
             .catch(() => {})
             .finally(() => {
               clearInterval(activeTicker);
@@ -1467,13 +1576,19 @@ export function createSandboxContainer(BaseClass) {
     }
 
     async handleDirectJsonPost(request, targetPath) {
-      return await this.handleDirectPost(request, targetPath, async (url) => {
-        const body = await request.text();
-        return new Request(url, {
+      return await this.handleDirectPost(request, targetPath, async (url, signal) => {
+        const init = {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body,
-        });
+        };
+        if (signal) {
+          init.signal = signal;
+        }
+        if (request.body) {
+          init.body = request.body;
+          init.duplex = "half";
+        }
+        return new Request(url, init);
       });
     }
 
@@ -1482,7 +1597,7 @@ export function createSandboxContainer(BaseClass) {
     }
 
     async handleHydrateRepo(request) {
-      return await this.handleDirectPost(request, "/hydrate/repo", async (url) => {
+      return await this.handleDirectPost(request, "/hydrate/repo", async (url, signal) => {
         const forwardHeaders = new Headers();
         const allowed = [
           "content-type",
@@ -1505,6 +1620,9 @@ export function createSandboxContainer(BaseClass) {
           method: "POST",
           headers: forwardHeaders,
         };
+        if (signal) {
+          init.signal = signal;
+        }
         if (request.body) {
           init.body = request.body;
           init.duplex = "half";
@@ -1547,10 +1665,14 @@ export function createSandboxContainer(BaseClass) {
           }
         }
         wsHeaders.set("x-nacho-expected-generation", expected);
-        const proxied = new Request("http://sandbox.internal/exec/ws", {
+        const wsInit = {
           method: "GET",
           headers: wsHeaders,
-        });
+        };
+        if (request.signal) {
+          wsInit.signal = request.signal;
+        }
+        const proxied = new Request("http://sandbox.internal/exec/ws", wsInit);
         ticker = setInterval(() => {
           void this.renewTimeout(container);
         }, RENEW_INTERVAL_MS);
@@ -1565,13 +1687,17 @@ export function createSandboxContainer(BaseClass) {
         const [clientWs, hostWs] = Object.values(pair);
         hostWs.accept();
         const activeTicker = ticker;
-        handedToWs = true;
         let closed = false;
+        let execTimer = null;
         const closeBoth = (code = 1000, reason = "closed") => {
           if (closed) {
             return;
           }
           closed = true;
+          if (execTimer !== null) {
+            clearTimeout(execTimer);
+            execTimer = null;
+          }
           clearInterval(activeTicker);
           this.inFlight = Math.max(0, this.inFlight - 1);
           const renew = this.renewTimeout(container).catch(() => {});
@@ -1587,6 +1713,10 @@ export function createSandboxContainer(BaseClass) {
             containerWs.close(safeCode, safeReason);
           } catch (_) {}
         };
+        execTimer = setTimeout(() => {
+          closeBoth(1011, "exec_timeout");
+        }, this.maxExecMs);
+        handedToWs = true;
         hostWs.addEventListener("message", (event) => {
           try {
             containerWs.send(event.data);
@@ -1651,6 +1781,7 @@ export function createSandboxContainer(BaseClass) {
           snapshot_kind: "absent",
           clear_pending: false,
           sleep_error: null,
+          in_flight: this.inFlight,
           detail: "Zero-container isolate (deploy with [[containers]] to enable Linux builds)",
         });
       }
@@ -1728,6 +1859,7 @@ export function createSandboxContainer(BaseClass) {
         inactivity_timeout_supported: inactivityTimeoutSupported,
         inactivity_timeout_error: inactivityTimeoutError,
         last_exit: this.lastExit,
+        in_flight: this.inFlight,
         detail: effectiveAwake
           ? liveHydrated
             ? `Container awake (${this.instanceSize()}) · hydrated${r2Tag}${errTag}`
@@ -1808,8 +1940,8 @@ export function createSandboxContainer(BaseClass) {
             }
           }
         }
-        if (this.inFlight > 0 || this.admissionClosed || this.sleepPromise || this.clearPromise) {
-          return errorJsonResponse(409, "container_busy", "container has in-flight requests");
+        if (this.admissionClosed || this.sleepPromise || this.clearPromise || this.wakePromise) {
+          return errorJsonResponse(409, "container_busy", "container is sleeping, clearing, or restoring");
         }
         this.admissionClosed = true;
         const promise = this.performClear(incomingResetGen).finally(() => {
@@ -1864,12 +1996,16 @@ export function createSandboxContainer(BaseClass) {
       try {
         const resetOnLoss = url.pathname === "/health" || url.pathname === "/hydrate";
         const { container } = await this.ensureRunning({ resetOnLoss });
+        const dispatchGen = this.generation;
         const port = container.getTcpPort(SANDBOX_PORT);
         const targetUrl = `http://sandbox.internal${url.pathname}${url.search}`;
         const headers = new Headers(request.headers);
         headers.delete("authorization");
         const hasBody = request.method !== "GET" && request.method !== "HEAD";
         const init = { method: request.method, headers };
+        if (request.signal) {
+          init.signal = request.signal;
+        }
         if (hasBody && request.body) {
           init.body = request.body;
           init.duplex = "half";
@@ -1880,25 +2016,33 @@ export function createSandboxContainer(BaseClass) {
         }, RENEW_INTERVAL_MS);
         let response = await port.fetch(proxied);
         if (url.pathname === "/hydrate") {
-          const { text, truncated } = await readCappedText(response, MAX_HYDRATE_RESPONSE_BYTES);
+          const { text, truncated } = await readCappedText(
+            response,
+            MAX_HYDRATE_RESPONSE_BYTES,
+            { signal: request.signal },
+          );
           if (response.ok) {
-            this.hydrated = true;
-            this.hydratedGeneration = this.generation;
+            const sameBoot = dispatchGen !== null && this.generation === dispatchGen;
+            let hydratedWsId = null;
             if (!truncated) {
               try {
-                const wsId = extractWorkspaceId(JSON.parse(text));
-                if (wsId) {
-                  this.workspaceId = wsId;
-                }
+                hydratedWsId = extractWorkspaceId(JSON.parse(text));
               } catch (_) {}
+            }
+            if (sameBoot) {
+              this.hydrated = true;
+              this.hydratedGeneration = dispatchGen;
+              if (hydratedWsId) {
+                this.workspaceId = hydratedWsId;
+              }
             }
             if (truncated) {
               response = Response.json(
                 {
                   ok: true,
                   truncated: true,
-                  generation: this.generation,
-                  workspace_id: this.workspaceId,
+                  generation: dispatchGen,
+                  workspace_id: sameBoot ? this.workspaceId : hydratedWsId,
                 },
                 { status: response.status },
               );
@@ -1920,21 +2064,14 @@ export function createSandboxContainer(BaseClass) {
             });
           }
         }
-        if (url.pathname === "/reset" && response.ok) {
+        if (url.pathname === "/reset" && response.ok && (dispatchGen === null || this.generation === dispatchGen)) {
           this.hydrated = false;
           this.hydratedGeneration = null;
           this.workspaceId = null;
         }
         if (url.pathname === "/exec/stream" && response.body) {
-          const { readable, writable } = new TransformStream();
-          const activeTicker = ticker;
+          const readable = this.boundExecStream(container, response.body, ticker, request.signal);
           handedToStream = true;
-          const done = response.body.pipeTo(writable).finally(() => {
-            clearInterval(activeTicker);
-            this.inFlight = Math.max(0, this.inFlight - 1);
-            return this.renewTimeout(container).catch(() => {});
-          });
-          this.ctx.waitUntil(done);
           return new Response(readable, {
             status: response.status,
             statusText: response.statusText,

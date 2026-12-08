@@ -68,6 +68,8 @@ struct SandboxStatusPayload {
     inactivity_timeout_error: Option<String>,
     #[serde(default)]
     last_exit: Option<Value>,
+    #[serde(default)]
+    in_flight: Option<u64>,
 }
 
 pub struct SandboxStatusInfo {
@@ -80,6 +82,7 @@ pub struct SandboxStatusInfo {
     pub inactivity_timeout_supported: Option<bool>,
     pub inactivity_timeout_error: Option<String>,
     pub last_exit: Option<Value>,
+    pub in_flight: Option<u64>,
 }
 
 pub struct DoHttpError {
@@ -201,6 +204,7 @@ async fn status_info_http(env: &Env, session_id: &str) -> Result<SandboxStatusIn
             inactivity_timeout_supported: None,
             inactivity_timeout_error: None,
             last_exit: None,
+            in_flight: Some(0),
         });
     };
     let req = build_request(session_id, Method::Get, "/__sandbox/status", None)
@@ -268,6 +272,7 @@ fn parse_status_info(session_id: &str, text: &str) -> SandboxStatusInfo {
             .inactivity_timeout_error
             .filter(|value| !value.trim().is_empty()),
         last_exit: parsed.last_exit.filter(|value| !value.is_null()),
+        in_flight: parsed.in_flight,
     }
 }
 
