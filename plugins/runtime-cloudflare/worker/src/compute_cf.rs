@@ -369,6 +369,9 @@ async fn handle_status(env: &Env, req: ComputeSessionReq) -> Result<Payload, Ker
         if let Some(last_exit) = info.last_exit {
             obj.insert("last_exit".to_owned(), last_exit);
         }
+        if let Some(in_flight) = info.in_flight {
+            obj.insert("in_flight".to_owned(), Value::from(in_flight));
+        }
     }
     Payload::json(&val)
 }
