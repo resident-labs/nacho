@@ -648,41 +648,22 @@ export function createSandboxContainer(BaseClass) {
       };
     }
 
-    hasCommittedSnapshot(row) {
-      if (!row) {
-        return false;
-      }
-      if (row.snapshot_kind === "present") {
-        return Boolean(row.snapshot_r2_key && row.snapshot_sha256 && row.meta_r2_key && row.meta_sha256);
-      }
-      if (row.snapshot_kind === "empty") {
-        return Boolean(row.meta_r2_key && row.meta_sha256);
-      }
-      return false;
-    }
-
     async resetLostWorkspace(container, row) {
       if (container && container.running) {
         await container.destroy();
+      }
+      const keysToDelete = [];
+      if (row && row.snapshot_kind === "present" && row.snapshot_r2_key) {
+        keysToDelete.push(row.snapshot_r2_key);
+      }
+      if (row && row.meta_r2_key) {
+        keysToDelete.push(row.meta_r2_key);
       }
       const baseRow = row ? { ...row } : this.defaultRow(this.sessionId);
       if (this.sessionId && baseRow.session_id === "unknown") {
         baseRow.session_id = this.sessionId;
       }
-      const preserveSnapshot = this.hasCommittedSnapshot(row);
-      const resetGen = Number(baseRow.reset_gen || 0);
-      const nextRow = preserveSnapshot
-        ? {
-            ...baseRow,
-            last_admitted_generation: null,
-            restore_pending: false,
-            clear_pending: false,
-            sleep_error: null,
-            sleep_retry_count: 0,
-            reset_gen: resetGen,
-          }
-        : this.freshLifecycleRow(baseRow, resetGen);
-      this.writeLifecycleRow(nextRow);
+      this.writeLifecycleRow(this.freshLifecycleRow(baseRow, Number(baseRow.reset_gen || 0)));
       try {
         await this.clearPreUpgradeRetry();
       } catch (_) {}
@@ -693,21 +674,12 @@ export function createSandboxContainer(BaseClass) {
       try {
         await this.ctx.storage.deleteAlarm();
       } catch (_) {}
-      if (!preserveSnapshot) {
-        const keysToDelete = [];
-        if (row && row.snapshot_kind === "present" && row.snapshot_r2_key) {
-          keysToDelete.push(row.snapshot_r2_key);
-        }
-        if (row && row.meta_r2_key) {
-          keysToDelete.push(row.meta_r2_key);
-        }
-        const bucket = this.r2Bucket();
-        if (bucket && keysToDelete.length > 0) {
-          for (const key of keysToDelete) {
-            try {
-              await bucket.delete(key);
-            } catch (_) {}
-          }
+      const bucket = this.r2Bucket();
+      if (bucket && keysToDelete.length > 0) {
+        for (const key of keysToDelete) {
+          try {
+            await bucket.delete(key);
+          } catch (_) {}
         }
       }
     }
