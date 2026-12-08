@@ -29,6 +29,8 @@ const RENEW_INTERVAL_MS = 60 * 1000;
 export const READY_TIMEOUT_MS = 45_000;
 const READY_PROBE_TIMEOUT_MS = 3_000;
 const READY_POLL_MS = 150;
+const START_MAX_ATTEMPTS = 3;
+const START_RETRY_BACKOFF_MS = 500;
 const SESSION_ID_KEY = "session_id";
 const PRE_UPGRADE_RETRY_KEY = "pre_upgrade_sleep_retry";
 const LAST_EXIT_KEY = "last_exit";
@@ -337,13 +339,16 @@ export function createSandboxContainer(BaseClass) {
         generation: generation || null,
         destroyReason: null,
         settled: false,
+        exitError: null,
+        done: null,
       };
       this.activeMonitor = mon;
-      void Promise.resolve(monitorPromise).then(
+      mon.done = Promise.resolve(monitorPromise).then(
         () => this.recordContainerExit(mon, 0, null),
         (err) => {
           const code = typeof err?.exitCode === "number" ? err.exitCode : null;
           const message = err?.message || String(err);
+          mon.exitError = message;
           return this.recordContainerExit(mon, code, message);
         },
       );
@@ -639,12 +644,17 @@ export function createSandboxContainer(BaseClass) {
       container,
       timeoutMs = READY_TIMEOUT_MS,
       probeTimeoutMs = READY_PROBE_TIMEOUT_MS,
+      mon = null,
     ) {
       const startedAt = Date.now();
       const deadline = startedAt + timeoutMs;
       let probes = 0;
       let lastError = "none";
       while (true) {
+        if (mon?.settled) {
+          lastError = mon.exitError || "container exited before becoming healthy";
+          break;
+        }
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
           break;
@@ -660,10 +670,20 @@ export function createSandboxContainer(BaseClass) {
               reject(new Error("health probe timed out"));
             }, probeMs);
           });
-          const health = await Promise.race([
+          const racers = [
             this.fetchHealth(container, { signal: controller.signal }),
             timeoutPromise,
-          ]);
+          ];
+          if (mon?.done) {
+            racers.push(
+              mon.done.then(() => {
+                const msg = mon.exitError || "container exited before becoming healthy";
+                controller.abort(new Error(msg));
+                throw new Error(msg);
+              }),
+            );
+          }
+          const health = await Promise.race(racers);
           this.setMonitorGeneration(this.activeMonitor, health.generation);
           this.generation = health.generation;
           this.workspaceId = extractWorkspaceId(health);
@@ -675,11 +695,25 @@ export function createSandboxContainer(BaseClass) {
             clearTimeout(timer);
           }
         }
+        if (mon?.settled) {
+          lastError = mon.exitError || "container exited before becoming healthy";
+          break;
+        }
         const sleepMs = Math.min(READY_POLL_MS, deadline - Date.now());
         if (sleepMs <= 0) {
           break;
         }
-        await new Promise((resolve) => setTimeout(resolve, sleepMs));
+        let sleepTimer = null;
+        try {
+          const sleepPromise = new Promise((resolve) => {
+            sleepTimer = setTimeout(resolve, sleepMs);
+          });
+          await (mon?.done ? Promise.race([sleepPromise, mon.done]) : sleepPromise);
+        } finally {
+          if (sleepTimer !== null) {
+            clearTimeout(sleepTimer);
+          }
+        }
       }
       const elapsedMs = Date.now() - startedAt;
       const running = Boolean(container.running);
@@ -689,12 +723,17 @@ export function createSandboxContainer(BaseClass) {
     }
 
     async startAndWaitReady(container) {
-      for (let attempt = 1; attempt <= 2; attempt += 1) {
+      for (let attempt = 1; attempt <= START_MAX_ATTEMPTS; attempt += 1) {
         await container.start({ enableInternet: true });
         const mon = this.attachContainerMonitor(container);
         await this.renewTimeout(container);
         try {
-          const health = await this.waitUntilReady(container);
+          const health = await this.waitUntilReady(
+            container,
+            READY_TIMEOUT_MS,
+            READY_PROBE_TIMEOUT_MS,
+            mon,
+          );
           this.setMonitorGeneration(mon, health.generation);
           return health;
         } catch (err) {
@@ -714,9 +753,10 @@ export function createSandboxContainer(BaseClass) {
               `${err.message}; destroy_error=${destroyMsg}`,
             );
           }
-          if (attempt === 2) {
+          if (attempt === START_MAX_ATTEMPTS) {
             throw err;
           }
+          await new Promise((resolve) => setTimeout(resolve, START_RETRY_BACKOFF_MS * attempt));
         }
       }
       throw new LifecycleError(503, "sandbox_start_timeout", "nacho-sandboxd start attempts exhausted");
