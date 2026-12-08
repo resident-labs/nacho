@@ -2393,8 +2393,7 @@ test("container.monitor records unexpected exit and initiated sleep destroy in l
     await hNoMon.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
     await hNoMon.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
     const noMonStatus = await (await hNoMon.doInstance.fetch(makeReq("/__sandbox/status"))).json();
-    assert.equal(noMonStatus.last_exit.code, null);
-    assert.equal(noMonStatus.last_exit.initiated_by, "sleep");
+    assert.equal(noMonStatus.last_exit, null);
   } finally {
     console.error = origError;
   }
@@ -2503,4 +2502,38 @@ test("delayed old monitor settling after restart does not suppress new monitor, 
   } finally {
     console.error = origError;
   }
+});
+
+test("DO restart attached to a replaced running container does not attribute its exit to saved generation", async () => {
+  const h = createHarness();
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  assert.equal(h.container.state.generation, "boot-gen-1");
+
+  h.container.state.generation = "boot-gen-replaced";
+  h.container.state.monitorPromise = new Promise((resolve, reject) => {
+    h.container.state.resolveMonitor = resolve;
+    h.container.state.rejectMonitor = reject;
+  });
+  h.container.state.monitorPromise.catch(() => {});
+  let monitorAttached = false;
+  const origMonitor = h.container.monitor.bind(h.container);
+  h.container.monitor = () => {
+    monitorAttached = true;
+    return origMonitor();
+  };
+  const restarted = h.restart();
+  await restarted.waitReady();
+  assert.equal(monitorAttached, false);
+
+  h.container.state.simulateExit(137, "OOM");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  const status = await (await restarted.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+  assert.equal(status.last_exit, null);
+
+  const lost = await restarted.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "true" } }));
+  assert.equal(lost.status, 503);
+  const lostBody = await lost.json();
+  assert.equal(lostBody.code, "workspace_lost_unexpectedly");
+  assert.equal(lostBody.error.includes("last_exit:"), false);
 });

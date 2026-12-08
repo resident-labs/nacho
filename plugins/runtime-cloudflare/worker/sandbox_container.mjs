@@ -160,7 +160,6 @@ export function createSandboxContainer(BaseClass) {
           }
         } catch (_) {}
         if (container && container.running) {
-          this.attachContainerMonitor(container, row?.last_admitted_generation ?? null);
           const retryCount = row ? row.sleep_retry_count : Number(preUpgradeRetry?.count || 0);
           const timeoutMs = this.startupInactivityTimeoutMs(retryCount);
           await this.applyInactivityTimeout(container, timeoutMs);
@@ -404,20 +403,6 @@ export function createSandboxContainer(BaseClass) {
         }
         throw err;
       }
-      if (!mon) {
-        const entry = {
-          at_ms: Date.now(),
-          generation: this.generation,
-          code: null,
-          error: null,
-          initiated_by: reason,
-        };
-        this.lastExitMonitorId = this.monitorSeq;
-        this.lastExit = entry;
-        try {
-          await this.ctx.storage.put(LAST_EXIT_KEY, entry);
-        } catch (_) {}
-      }
     }
 
     formatLastExitSuffix(expectedGeneration) {
@@ -567,7 +552,6 @@ export function createSandboxContainer(BaseClass) {
         try {
           await this.clearPreUpgradeRetry();
         } catch (_) {}
-        this.setMonitorGeneration(this.activeMonitor, health.generation);
         this.generation = health.generation;
         this.workspaceId = extractWorkspaceId(health);
         this.hydrated = Boolean(health.hydrated);
@@ -621,7 +605,6 @@ export function createSandboxContainer(BaseClass) {
             `container restarted with a different boot generation without a committed snapshot${this.formatLastExitSuffix(row.last_admitted_generation)}`,
           );
         }
-        this.setMonitorGeneration(this.activeMonitor, health.generation);
         this.generation = health.generation;
         this.workspaceId = extractWorkspaceId(health);
         this.hydrated = Boolean(health.hydrated);
