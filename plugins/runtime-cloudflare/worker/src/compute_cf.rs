@@ -366,6 +366,9 @@ async fn handle_status(env: &Env, req: ComputeSessionReq) -> Result<Payload, Ker
         if let Some(err) = info.inactivity_timeout_error {
             obj.insert("inactivity_timeout_error".to_owned(), Value::String(err));
         }
+        if let Some(last_exit) = info.last_exit {
+            obj.insert("last_exit".to_owned(), last_exit);
+        }
     }
     Payload::json(&val)
 }
