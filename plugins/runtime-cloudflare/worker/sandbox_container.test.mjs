@@ -2862,3 +2862,73 @@ test("delayed old /hydrate completion after clear and fresh unhydrated boot does
   assert.equal(statusAfter.hydrated_generation, null);
   assert.equal(statusAfter.in_flight, 0);
 });
+
+test("startAndWaitReady retries repeating capacity errors with exponential backoff past 3 attempts and succeeds within READY_TIMEOUT_MS", async () => {
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    const h = createHarness();
+    const origStart = h.container.start.bind(h.container);
+    const capacityUntil = Date.now() + 5_000;
+    const attemptTimes = [];
+    h.container.start = async (opts) => {
+      attemptTimes.push(Date.now());
+      await origStart(opts);
+      if (Date.now() < capacityUntil) {
+        h.container.state.healthStatus = 503;
+        setTimeout(() => {
+          h.container.state.simulateExit(
+            null,
+            "There is no container instance that can be provided to this Durable Object, try again later",
+          );
+        }, 5);
+      } else {
+        h.container.state.healthStatus = 200;
+      }
+    };
+
+    const startedAt = Date.now();
+    const resp = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo ok" } }));
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(resp.status, 200);
+    assert.ok(h.container.state.startCount >= 4, `expected >=4 attempts across ~5s capacity outage, got ${h.container.state.startCount}`);
+    assert.ok(elapsedMs >= 5_000 && elapsedMs < READY_TIMEOUT_MS, `expected recovery in 5s..${READY_TIMEOUT_MS}ms, got ${elapsedMs}ms`);
+    assert.equal(h.container.running, true);
+    const gap1 = attemptTimes[1] - attemptTimes[0];
+    const gap2 = attemptTimes[2] - attemptTimes[1];
+    const gap3 = attemptTimes[3] - attemptTimes[2];
+    assert.ok(gap1 >= 900 && gap2 >= 1_800 && gap3 >= 3_600, `expected 1s/2s/4s exponential backoff, got ${gap1}/${gap2}/${gap3}ms`);
+  } finally {
+    console.error = origError;
+  }
+});
+
+test("startAndWaitReady enforces total capacity deadline on direct container.start rejections and remaining readiness budget", async () => {
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    const h = createHarness();
+    h.doInstance.readyTimeoutMs = 180;
+    h.doInstance.capacityRetryInitialMs = 40;
+    const startedAt = Date.now();
+    const attemptOffsets = [];
+    h.container.start = async () => {
+      attemptOffsets.push(Date.now() - startedAt);
+      throw new Error("There is no container instance that can be provided to this Durable Object, try again later");
+    };
+
+    const resp = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo nope" } }));
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(resp.status, 503);
+    assert.equal((await resp.json()).code, "sandbox_start_timeout");
+    assert.equal(attemptOffsets.length, 3, `expected attempts at ~0, ~40, ~120ms before 180ms deadline, got ${JSON.stringify(attemptOffsets)}`);
+    assert.ok(attemptOffsets.every((t) => t < 180), `no attempt may start at/after deadline: ${JSON.stringify(attemptOffsets)}`);
+    assert.ok(elapsedMs < 240, `expected stop before sleeping past deadline, got ${elapsedMs}ms`);
+  } finally {
+    console.error = origError;
+  }
+});
