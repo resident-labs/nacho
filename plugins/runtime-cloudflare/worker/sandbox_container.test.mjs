@@ -1391,8 +1391,8 @@ test("container readiness timeout aborts hanging health probe within remaining b
   assert.match(body.error, /running=(true|false)/);
   assert.match(body.error, /probes=\d+/);
   assert.match(body.error, /last_error=.+/);
-  assert.equal(h.container.state.startCount, 2);
-  assert.equal(h.container.state.destroyCount, 2);
+  assert.equal(h.container.state.startCount, 3);
+  assert.equal(h.container.state.destroyCount, 3);
   assert.equal(h.container.running, false);
   const row = h.sqlStorage.exec("SELECT restore_pending FROM workspace_lifecycle WHERE id = 1").toArray()[0];
   assert.equal(row.restore_pending, 0);
@@ -2536,4 +2536,50 @@ test("DO restart attached to a replaced running container does not attribute its
   const lostBody = await lost.json();
   assert.equal(lostBody.code, "workspace_lost_unexpectedly");
   assert.equal(lostBody.error.includes("last_exit:"), false);
+});
+
+test("startAndWaitReady stops waiting when monitor rejects with capacity error and retries well under READY_TIMEOUT_MS", async () => {
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    const h = createHarness();
+    const origStart = h.container.start.bind(h.container);
+    let attempt = 0;
+    h.container.start = async (opts) => {
+      attempt += 1;
+      await origStart(opts);
+      if (attempt === 1) {
+        h.container.state.healthStatus = 503;
+        setTimeout(() => {
+          h.container.state.simulateExit(
+            null,
+            "There is no container instance that can be provided to this Durable Object, try again later",
+          );
+        }, 20);
+      } else {
+        h.container.state.healthStatus = 200;
+      }
+    };
+
+    const startedAt = Date.now();
+    const resp = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "echo ok" } }));
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(resp.status, 200);
+    assert.equal(h.container.state.startCount, 2);
+    assert.equal(h.container.state.destroyCount, 1);
+    assert.equal(h.container.running, true);
+    assert.ok(elapsedMs >= 450, `expected retry backoff before attempt 2, got elapsedMs=${elapsedMs}`);
+    assert.ok(
+      elapsedMs < 5_000 && elapsedMs < READY_TIMEOUT_MS,
+      `expected retry well under READY_TIMEOUT_MS (${READY_TIMEOUT_MS}ms), got elapsedMs=${elapsedMs}`,
+    );
+
+    const status = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.match(status.last_exit.error, /no container instance that can be provided/i);
+    assert.equal(status.last_exit.generation, null);
+  } finally {
+    console.error = origError;
+  }
 });
