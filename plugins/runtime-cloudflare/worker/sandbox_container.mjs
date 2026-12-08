@@ -31,6 +31,8 @@ const READY_PROBE_TIMEOUT_MS = 3_000;
 const READY_POLL_MS = 150;
 const START_MAX_ATTEMPTS = 3;
 const START_RETRY_BACKOFF_MS = 500;
+const CAPACITY_RETRY_INITIAL_MS = 1_000;
+const CAPACITY_RETRY_MAX_MS = 16_000;
 export const MAX_EXEC_MS = 630_000;
 export const DEFAULT_HEALTH_TIMEOUT_MS = 10_000;
 const SESSION_ID_KEY = "session_id";
@@ -123,6 +125,10 @@ async function readCappedText(response, maxBytes = MAX_HYDRATE_RESPONSE_BYTES, {
     } catch (_) {}
   }
   return { text, truncated, bytesRead: total };
+}
+
+function isCapacityError(message) {
+  return typeof message === "string" && /no container instance that can be provided/i.test(message);
 }
 
 function errorJsonResponse(status, code, message) {
@@ -771,11 +777,15 @@ export function createSandboxContainer(BaseClass) {
     }
 
     async startAndWaitReady(container) {
-      for (let attempt = 1; attempt <= START_MAX_ATTEMPTS; attempt += 1) {
-        await container.start({ enableInternet: true });
-        const mon = this.attachContainerMonitor(container);
-        await this.renewTimeout(container);
+      const capacityDeadline = Date.now() + READY_TIMEOUT_MS;
+      let nonCapacityAttempts = 0;
+      let capacityAttempt = 0;
+      while (true) {
+        let mon = null;
         try {
+          await container.start({ enableInternet: true });
+          mon = this.attachContainerMonitor(container);
+          await this.renewTimeout(container);
           const health = await this.waitUntilReady(
             container,
             READY_TIMEOUT_MS,
@@ -785,7 +795,10 @@ export function createSandboxContainer(BaseClass) {
           this.setMonitorGeneration(mon, health.generation);
           return health;
         } catch (err) {
-          if (!(err instanceof LifecycleError) || err.code !== "sandbox_start_timeout") {
+          const errMsg = err?.message || String(err);
+          const capacityFailure = isCapacityError(mon?.exitError) || isCapacityError(errMsg);
+          const isStartTimeout = err instanceof LifecycleError && err.code === "sandbox_start_timeout";
+          if (!isStartTimeout && !capacityFailure) {
             throw err;
           }
           try {
@@ -798,16 +811,33 @@ export function createSandboxContainer(BaseClass) {
             throw new LifecycleError(
               503,
               "sandbox_start_timeout",
-              `${err.message}; destroy_error=${destroyMsg}`,
+              `${errMsg}; destroy_error=${destroyMsg}`,
             );
           }
-          if (attempt === START_MAX_ATTEMPTS) {
+          if (capacityFailure) {
+            const remaining = capacityDeadline - Date.now();
+            if (remaining <= 0) {
+              if (err instanceof LifecycleError) {
+                throw err;
+              }
+              throw new LifecycleError(503, "sandbox_start_timeout", errMsg);
+            }
+            const delayMs = Math.min(
+              CAPACITY_RETRY_INITIAL_MS * (2 ** capacityAttempt),
+              CAPACITY_RETRY_MAX_MS,
+              remaining,
+            );
+            capacityAttempt += 1;
+            await new Promise((resolve) => setTimeout(resolve, delayMs));
+            continue;
+          }
+          nonCapacityAttempts += 1;
+          if (nonCapacityAttempts >= START_MAX_ATTEMPTS) {
             throw err;
           }
-          await new Promise((resolve) => setTimeout(resolve, START_RETRY_BACKOFF_MS * attempt));
+          await new Promise((resolve) => setTimeout(resolve, START_RETRY_BACKOFF_MS * nonCapacityAttempts));
         }
       }
-      throw new LifecycleError(503, "sandbox_start_timeout", "nacho-sandboxd start attempts exhausted");
     }
 
     async ensureRunning({ resetOnLoss = false } = {}) {
