@@ -132,6 +132,7 @@ export function createSandboxContainer(BaseClass) {
       this.clearPromise = null;
       this.sessionId = null;
       this.schemaReady = false;
+      this.inactivityTimeoutError = null;
       const container = ctx.container;
       ctx.blockConcurrencyWhile(async () => {
         let row = null;
@@ -149,12 +150,10 @@ export function createSandboxContainer(BaseClass) {
             preUpgradeRetry = await ctx.storage.get(PRE_UPGRADE_RETRY_KEY);
           }
         } catch (_) {}
-        if (container && container.running && typeof container.setInactivityTimeout === "function") {
+        if (container && container.running) {
           const retryCount = row ? row.sleep_retry_count : Number(preUpgradeRetry?.count || 0);
           const timeoutMs = this.startupInactivityTimeoutMs(retryCount);
-          try {
-            await container.setInactivityTimeout(timeoutMs);
-          } catch (_) {}
+          await this.applyInactivityTimeout(container, timeoutMs);
         }
       });
     }
@@ -312,17 +311,37 @@ export function createSandboxContainer(BaseClass) {
       }
     }
 
+    async applyInactivityTimeout(container, timeoutMs, { strict = false } = {}) {
+      if (!container) {
+        return;
+      }
+      if (typeof container.setInactivityTimeout !== "function") {
+        const msg = "ctx.container.setInactivityTimeout is unavailable";
+        this.inactivityTimeoutError = msg;
+        console.error(`[sandbox_container] ${msg}`);
+        if (strict) {
+          throw new Error(msg);
+        }
+        return;
+      }
+      try {
+        await container.setInactivityTimeout(timeoutMs);
+        this.inactivityTimeoutError = null;
+      } catch (err) {
+        const msg = err?.message || String(err);
+        this.inactivityTimeoutError = msg;
+        console.error(`[sandbox_container] setInactivityTimeout(${timeoutMs}) failed: ${msg}`);
+        if (strict) {
+          throw err;
+        }
+      }
+    }
+
     async renewTimeout(container, alarmDelayMs = SLEEP_AFTER_MS, { strict = false } = {}) {
       const maxAlarmDelay = Math.max(1_000, MAX_INACTIVITY_TIMEOUT_MS - PLATFORM_GRACE_MS);
       const boundedAlarm = Math.min(Math.max(alarmDelayMs, 1_000), maxAlarmDelay);
       const platformTimeout = Math.min(boundedAlarm + PLATFORM_GRACE_MS, MAX_INACTIVITY_TIMEOUT_MS);
-      if (container && typeof container.setInactivityTimeout === "function") {
-        try {
-          await container.setInactivityTimeout(platformTimeout);
-        } catch (err) {
-          if (strict) throw err;
-        }
-      }
+      await this.applyInactivityTimeout(container, platformTimeout, { strict });
       try {
         await this.ctx.storage.setAlarm(Date.now() + boundedAlarm);
       } catch (err) {
@@ -629,22 +648,41 @@ export function createSandboxContainer(BaseClass) {
       };
     }
 
+    hasCommittedSnapshot(row) {
+      if (!row) {
+        return false;
+      }
+      if (row.snapshot_kind === "present") {
+        return Boolean(row.snapshot_r2_key && row.snapshot_sha256 && row.meta_r2_key && row.meta_sha256);
+      }
+      if (row.snapshot_kind === "empty") {
+        return Boolean(row.meta_r2_key && row.meta_sha256);
+      }
+      return false;
+    }
+
     async resetLostWorkspace(container, row) {
       if (container && container.running) {
         await container.destroy();
-      }
-      const keysToDelete = [];
-      if (row && row.snapshot_kind === "present" && row.snapshot_r2_key) {
-        keysToDelete.push(row.snapshot_r2_key);
-      }
-      if (row && row.meta_r2_key) {
-        keysToDelete.push(row.meta_r2_key);
       }
       const baseRow = row ? { ...row } : this.defaultRow(this.sessionId);
       if (this.sessionId && baseRow.session_id === "unknown") {
         baseRow.session_id = this.sessionId;
       }
-      this.writeLifecycleRow(this.freshLifecycleRow(baseRow, Number(baseRow.reset_gen || 0)));
+      const preserveSnapshot = this.hasCommittedSnapshot(row);
+      const resetGen = Number(baseRow.reset_gen || 0);
+      const nextRow = preserveSnapshot
+        ? {
+            ...baseRow,
+            last_admitted_generation: null,
+            restore_pending: false,
+            clear_pending: false,
+            sleep_error: null,
+            sleep_retry_count: 0,
+            reset_gen: resetGen,
+          }
+        : this.freshLifecycleRow(baseRow, resetGen);
+      this.writeLifecycleRow(nextRow);
       try {
         await this.clearPreUpgradeRetry();
       } catch (_) {}
@@ -655,12 +693,21 @@ export function createSandboxContainer(BaseClass) {
       try {
         await this.ctx.storage.deleteAlarm();
       } catch (_) {}
-      const bucket = this.r2Bucket();
-      if (bucket && keysToDelete.length > 0) {
-        for (const key of keysToDelete) {
-          try {
-            await bucket.delete(key);
-          } catch (_) {}
+      if (!preserveSnapshot) {
+        const keysToDelete = [];
+        if (row && row.snapshot_kind === "present" && row.snapshot_r2_key) {
+          keysToDelete.push(row.snapshot_r2_key);
+        }
+        if (row && row.meta_r2_key) {
+          keysToDelete.push(row.meta_r2_key);
+        }
+        const bucket = this.r2Bucket();
+        if (bucket && keysToDelete.length > 0) {
+          for (const key of keysToDelete) {
+            try {
+              await bucket.delete(key);
+            } catch (_) {}
+          }
         }
       }
     }
@@ -862,9 +909,7 @@ export function createSandboxContainer(BaseClass) {
       }
       const port = container.getTcpPort(SANDBOX_PORT);
       const keepalive = setInterval(() => {
-        if (typeof container.setInactivityTimeout === "function") {
-          void container.setInactivityTimeout(PLATFORM_GRACE_MS).catch(() => {});
-        }
+        void this.applyInactivityTimeout(container, PLATFORM_GRACE_MS);
       }, RENEW_INTERVAL_MS);
       let frozenInSandbox = false;
       let uploadedArchiveKey = null;
@@ -1084,9 +1129,9 @@ export function createSandboxContainer(BaseClass) {
         try {
           await this.ctx.storage.deleteAlarm();
         } catch (_) {}
-        if (container && typeof container.setInactivityTimeout === "function") {
+        if (container) {
           try {
-            await container.setInactivityTimeout(MAX_INACTIVITY_TIMEOUT_MS);
+            await this.applyInactivityTimeout(container, MAX_INACTIVITY_TIMEOUT_MS, { strict: true });
           } catch (err) {
             errText = `${errText}; keepalive failed: ${err?.message || err}`;
           }
@@ -1266,7 +1311,7 @@ export function createSandboxContainer(BaseClass) {
             .finally(() => {
               clearInterval(activeTicker);
               this.inFlight = Math.max(0, this.inFlight - 1);
-              void this.renewTimeout(container);
+              return this.renewTimeout(container).catch(() => {});
             });
           this.ctx.waitUntil(done);
           return new Response(readable, {
@@ -1400,7 +1445,10 @@ export function createSandboxContainer(BaseClass) {
           closed = true;
           clearInterval(activeTicker);
           this.inFlight = Math.max(0, this.inFlight - 1);
-          void this.renewTimeout(container);
+          const renew = this.renewTimeout(container).catch(() => {});
+          if (typeof this.ctx.waitUntil === "function") {
+            this.ctx.waitUntil(renew);
+          }
           const safeCode = normalizeCloseCode(code);
           const safeReason = typeof reason === "string" ? reason.slice(0, 120) : "closed";
           try {
@@ -1528,6 +1576,13 @@ export function createSandboxContainer(BaseClass) {
       if (sleepError) {
         warningTags.push(`sleep error: ${sleepError}`);
       }
+      const inactivityTimeoutSupported = typeof container.setInactivityTimeout === "function";
+      const inactivityTimeoutError = !inactivityTimeoutSupported
+        ? (this.inactivityTimeoutError || "ctx.container.setInactivityTimeout is unavailable")
+        : this.inactivityTimeoutError;
+      if (inactivityTimeoutError) {
+        warningTags.push(`inactivity timeout error: ${inactivityTimeoutError}`);
+      }
       const errTag = warningTags.length > 0 ? ` · ${warningTags.join(" · ")}` : "";
       return Response.json({
         deployment: "container",
@@ -1541,6 +1596,8 @@ export function createSandboxContainer(BaseClass) {
         snapshot_kind: snapshotKind,
         clear_pending: Boolean(row && row.clear_pending),
         sleep_error: sleepError,
+        inactivity_timeout_supported: inactivityTimeoutSupported,
+        inactivity_timeout_error: inactivityTimeoutError,
         detail: effectiveAwake
           ? liveHydrated
             ? `Container awake (${this.instanceSize()}) · hydrated${r2Tag}${errTag}`
@@ -1745,7 +1802,7 @@ export function createSandboxContainer(BaseClass) {
           const done = response.body.pipeTo(writable).finally(() => {
             clearInterval(activeTicker);
             this.inFlight = Math.max(0, this.inFlight - 1);
-            void this.renewTimeout(container);
+            return this.renewTimeout(container).catch(() => {});
           });
           this.ctx.waitUntil(done);
           return new Response(readable, {
