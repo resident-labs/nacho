@@ -2385,6 +2385,121 @@ test("container.monitor records unexpected exit and initiated sleep destroy in l
     assert.equal(sleepStatus.last_exit.code, 0);
     assert.equal(sleepStatus.last_exit.error, null);
     assert.equal(sleepStatus.last_exit.initiated_by, "sleep");
+    assert.equal(sleepStatus.last_exit.generation, "boot-gen-1");
+
+    const noMonContainer = createFakeContainer();
+    noMonContainer.monitor = undefined;
+    const hNoMon = createHarness({ container: noMonContainer });
+    await hNoMon.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+    await hNoMon.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+    const noMonStatus = await (await hNoMon.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(noMonStatus.last_exit.code, null);
+    assert.equal(noMonStatus.last_exit.initiated_by, "sleep");
+  } finally {
+    console.error = origError;
+  }
+});
+
+test("delayed old monitor settling after restart does not suppress new monitor, overwrite newer exit, or leak into unrelated loss error", async () => {
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    const h = createHarness();
+    let resolveOldMonitor = null;
+    const origDestroy = h.container.destroy.bind(h.container);
+    let deferFirstDestroy = true;
+    h.container.destroy = async () => {
+      if (deferFirstDestroy) {
+        deferFirstDestroy = false;
+        resolveOldMonitor = h.container.state.resolveMonitor;
+        h.container.state.destroyCount += 1;
+        h.container.state.running = false;
+        h.container.state.generation = null;
+        h.container.state.workspaceId = null;
+        h.container.state.hydrated = false;
+        h.container.state.monitorPromise = null;
+        h.container.state.resolveMonitor = null;
+        h.container.state.rejectMonitor = null;
+        return;
+      }
+      return await origDestroy();
+    };
+
+    await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+    const genA = h.container.state.generation;
+    assert.equal(genA, "boot-gen-1");
+    const sleepResp = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+    assert.equal(sleepResp.status, 200);
+    assert.ok(typeof resolveOldMonitor === "function");
+
+    const wakeResp = await h.doInstance.fetch(makeReq("/health", { method: "GET" }));
+    assert.equal(wakeResp.status, 200);
+    const genB = (await wakeResp.json()).generation;
+    assert.equal(genB, "boot-gen-2");
+
+    resolveOldMonitor();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const afterLateOld = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(afterLateOld.last_exit.generation, genA);
+    assert.equal(afterLateOld.last_exit.initiated_by, "sleep");
+
+    h.container.state.running = false;
+    h.container.state.generation = null;
+    const lostBeforeBMon = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "true" } }));
+    assert.equal(lostBeforeBMon.status, 503);
+    const lostBeforeBody = await lostBeforeBMon.json();
+    assert.equal(lostBeforeBody.code, "workspace_lost_unexpectedly");
+    assert.equal(lostBeforeBody.error.includes("last_exit:"), false);
+
+    h.container.state.simulateExit(137, "Container exited with unexpected exit code: 137");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const afterBExit = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(afterBExit.last_exit.generation, genB);
+    assert.equal(afterBExit.last_exit.code, 137);
+    assert.equal(afterBExit.last_exit.initiated_by, null);
+
+    const lostAfterBMon = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "true" } }));
+    assert.equal(lostAfterBMon.status, 503);
+    const lostAfterBody = await lostAfterBMon.json();
+    assert.equal(lostAfterBody.code, "workspace_lost_unexpectedly");
+    assert.ok(lostAfterBody.error.includes(`generation=${genB}`));
+    assert.ok(lostAfterBody.error.includes("code=137"));
+    assert.ok(lostAfterBody.error.includes("initiated_by=unexpected"));
+
+    // Also verify an old monitor settling *after* a newer boot's exit does not overwrite it.
+    const h2 = createHarness();
+    let resolveOld2 = null;
+    const origDestroy2 = h2.container.destroy.bind(h2.container);
+    let deferFirst2 = true;
+    h2.container.destroy = async () => {
+      if (deferFirst2) {
+        deferFirst2 = false;
+        resolveOld2 = h2.container.state.resolveMonitor;
+        h2.container.state.destroyCount += 1;
+        h2.container.state.running = false;
+        h2.container.state.generation = null;
+        h2.container.state.workspaceId = null;
+        h2.container.state.hydrated = false;
+        h2.container.state.monitorPromise = null;
+        h2.container.state.resolveMonitor = null;
+        h2.container.state.rejectMonitor = null;
+        return;
+      }
+      return await origDestroy2();
+    };
+    await h2.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+    await h2.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+    const wake2 = await h2.doInstance.fetch(makeReq("/health", { method: "GET" }));
+    const genB2 = (await wake2.json()).generation;
+    h2.container.state.simulateExit(143, "SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    resolveOld2();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const afterBoth = await (await h2.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(afterBoth.last_exit.generation, genB2);
+    assert.equal(afterBoth.last_exit.code, 143);
+    assert.equal(afterBoth.last_exit.initiated_by, null);
   } finally {
     console.error = origError;
   }

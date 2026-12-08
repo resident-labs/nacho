@@ -135,8 +135,9 @@ export function createSandboxContainer(BaseClass) {
       this.schemaReady = false;
       this.inactivityTimeoutError = null;
       this.lastExit = null;
-      this.monitorAttached = false;
-      this.pendingDestroyReason = null;
+      this.monitorSeq = 0;
+      this.lastExitMonitorId = 0;
+      this.activeMonitor = null;
       const container = ctx.container;
       ctx.blockConcurrencyWhile(async () => {
         let row = null;
@@ -159,7 +160,7 @@ export function createSandboxContainer(BaseClass) {
           }
         } catch (_) {}
         if (container && container.running) {
-          this.attachContainerMonitor(container);
+          this.attachContainerMonitor(container, row?.last_admitted_generation ?? null);
           const retryCount = row ? row.sleep_retry_count : Number(preUpgradeRetry?.count || 0);
           const timeoutMs = this.startupInactivityTimeoutMs(retryCount);
           await this.applyInactivityTimeout(container, timeoutMs);
@@ -320,68 +321,113 @@ export function createSandboxContainer(BaseClass) {
       }
     }
 
-    attachContainerMonitor(container) {
-      if (!container || typeof container.monitor !== "function" || this.monitorAttached) {
-        return;
+    attachContainerMonitor(container, generation = null) {
+      if (!container || typeof container.monitor !== "function") {
+        this.activeMonitor = null;
+        return null;
       }
       let monitorPromise;
       try {
         monitorPromise = container.monitor();
       } catch (_) {
-        return;
+        this.activeMonitor = null;
+        return null;
       }
-      this.monitorAttached = true;
+      const mon = {
+        id: ++this.monitorSeq,
+        generation: generation || null,
+        destroyReason: null,
+        settled: false,
+      };
+      this.activeMonitor = mon;
       void Promise.resolve(monitorPromise).then(
-        () => this.recordContainerExit(0, null),
+        () => this.recordContainerExit(mon, 0, null),
         (err) => {
           const code = typeof err?.exitCode === "number" ? err.exitCode : null;
           const message = err?.message || String(err);
-          return this.recordContainerExit(code, message);
+          return this.recordContainerExit(mon, code, message);
         },
       );
+      return mon;
     }
 
-    async recordContainerExit(code, error) {
-      this.monitorAttached = false;
-      const initiatedBy = this.pendingDestroyReason;
-      this.pendingDestroyReason = null;
+    setMonitorGeneration(mon, generation) {
+      if (mon && typeof generation === "string" && generation.length > 0) {
+        mon.generation = generation;
+      }
+    }
+
+    async recordContainerExit(mon, code, error) {
+      if (mon) {
+        if (mon.settled) {
+          return;
+        }
+        mon.settled = true;
+        if (this.activeMonitor === mon) {
+          this.activeMonitor = null;
+        }
+      }
+      const initiatedBy = mon ? mon.destroyReason : null;
+      const generation = mon ? mon.generation : null;
       const entry = {
         at_ms: Date.now(),
+        generation,
         code,
         error,
         initiated_by: initiatedBy,
       };
-      this.lastExit = entry;
       if (!initiatedBy) {
         console.error(`[sandbox_container] container exited unexpectedly: ${JSON.stringify(entry)}`);
       }
+      if (mon && mon.id < this.lastExitMonitorId) {
+        return;
+      }
+      if (mon) {
+        this.lastExitMonitorId = mon.id;
+      }
+      this.lastExit = entry;
       try {
         await this.ctx.storage.put(LAST_EXIT_KEY, entry);
       } catch (_) {}
     }
 
     async destroyContainer(container, reason) {
-      this.pendingDestroyReason = reason;
+      const mon = this.activeMonitor;
+      if (mon) {
+        mon.destroyReason = reason;
+      }
       try {
         await container.destroy();
       } catch (err) {
-        if (this.pendingDestroyReason === reason) {
-          this.pendingDestroyReason = null;
+        if (mon && mon.destroyReason === reason) {
+          mon.destroyReason = null;
         }
         throw err;
       }
-      if (!this.monitorAttached && this.pendingDestroyReason === reason) {
-        await this.recordContainerExit(0, null);
+      if (!mon) {
+        const entry = {
+          at_ms: Date.now(),
+          generation: this.generation,
+          code: null,
+          error: null,
+          initiated_by: reason,
+        };
+        this.lastExitMonitorId = this.monitorSeq;
+        this.lastExit = entry;
+        try {
+          await this.ctx.storage.put(LAST_EXIT_KEY, entry);
+        } catch (_) {}
       }
     }
 
-    formatLastExitSuffix() {
-      if (!this.lastExit) {
+    formatLastExitSuffix(expectedGeneration) {
+      if (!expectedGeneration || !this.lastExit || this.lastExit.generation !== expectedGeneration) {
         return "";
       }
       const { at_ms: atMs, code, error, initiated_by: initiatedBy } = this.lastExit;
       const parts = [
         `at_ms=${atMs}`,
+        `generation=${expectedGeneration}`,
         `initiated_by=${initiatedBy || "unexpected"}`,
       ];
       if (code !== null && code !== undefined) {
@@ -492,7 +538,7 @@ export function createSandboxContainer(BaseClass) {
             throw new LifecycleError(
               503,
               "workspace_lost_unexpectedly",
-              `pre-upgrade container stopped before clean sleep or adoption${this.formatLastExitSuffix()}`,
+              "pre-upgrade container stopped before clean sleep or adoption",
             );
           }
           return { kind: "fresh", row: null, health: null };
@@ -521,6 +567,7 @@ export function createSandboxContainer(BaseClass) {
         try {
           await this.clearPreUpgradeRetry();
         } catch (_) {}
+        this.setMonitorGeneration(this.activeMonitor, health.generation);
         this.generation = health.generation;
         this.workspaceId = extractWorkspaceId(health);
         this.hydrated = Boolean(health.hydrated);
@@ -546,7 +593,7 @@ export function createSandboxContainer(BaseClass) {
           throw new LifecycleError(
             503,
             "workspace_lost_unexpectedly",
-            `container stopped without a committed workspace snapshot${this.formatLastExitSuffix()}`,
+            `container stopped without a committed workspace snapshot${this.formatLastExitSuffix(row.last_admitted_generation)}`,
           );
         }
         let health;
@@ -571,9 +618,10 @@ export function createSandboxContainer(BaseClass) {
           throw new LifecycleError(
             503,
             "workspace_lost_unexpectedly",
-            `container restarted with a different boot generation without a committed snapshot${this.formatLastExitSuffix()}`,
+            `container restarted with a different boot generation without a committed snapshot${this.formatLastExitSuffix(row.last_admitted_generation)}`,
           );
         }
+        this.setMonitorGeneration(this.activeMonitor, health.generation);
         this.generation = health.generation;
         this.workspaceId = extractWorkspaceId(health);
         this.hydrated = Boolean(health.hydrated);
@@ -633,6 +681,7 @@ export function createSandboxContainer(BaseClass) {
             this.fetchHealth(container, { signal: controller.signal }),
             timeoutPromise,
           ]);
+          this.setMonitorGeneration(this.activeMonitor, health.generation);
           this.generation = health.generation;
           this.workspaceId = extractWorkspaceId(health);
           return health;
@@ -659,10 +708,12 @@ export function createSandboxContainer(BaseClass) {
     async startAndWaitReady(container) {
       for (let attempt = 1; attempt <= 2; attempt += 1) {
         await container.start({ enableInternet: true });
-        this.attachContainerMonitor(container);
+        const mon = this.attachContainerMonitor(container);
         await this.renewTimeout(container);
         try {
-          return await this.waitUntilReady(container);
+          const health = await this.waitUntilReady(container);
+          this.setMonitorGeneration(mon, health.generation);
+          return health;
         } catch (err) {
           if (!(err instanceof LifecycleError) || err.code !== "sandbox_start_timeout") {
             throw err;
