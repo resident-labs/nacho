@@ -31,6 +31,7 @@ const READY_PROBE_TIMEOUT_MS = 3_000;
 const READY_POLL_MS = 150;
 const SESSION_ID_KEY = "session_id";
 const PRE_UPGRADE_RETRY_KEY = "pre_upgrade_sleep_retry";
+const LAST_EXIT_KEY = "last_exit";
 const WS_FORWARD_HEADERS = [
   "upgrade",
   "connection",
@@ -132,11 +133,20 @@ export function createSandboxContainer(BaseClass) {
       this.clearPromise = null;
       this.sessionId = null;
       this.schemaReady = false;
+      this.inactivityTimeoutError = null;
+      this.lastExit = null;
+      this.monitorSeq = 0;
+      this.lastExitMonitorId = 0;
+      this.activeMonitor = null;
       const container = ctx.container;
       ctx.blockConcurrencyWhile(async () => {
         let row = null;
         let preUpgradeRetry = null;
         try {
+          const savedExit = await ctx.storage.get(LAST_EXIT_KEY);
+          if (savedExit && typeof savedExit === "object") {
+            this.lastExit = savedExit;
+          }
           this.ensureSchema();
           row = this.readLifecycleRow();
           if (row && typeof row.session_id === "string" && row.session_id.length > 0) {
@@ -149,12 +159,10 @@ export function createSandboxContainer(BaseClass) {
             preUpgradeRetry = await ctx.storage.get(PRE_UPGRADE_RETRY_KEY);
           }
         } catch (_) {}
-        if (container && container.running && typeof container.setInactivityTimeout === "function") {
+        if (container && container.running) {
           const retryCount = row ? row.sleep_retry_count : Number(preUpgradeRetry?.count || 0);
           const timeoutMs = this.startupInactivityTimeoutMs(retryCount);
-          try {
-            await container.setInactivityTimeout(timeoutMs);
-          } catch (_) {}
+          await this.applyInactivityTimeout(container, timeoutMs);
         }
       });
     }
@@ -312,17 +320,141 @@ export function createSandboxContainer(BaseClass) {
       }
     }
 
+    attachContainerMonitor(container, generation = null) {
+      if (!container || typeof container.monitor !== "function") {
+        this.activeMonitor = null;
+        return null;
+      }
+      let monitorPromise;
+      try {
+        monitorPromise = container.monitor();
+      } catch (_) {
+        this.activeMonitor = null;
+        return null;
+      }
+      const mon = {
+        id: ++this.monitorSeq,
+        generation: generation || null,
+        destroyReason: null,
+        settled: false,
+      };
+      this.activeMonitor = mon;
+      void Promise.resolve(monitorPromise).then(
+        () => this.recordContainerExit(mon, 0, null),
+        (err) => {
+          const code = typeof err?.exitCode === "number" ? err.exitCode : null;
+          const message = err?.message || String(err);
+          return this.recordContainerExit(mon, code, message);
+        },
+      );
+      return mon;
+    }
+
+    setMonitorGeneration(mon, generation) {
+      if (mon && typeof generation === "string" && generation.length > 0) {
+        mon.generation = generation;
+      }
+    }
+
+    async recordContainerExit(mon, code, error) {
+      if (mon) {
+        if (mon.settled) {
+          return;
+        }
+        mon.settled = true;
+        if (this.activeMonitor === mon) {
+          this.activeMonitor = null;
+        }
+      }
+      const initiatedBy = mon ? mon.destroyReason : null;
+      const generation = mon ? mon.generation : null;
+      const entry = {
+        at_ms: Date.now(),
+        generation,
+        code,
+        error,
+        initiated_by: initiatedBy,
+      };
+      if (!initiatedBy) {
+        console.error(`[sandbox_container] container exited unexpectedly: ${JSON.stringify(entry)}`);
+      }
+      if (mon && mon.id < this.lastExitMonitorId) {
+        return;
+      }
+      if (mon) {
+        this.lastExitMonitorId = mon.id;
+      }
+      this.lastExit = entry;
+      try {
+        await this.ctx.storage.put(LAST_EXIT_KEY, entry);
+      } catch (_) {}
+    }
+
+    async destroyContainer(container, reason) {
+      const mon = this.activeMonitor;
+      if (mon) {
+        mon.destroyReason = reason;
+      }
+      try {
+        await container.destroy();
+      } catch (err) {
+        if (mon && mon.destroyReason === reason) {
+          mon.destroyReason = null;
+        }
+        throw err;
+      }
+    }
+
+    formatLastExitSuffix(expectedGeneration) {
+      if (!expectedGeneration || !this.lastExit || this.lastExit.generation !== expectedGeneration) {
+        return "";
+      }
+      const { at_ms: atMs, code, error, initiated_by: initiatedBy } = this.lastExit;
+      const parts = [
+        `at_ms=${atMs}`,
+        `generation=${expectedGeneration}`,
+        `initiated_by=${initiatedBy || "unexpected"}`,
+      ];
+      if (code !== null && code !== undefined) {
+        parts.push(`code=${code}`);
+      }
+      if (error) {
+        parts.push(`error=${error}`);
+      }
+      return ` (last_exit: ${parts.join(", ")})`;
+    }
+
+    async applyInactivityTimeout(container, timeoutMs, { strict = false } = {}) {
+      if (!container) {
+        return;
+      }
+      if (typeof container.setInactivityTimeout !== "function") {
+        const msg = "ctx.container.setInactivityTimeout is unavailable";
+        this.inactivityTimeoutError = msg;
+        console.error(`[sandbox_container] ${msg}`);
+        if (strict) {
+          throw new Error(msg);
+        }
+        return;
+      }
+      try {
+        await container.setInactivityTimeout(timeoutMs);
+        this.inactivityTimeoutError = null;
+      } catch (err) {
+        const msg = err?.message || String(err);
+        this.inactivityTimeoutError = msg;
+        console.error(`[sandbox_container] setInactivityTimeout(${timeoutMs}) failed: ${msg}`);
+        if (strict) {
+          throw err;
+        }
+      }
+    }
+
     async renewTimeout(container, alarmDelayMs = SLEEP_AFTER_MS, { strict = false } = {}) {
       const maxAlarmDelay = Math.max(1_000, MAX_INACTIVITY_TIMEOUT_MS - PLATFORM_GRACE_MS);
       const boundedAlarm = Math.min(Math.max(alarmDelayMs, 1_000), maxAlarmDelay);
       const platformTimeout = Math.min(boundedAlarm + PLATFORM_GRACE_MS, MAX_INACTIVITY_TIMEOUT_MS);
-      if (container && typeof container.setInactivityTimeout === "function") {
-        try {
-          await container.setInactivityTimeout(platformTimeout);
-        } catch (err) {
-          if (strict) throw err;
-        }
-      }
+      await this.applyInactivityTimeout(container, platformTimeout, { strict });
       try {
         await this.ctx.storage.setAlarm(Date.now() + boundedAlarm);
       } catch (err) {
@@ -445,7 +577,7 @@ export function createSandboxContainer(BaseClass) {
           throw new LifecycleError(
             503,
             "workspace_lost_unexpectedly",
-            "container stopped without a committed workspace snapshot",
+            `container stopped without a committed workspace snapshot${this.formatLastExitSuffix(row.last_admitted_generation)}`,
           );
         }
         let health;
@@ -470,7 +602,7 @@ export function createSandboxContainer(BaseClass) {
           throw new LifecycleError(
             503,
             "workspace_lost_unexpectedly",
-            "container restarted with a different boot generation without a committed snapshot",
+            `container restarted with a different boot generation without a committed snapshot${this.formatLastExitSuffix(row.last_admitted_generation)}`,
           );
         }
         this.generation = health.generation;
@@ -485,7 +617,7 @@ export function createSandboxContainer(BaseClass) {
     async retirePartialContainer(container, row) {
       if (container.running) {
         try {
-          await container.destroy();
+          await this.destroyContainer(container, "retire_partial");
         } catch (err) {
           throw new LifecycleError(
             502,
@@ -532,6 +664,7 @@ export function createSandboxContainer(BaseClass) {
             this.fetchHealth(container, { signal: controller.signal }),
             timeoutPromise,
           ]);
+          this.setMonitorGeneration(this.activeMonitor, health.generation);
           this.generation = health.generation;
           this.workspaceId = extractWorkspaceId(health);
           return health;
@@ -558,15 +691,18 @@ export function createSandboxContainer(BaseClass) {
     async startAndWaitReady(container) {
       for (let attempt = 1; attempt <= 2; attempt += 1) {
         await container.start({ enableInternet: true });
+        const mon = this.attachContainerMonitor(container);
         await this.renewTimeout(container);
         try {
-          return await this.waitUntilReady(container);
+          const health = await this.waitUntilReady(container);
+          this.setMonitorGeneration(mon, health.generation);
+          return health;
         } catch (err) {
           if (!(err instanceof LifecycleError) || err.code !== "sandbox_start_timeout") {
             throw err;
           }
           try {
-            await container.destroy();
+            await this.destroyContainer(container, "start_timeout");
           } catch (destroyErr) {
             const destroyMsg = destroyErr?.message || String(destroyErr);
             console.error(
@@ -631,7 +767,7 @@ export function createSandboxContainer(BaseClass) {
 
     async resetLostWorkspace(container, row) {
       if (container && container.running) {
-        await container.destroy();
+        await this.destroyContainer(container, "reset_lost");
       }
       const keysToDelete = [];
       if (row && row.snapshot_kind === "present" && row.snapshot_r2_key) {
@@ -702,7 +838,7 @@ export function createSandboxContainer(BaseClass) {
       } else {
         if (container.running) {
           try {
-            await container.destroy();
+            await this.destroyContainer(container, "unadmitted");
           } catch (err) {
             throw new LifecycleError(
               502,
@@ -758,7 +894,7 @@ export function createSandboxContainer(BaseClass) {
           !container.running;
         if (container.running) {
           try {
-            await container.destroy();
+            await this.destroyContainer(container, "restore_failed");
             destroyed = true;
           } catch (_) {
             destroyed = false;
@@ -862,9 +998,7 @@ export function createSandboxContainer(BaseClass) {
       }
       const port = container.getTcpPort(SANDBOX_PORT);
       const keepalive = setInterval(() => {
-        if (typeof container.setInactivityTimeout === "function") {
-          void container.setInactivityTimeout(PLATFORM_GRACE_MS).catch(() => {});
-        }
+        void this.applyInactivityTimeout(container, PLATFORM_GRACE_MS);
       }, RENEW_INTERVAL_MS);
       let frozenInSandbox = false;
       let uploadedArchiveKey = null;
@@ -1042,7 +1176,7 @@ export function createSandboxContainer(BaseClass) {
           try { await bucket.delete(prevMetaKey); } catch (_) {}
         }
         try {
-          await container.destroy();
+          await this.destroyContainer(container, "sleep");
         } catch (err) {
           return errorJsonResponse(
             502,
@@ -1084,9 +1218,9 @@ export function createSandboxContainer(BaseClass) {
         try {
           await this.ctx.storage.deleteAlarm();
         } catch (_) {}
-        if (container && typeof container.setInactivityTimeout === "function") {
+        if (container) {
           try {
-            await container.setInactivityTimeout(MAX_INACTIVITY_TIMEOUT_MS);
+            await this.applyInactivityTimeout(container, MAX_INACTIVITY_TIMEOUT_MS, { strict: true });
           } catch (err) {
             errText = `${errText}; keepalive failed: ${err?.message || err}`;
           }
@@ -1168,7 +1302,7 @@ export function createSandboxContainer(BaseClass) {
           );
         }
         try {
-          await container.destroy();
+          await this.destroyContainer(container, "clear");
         } catch (err) {
           return errorJsonResponse(502, "clear_failed", `container destroy failed: ${err?.message || err}`);
         }
@@ -1266,7 +1400,7 @@ export function createSandboxContainer(BaseClass) {
             .finally(() => {
               clearInterval(activeTicker);
               this.inFlight = Math.max(0, this.inFlight - 1);
-              void this.renewTimeout(container);
+              return this.renewTimeout(container).catch(() => {});
             });
           this.ctx.waitUntil(done);
           return new Response(readable, {
@@ -1400,7 +1534,10 @@ export function createSandboxContainer(BaseClass) {
           closed = true;
           clearInterval(activeTicker);
           this.inFlight = Math.max(0, this.inFlight - 1);
-          void this.renewTimeout(container);
+          const renew = this.renewTimeout(container).catch(() => {});
+          if (typeof this.ctx.waitUntil === "function") {
+            this.ctx.waitUntil(renew);
+          }
           const safeCode = normalizeCloseCode(code);
           const safeReason = typeof reason === "string" ? reason.slice(0, 120) : "closed";
           try {
@@ -1528,6 +1665,13 @@ export function createSandboxContainer(BaseClass) {
       if (sleepError) {
         warningTags.push(`sleep error: ${sleepError}`);
       }
+      const inactivityTimeoutSupported = typeof container.setInactivityTimeout === "function";
+      const inactivityTimeoutError = !inactivityTimeoutSupported
+        ? (this.inactivityTimeoutError || "ctx.container.setInactivityTimeout is unavailable")
+        : this.inactivityTimeoutError;
+      if (inactivityTimeoutError) {
+        warningTags.push(`inactivity timeout error: ${inactivityTimeoutError}`);
+      }
       const errTag = warningTags.length > 0 ? ` · ${warningTags.join(" · ")}` : "";
       return Response.json({
         deployment: "container",
@@ -1541,6 +1685,9 @@ export function createSandboxContainer(BaseClass) {
         snapshot_kind: snapshotKind,
         clear_pending: Boolean(row && row.clear_pending),
         sleep_error: sleepError,
+        inactivity_timeout_supported: inactivityTimeoutSupported,
+        inactivity_timeout_error: inactivityTimeoutError,
+        last_exit: this.lastExit,
         detail: effectiveAwake
           ? liveHydrated
             ? `Container awake (${this.instanceSize()}) · hydrated${r2Tag}${errTag}`
@@ -1745,7 +1892,7 @@ export function createSandboxContainer(BaseClass) {
           const done = response.body.pipeTo(writable).finally(() => {
             clearInterval(activeTicker);
             this.inFlight = Math.max(0, this.inFlight - 1);
-            void this.renewTimeout(container);
+            return this.renewTimeout(container).catch(() => {});
           });
           this.ctx.waitUntil(done);
           return new Response(readable, {

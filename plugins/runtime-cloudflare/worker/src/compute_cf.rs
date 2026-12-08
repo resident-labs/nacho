@@ -340,32 +340,34 @@ async fn handle_import_workspace(
 }
 
 async fn handle_status(env: &Env, req: ComputeSessionReq) -> Result<Payload, KernelError> {
-    let (status, deployment, generation, workspace_id) =
-        match container_cf::status_info(env, &req.session_id).await {
-            Ok(info) => (
-                info.status,
-                info.deployment,
-                info.generation,
-                info.workspace_id,
-            ),
-            Err(_) => (
-                container_cf::status(env, &req.session_id).await,
-                None,
-                None,
-                None,
-            ),
-        };
+    let info = container_cf::status_info(env, &req.session_id).await.ok();
+    let status = match &info {
+        Some(info) => info.status.clone(),
+        None => container_cf::status(env, &req.session_id).await,
+    };
     let mut val = serde_json::to_value(&status)
         .map_err(|e| KernelError::Serialization(e.to_string()))?;
-    if let Some(obj) = val.as_object_mut() {
-        if let Some(dep) = deployment {
+    if let (Some(obj), Some(info)) = (val.as_object_mut(), info) {
+        if let Some(dep) = info.deployment {
             obj.insert("deployment".to_owned(), Value::String(dep.to_owned()));
         }
-        if let Some(gen_id) = generation {
+        if let Some(gen_id) = info.generation {
             obj.insert("generation".to_owned(), Value::String(gen_id));
         }
-        if let Some(ws_id) = workspace_id {
+        if let Some(ws_id) = info.workspace_id {
             obj.insert("workspace_id".to_owned(), Value::String(ws_id));
+        }
+        if let Some(supported) = info.inactivity_timeout_supported {
+            obj.insert(
+                "inactivity_timeout_supported".to_owned(),
+                Value::Bool(supported),
+            );
+        }
+        if let Some(err) = info.inactivity_timeout_error {
+            obj.insert("inactivity_timeout_error".to_owned(), Value::String(err));
+        }
+        if let Some(last_exit) = info.last_exit {
+            obj.insert("last_exit".to_owned(), last_exit);
         }
     }
     Payload::json(&val)

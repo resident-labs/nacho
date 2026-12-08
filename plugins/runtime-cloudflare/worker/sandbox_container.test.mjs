@@ -147,6 +147,29 @@ function createFakeContainer() {
     onExport: null,
     onExec: null,
     lastTimeoutMs: null,
+    monitorPromise: null,
+    resolveMonitor: null,
+    rejectMonitor: null,
+    simulateExit(code = 0, errorMessage = null) {
+      state.running = false;
+      state.generation = null;
+      state.workspaceId = null;
+      state.hydrated = false;
+      const resolve = state.resolveMonitor;
+      const reject = state.rejectMonitor;
+      state.monitorPromise = null;
+      state.resolveMonitor = null;
+      state.rejectMonitor = null;
+      if (code === 0 && !errorMessage) {
+        resolve?.();
+      } else {
+        const err = new Error(errorMessage || `Container exited with unexpected exit code: ${code}`);
+        if (typeof code === "number") {
+          err.exitCode = code;
+        }
+        reject?.(err);
+      }
+    },
   };
 
   const container = {
@@ -161,16 +184,23 @@ function createFakeContainer() {
       state.generation = `boot-gen-${bootSeq}`;
       state.workspaceId = null;
       state.hydrated = false;
+      state.monitorPromise = new Promise((resolve, reject) => {
+        state.resolveMonitor = resolve;
+        state.rejectMonitor = reject;
+      });
+    },
+    monitor() {
+      if (!state.running || !state.monitorPromise) {
+        throw new Error("monitor() cannot be called on a container that is not running.");
+      }
+      return state.monitorPromise;
     },
     async destroy() {
       if (state.failDestroy) {
         throw new Error("destroy_failed");
       }
       state.destroyCount += 1;
-      state.running = false;
-      state.generation = null;
-      state.workspaceId = null;
-      state.hydrated = false;
+      state.simulateExit(0, null);
     },
     async setInactivityTimeout(ms) {
       state.lastTimeoutMs = ms;
@@ -2188,4 +2218,322 @@ test("background /exec/stream probe fails on loss without resetting; foreground 
   assert.equal(freshData.workspace_id, rehydrateData.workspace_id);
   assert.equal(freshData.hydrated, true);
   assert.equal(h.container.state.startCount, startsBeforeLoss + 1);
+});
+
+test("handleExecWs closeBoth registers renewTimeout with ctx.waitUntil", async () => {
+  const h = createHarness();
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  const gen = h.container.state.generation;
+
+  const origWebSocketPair = globalThis.WebSocketPair;
+  const origResponse = globalThis.Response;
+  let containerWs = null;
+  globalThis.WebSocketPair = class {
+    constructor() {
+      this[0] = createMockWebSocket();
+      this[1] = createMockWebSocket();
+    }
+  };
+  globalThis.Response = class extends origResponse {
+    constructor(body, init) {
+      if (init && init.status === 101) {
+        super(null, { status: 200, headers: init.headers });
+        this.statusCode101 = 101;
+        this.webSocket = init.webSocket;
+      } else {
+        super(body, init);
+      }
+    }
+  };
+  try {
+    h.container.state.onExecWs = (_req, st) => {
+      containerWs = createMockWebSocket();
+      return {
+        status: 101,
+        webSocket: containerWs,
+        headers: new Headers({ "x-nacho-sandbox-generation": st.generation }),
+      };
+    };
+    const wsResp = await h.doInstance.fetch(new Request("https://sandbox.internal/exec/ws", {
+      method: "GET",
+      headers: {
+        upgrade: "websocket",
+        "x-nacho-session-id": "sess-1",
+        "x-nacho-expected-generation": gen,
+      },
+    }));
+    assert.equal(wsResp.statusCode101, 101);
+
+    let releaseTimeout;
+    const origSetTimeout = h.container.setInactivityTimeout.bind(h.container);
+    let renewCalls = 0;
+    h.container.setInactivityTimeout = async (ms) => {
+      renewCalls += 1;
+      await new Promise((resolve) => {
+        releaseTimeout = resolve;
+      });
+      return await origSetTimeout(ms);
+    };
+
+    containerWs.emitClose(1000, "done");
+    assert.equal(renewCalls, 1);
+
+    let flushed = false;
+    const flushPromise = h.flushPending().then(() => {
+      flushed = true;
+    });
+    await Promise.resolve();
+    assert.equal(flushed, false);
+
+    releaseTimeout();
+    await flushPromise;
+    assert.equal(flushed, true);
+    assert.equal(h.container.state.lastTimeoutMs, SLEEP_AFTER_MS + PLATFORM_GRACE_MS);
+  } finally {
+    globalThis.WebSocketPair = origWebSocketPair;
+    globalThis.Response = origResponse;
+  }
+});
+
+test("setInactivityTimeout absence and errors are logged and surfaced in /__sandbox/status", async () => {
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    const missingContainer = createFakeContainer();
+    missingContainer.setInactivityTimeout = undefined;
+    const hMissing = createHarness({ container: missingContainer });
+    await hMissing.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+    const missingStatus = await (await hMissing.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(missingStatus.inactivity_timeout_supported, false);
+    assert.equal(missingStatus.inactivity_timeout_error, "ctx.container.setInactivityTimeout is unavailable");
+    assert.ok(missingStatus.detail.includes("inactivity timeout error: ctx.container.setInactivityTimeout is unavailable"));
+    assert.ok(logged.some((line) => line.includes("ctx.container.setInactivityTimeout is unavailable")));
+
+    const hErr = createHarness();
+    let shouldFail = true;
+    const origSet = hErr.container.setInactivityTimeout.bind(hErr.container);
+    hErr.container.setInactivityTimeout = async (ms) => {
+      if (shouldFail) {
+        throw new Error("timeout_rpc_failed");
+      }
+      return await origSet(ms);
+    };
+    await hErr.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+    const errStatus = await (await hErr.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(errStatus.inactivity_timeout_supported, true);
+    assert.equal(errStatus.inactivity_timeout_error, "timeout_rpc_failed");
+    assert.ok(errStatus.detail.includes("inactivity timeout error: timeout_rpc_failed"));
+    assert.ok(logged.some((line) => line.includes("timeout_rpc_failed")));
+
+    shouldFail = false;
+    await hErr.doInstance.fetch(makeReq("/health", { method: "GET" }));
+    const okStatus = await (await hErr.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(okStatus.inactivity_timeout_supported, true);
+    assert.equal(okStatus.inactivity_timeout_error, null);
+    assert.equal(okStatus.detail.includes("inactivity timeout error:"), false);
+  } finally {
+    console.error = origError;
+  }
+});
+
+test("container.monitor records unexpected exit and initiated sleep destroy in last_exit and workspace_lost_unexpectedly", async () => {
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    const h = createHarness();
+    await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+    const beforeStatus = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(beforeStatus.last_exit, null);
+
+    h.container.state.simulateExit(137, "Container exited with unexpected exit code: 137");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const afterExitStatus = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(afterExitStatus.last_exit.code, 137);
+    assert.equal(afterExitStatus.last_exit.initiated_by, null);
+    assert.ok(afterExitStatus.last_exit.error.includes("137"));
+    assert.ok(typeof afterExitStatus.last_exit.at_ms === "number");
+    assert.ok(logged.some((line) => line.includes("container exited unexpectedly")));
+
+    const lostResp = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "true" } }));
+    assert.equal(lostResp.status, 503);
+    const lostBody = await lostResp.json();
+    assert.equal(lostBody.code, "workspace_lost_unexpectedly");
+    assert.ok(lostBody.error.includes("last_exit:"));
+    assert.ok(lostBody.error.includes("code=137"));
+    assert.ok(lostBody.error.includes("initiated_by=unexpected"));
+
+    const restarted = createHarness({
+      sql: h.sqlStorage,
+      kv: h.kvMap,
+      r2: h.bucket,
+      container: h.container,
+    });
+    await restarted.waitReady();
+    const restartedStatus = await (await restarted.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(restartedStatus.last_exit.code, 137);
+    assert.equal(restartedStatus.last_exit.initiated_by, null);
+
+    const hSleep = createHarness();
+    await hSleep.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+    const sleepResp = await hSleep.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+    assert.equal(sleepResp.status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const sleepStatus = await (await hSleep.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(sleepStatus.last_exit.code, 0);
+    assert.equal(sleepStatus.last_exit.error, null);
+    assert.equal(sleepStatus.last_exit.initiated_by, "sleep");
+    assert.equal(sleepStatus.last_exit.generation, "boot-gen-1");
+
+    const noMonContainer = createFakeContainer();
+    noMonContainer.monitor = undefined;
+    const hNoMon = createHarness({ container: noMonContainer });
+    await hNoMon.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+    await hNoMon.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+    const noMonStatus = await (await hNoMon.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(noMonStatus.last_exit, null);
+  } finally {
+    console.error = origError;
+  }
+});
+
+test("delayed old monitor settling after restart does not suppress new monitor, overwrite newer exit, or leak into unrelated loss error", async () => {
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => logged.push(args.join(" "));
+  try {
+    const h = createHarness();
+    let resolveOldMonitor = null;
+    const origDestroy = h.container.destroy.bind(h.container);
+    let deferFirstDestroy = true;
+    h.container.destroy = async () => {
+      if (deferFirstDestroy) {
+        deferFirstDestroy = false;
+        resolveOldMonitor = h.container.state.resolveMonitor;
+        h.container.state.destroyCount += 1;
+        h.container.state.running = false;
+        h.container.state.generation = null;
+        h.container.state.workspaceId = null;
+        h.container.state.hydrated = false;
+        h.container.state.monitorPromise = null;
+        h.container.state.resolveMonitor = null;
+        h.container.state.rejectMonitor = null;
+        return;
+      }
+      return await origDestroy();
+    };
+
+    await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+    const genA = h.container.state.generation;
+    assert.equal(genA, "boot-gen-1");
+    const sleepResp = await h.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+    assert.equal(sleepResp.status, 200);
+    assert.ok(typeof resolveOldMonitor === "function");
+
+    const wakeResp = await h.doInstance.fetch(makeReq("/health", { method: "GET" }));
+    assert.equal(wakeResp.status, 200);
+    const genB = (await wakeResp.json()).generation;
+    assert.equal(genB, "boot-gen-2");
+
+    resolveOldMonitor();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const afterLateOld = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(afterLateOld.last_exit.generation, genA);
+    assert.equal(afterLateOld.last_exit.initiated_by, "sleep");
+
+    h.container.state.running = false;
+    h.container.state.generation = null;
+    const lostBeforeBMon = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "true" } }));
+    assert.equal(lostBeforeBMon.status, 503);
+    const lostBeforeBody = await lostBeforeBMon.json();
+    assert.equal(lostBeforeBody.code, "workspace_lost_unexpectedly");
+    assert.equal(lostBeforeBody.error.includes("last_exit:"), false);
+
+    h.container.state.simulateExit(137, "Container exited with unexpected exit code: 137");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const afterBExit = await (await h.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(afterBExit.last_exit.generation, genB);
+    assert.equal(afterBExit.last_exit.code, 137);
+    assert.equal(afterBExit.last_exit.initiated_by, null);
+
+    const lostAfterBMon = await h.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "true" } }));
+    assert.equal(lostAfterBMon.status, 503);
+    const lostAfterBody = await lostAfterBMon.json();
+    assert.equal(lostAfterBody.code, "workspace_lost_unexpectedly");
+    assert.ok(lostAfterBody.error.includes(`generation=${genB}`));
+    assert.ok(lostAfterBody.error.includes("code=137"));
+    assert.ok(lostAfterBody.error.includes("initiated_by=unexpected"));
+
+    // Also verify an old monitor settling *after* a newer boot's exit does not overwrite it.
+    const h2 = createHarness();
+    let resolveOld2 = null;
+    const origDestroy2 = h2.container.destroy.bind(h2.container);
+    let deferFirst2 = true;
+    h2.container.destroy = async () => {
+      if (deferFirst2) {
+        deferFirst2 = false;
+        resolveOld2 = h2.container.state.resolveMonitor;
+        h2.container.state.destroyCount += 1;
+        h2.container.state.running = false;
+        h2.container.state.generation = null;
+        h2.container.state.workspaceId = null;
+        h2.container.state.hydrated = false;
+        h2.container.state.monitorPromise = null;
+        h2.container.state.resolveMonitor = null;
+        h2.container.state.rejectMonitor = null;
+        return;
+      }
+      return await origDestroy2();
+    };
+    await h2.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+    await h2.doInstance.fetch(makeReq("/__sandbox/sleep", { method: "POST", body: {} }));
+    const wake2 = await h2.doInstance.fetch(makeReq("/health", { method: "GET" }));
+    const genB2 = (await wake2.json()).generation;
+    h2.container.state.simulateExit(143, "SIGTERM");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    resolveOld2();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const afterBoth = await (await h2.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+    assert.equal(afterBoth.last_exit.generation, genB2);
+    assert.equal(afterBoth.last_exit.code, 143);
+    assert.equal(afterBoth.last_exit.initiated_by, null);
+  } finally {
+    console.error = origError;
+  }
+});
+
+test("DO restart attached to a replaced running container does not attribute its exit to saved generation", async () => {
+  const h = createHarness();
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  assert.equal(h.container.state.generation, "boot-gen-1");
+
+  h.container.state.generation = "boot-gen-replaced";
+  h.container.state.monitorPromise = new Promise((resolve, reject) => {
+    h.container.state.resolveMonitor = resolve;
+    h.container.state.rejectMonitor = reject;
+  });
+  h.container.state.monitorPromise.catch(() => {});
+  let monitorAttached = false;
+  const origMonitor = h.container.monitor.bind(h.container);
+  h.container.monitor = () => {
+    monitorAttached = true;
+    return origMonitor();
+  };
+  const restarted = h.restart();
+  await restarted.waitReady();
+  assert.equal(monitorAttached, false);
+
+  h.container.state.simulateExit(137, "OOM");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  const status = await (await restarted.doInstance.fetch(makeReq("/__sandbox/status"))).json();
+  assert.equal(status.last_exit, null);
+
+  const lost = await restarted.doInstance.fetch(makeReq("/exec", { method: "POST", body: { command: "true" } }));
+  assert.equal(lost.status, 503);
+  const lostBody = await lost.json();
+  assert.equal(lostBody.code, "workspace_lost_unexpectedly");
+  assert.equal(lostBody.error.includes("last_exit:"), false);
 });
