@@ -39,7 +39,7 @@ fn sample_probe_req() -> ProbeRepoReq {
     }
 }
 
-fn test_config(addr: std::net::SocketAddr) -> CloudflareConfig {
+pub(super) fn test_config(addr: std::net::SocketAddr) -> CloudflareConfig {
     CloudflareConfig {
         account: "acct".to_owned(),
         worker_url: format!("http://{addr}"),
@@ -63,7 +63,7 @@ fn request_complete(buf: &[u8]) -> bool {
     buf.len() >= end + 4 + content_len
 }
 
-async fn spawn_http_server(
+pub(super) async fn spawn_http_server(
     responses: Vec<(u16, String)>,
 ) -> (
     std::net::SocketAddr,

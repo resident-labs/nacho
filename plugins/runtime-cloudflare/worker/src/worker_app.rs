@@ -913,11 +913,13 @@ impl NachoSessionDo {
         payload_response(out)
     }
 
-    async fn admit_direct_compute(&self, session_id: &str) -> Result<(), KernelError> {
+    async fn admit_direct_compute(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::compute_ops::WorkspaceOwner, KernelError> {
         crate::compute_ops::validate_session_segment(session_id)?;
         let kernel = self.compute_kernel().await?;
-        let _ = crate::compute_ops::admit_workspace_route_kernel(&kernel, session_id).await?;
-        Ok(())
+        crate::compute_ops::admit_workspace_route_kernel(&kernel, session_id).await
     }
 
     async fn dispatch_compute_route(
@@ -928,6 +930,7 @@ impl NachoSessionDo {
         let direct_sid = match route {
             crate::compute_ops::ComputeRoute::ExecWs(sid)
             | crate::compute_ops::ComputeRoute::ExportFile(sid)
+            | crate::compute_ops::ComputeRoute::ImportFile(sid)
             | crate::compute_ops::ComputeRoute::ChangesExport(sid)
             | crate::compute_ops::ComputeRoute::ChangesPublished(sid)
             | crate::compute_ops::ComputeRoute::HydrateRepo(sid)
@@ -935,12 +938,29 @@ impl NachoSessionDo {
             _ => None,
         };
         if let Some(sid) = direct_sid {
-            self.admit_direct_compute(sid).await?;
+            let owner = self.admit_direct_compute(sid).await?;
+            if matches!(route, crate::compute_ops::ComputeRoute::ImportFile(_))
+                && !owner.is_container()
+            {
+                return json_response(&json!({ "error": "sandbox_unavailable" }), 409);
+            }
         }
         match route {
             crate::compute_ops::ComputeRoute::ExecWs(sid) => self.compute_exec_ws(sid, req).await,
             crate::compute_ops::ComputeRoute::ExportFile(sid) => {
                 self.compute_export_file(sid, req).await
+            }
+            crate::compute_ops::ComputeRoute::ImportFile(sid) => {
+                let values = crate::compute_ops::validate_import_headers(|name| {
+                    req.headers().get(name).ok().flatten()
+                });
+                let headers = match values {
+                    Ok(values) => values,
+                    Err((status, body)) => return json_response(&body, status),
+                };
+                map_direct_op_response(
+                    container_cf::import_file(&self.env, sid, req, headers).await,
+                )
             }
             crate::compute_ops::ComputeRoute::ChangesExport(sid) => {
                 self.compute_export_changes(sid, req).await

@@ -138,9 +138,12 @@ async fn collect_git_changes(root: &Path) -> ChangesPayload {
         .await
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let porcelain = git_stdout(root, &["status", "--porcelain", "-uall"])
-        .await
-        .unwrap_or_default();
+    let porcelain = git_stdout(
+        root,
+        &["status", "--porcelain", "-uall", "--", ":(exclude).attachments"],
+    )
+    .await
+    .unwrap_or_default();
     let mut acc = ChangeAcc::new();
     for line in porcelain.lines() {
         let Some((status_tag, rel)) = parse_porcelain_line(line) else {
@@ -288,7 +291,7 @@ async fn collect_hash_changes(state: &AppState) -> ChangesPayload {
             acc.record_file(rel.clone(), status.to_owned(), content, diff);
         }
     }
-    for rel in baseline.keys() {
+    for rel in baseline.keys().filter(|rel| !should_skip_rel(rel)) {
         let full = state.workspace_dir.join(rel);
         let still_present = full.exists()
             && fs::read(&full)

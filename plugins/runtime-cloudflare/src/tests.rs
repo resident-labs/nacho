@@ -870,3 +870,7 @@ mod tests_export_changes;
 
 #[path = "tests_hydrate_repo.rs"]
 mod tests_hydrate_repo;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests_import_file.rs"]
+mod tests_import_file;

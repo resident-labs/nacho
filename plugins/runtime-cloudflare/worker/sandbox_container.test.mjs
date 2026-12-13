@@ -1696,6 +1696,45 @@ test("promoted session file tools wake sleeping container and read restored file
   assert.deepEqual((await listResp.json()).files, ["restored.txt"]);
 });
 
+test("file import streams only to an awake container, without forwarding credentials", async () => {
+  const h = createHarness();
+  const bytes = new Uint8Array(10 * 1024 * 1024);
+  bytes.set([0xff, 0, 7], bytes.length - 3);
+  const path = Buffer.from(".attachments/id/ø notes.bin").toString("base64url");
+  const upload = () => new Request("https://sandbox.internal/__sandbox/files/import", {
+    method: "POST",
+    headers: {
+      "content-type": "application/octet-stream",
+      "x-nacho-session-id": "sess-1",
+      "x-nacho-expected-generation": "boot-gen-1",
+      "x-nacho-expected-workspace-id": "ws-1",
+      "x-nacho-file-size": String(bytes.length),
+      "x-nacho-file-path": path,
+      authorization: "Bearer not-forwarded",
+    },
+    body: bytes,
+  });
+  assert.equal((await h.doInstance.fetch(upload())).status, 409);
+  assert.equal(h.container.state.startCount, 0);
+  await h.doInstance.fetch(makeReq("/hydrate", { method: "POST", body: {} }));
+  const getPort = h.container.getTcpPort.bind(h.container);
+  h.container.getTcpPort = () => ({
+    async fetch(req) {
+      if (new URL(req.url).pathname !== "/files/import") return getPort().fetch(req);
+      assert.equal(req.headers.get("authorization"), null);
+      assert.equal(req.headers.get("x-nacho-file-path"), path);
+      assert.equal(req.headers.get("x-nacho-file-size"), String(bytes.length));
+      assert.equal(req.headers.get("x-nacho-expected-generation"), "boot-gen-1");
+      assert.equal(req.headers.get("x-nacho-expected-workspace-id"), "ws-1");
+      assert.deepEqual(new Uint8Array(await req.arrayBuffer()), bytes);
+      return Response.json({ created: true });
+    },
+  });
+  assert.deepEqual(await (await h.doInstance.fetch(upload())).json(), { created: true });
+  await h.flushPending();
+  assert.equal(h.doInstance.inFlight, 0);
+});
+
 test("direct hydrate/repo streams binary archive without bearer and hydrate/probe checks awake state", async () => {
   const seen = [];
   const h = createHarness();

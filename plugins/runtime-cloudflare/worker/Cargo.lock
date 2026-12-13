@@ -674,6 +674,7 @@ dependencies = [
 name = "nacho-tools-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
