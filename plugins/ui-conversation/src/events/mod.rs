@@ -73,6 +73,7 @@ pub(crate) fn build(events: &[SessionEvent], files: &BTreeMap<String, u64>) -> V
                 turn_items.push(assistant_message(event, show_actions));
             }
             "cancelled" => turn_items.push(cancelled_note()),
+            "empty_response" => turn_items.push(empty_response_note(event)),
             "error" => turn_items.push(error_note(event)),
             _ => {}
         }
@@ -90,7 +91,9 @@ fn next_in_same_turn(rest: &[SessionEvent]) -> bool {
         match event.kind.as_str() {
             "tool_result" => continue,
             "user_message" => return false,
-            "tool_call" | "assistant_message" | "cancelled" | "error" => return true,
+            "tool_call" | "assistant_message" | "cancelled" | "empty_response" | "error" => {
+                return true;
+            }
             _ => continue,
         }
     }
@@ -477,6 +480,15 @@ fn cancelled_note() -> UiNode {
     nodes::text("Stopped.", TextSize::Xs, UiTone::Muted)
 }
 
+fn empty_response_note(event: &SessionEvent) -> UiNode {
+    let message = content(&event.payload);
+    let text = if message.trim().is_empty() {
+        "Model finished without returning a response."
+    } else {
+        &message
+    };
+    nodes::text(text, TextSize::Xs, UiTone::Muted)
+}
 
 fn error_note(event: &SessionEvent) -> UiNode {
     let message = content(&event.payload);

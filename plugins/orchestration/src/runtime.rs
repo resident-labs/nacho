@@ -323,7 +323,12 @@ pub(crate) async fn latest_summary<H: Host>(host: &H, session_id: &str) -> Optio
     res.events
         .iter()
         .rev()
-        .find(|event| event.kind == "assistant_message" || event.kind == "error")
+        .find(|event| {
+            matches!(
+                event.kind.as_str(),
+                "assistant_message" | "empty_response" | "error"
+            )
+        })
         .and_then(|event| event.payload.get("content").and_then(Value::as_str))
         .map(str::trim)
         .filter(|text| !text.is_empty())
