@@ -446,7 +446,7 @@ async fn on_done<H: Host>(
             "role": "system",
             "content": "Model finished without returning a response."
         });
-        store::append(host, &checkpoint.session_id, "error", event).await?;
+        store::append(host, &checkpoint.session_id, "empty_response", event).await?;
     }
     let payload = json!({
         "session_id": &checkpoint.session_id,

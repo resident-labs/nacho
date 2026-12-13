@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use crate::api;
 use crate::host::{Host, HostError, HostFuture};
 
+mod empty_response;
 mod remote;
 
 #[derive(Default)]
