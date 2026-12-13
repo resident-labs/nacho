@@ -13,6 +13,7 @@ fn input(content: &str, visible: bool) -> PreModelMessage {
         attachments: Vec::new(),
         visible,
         expire_on_compact: true,
+        continuation: Default::default(),
     }
 }
 

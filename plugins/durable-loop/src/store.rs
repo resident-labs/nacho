@@ -300,6 +300,7 @@ pub(crate) async fn enqueue_steer<H: Host>(
         attachments: request.attachments.clone(),
         visible: request.visible,
         expire_on_compact: false,
+        continuation: Default::default(),
     });
     let count = items.len();
     save_inbox(host, &request.session_id, &items).await?;

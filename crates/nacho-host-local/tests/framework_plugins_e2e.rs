@@ -1,11 +1,10 @@
 use std::error::Error;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use nacho_contracts::agent::{
-    PreModelMessage, PreModelPayload, RunTurnReq, SteerReq, SteerRes, SystemPromptPayload,
-    SystemPromptSection, TurnRes,
+    LoopPhase, PreModelContinuation, PreModelMessage, PreModelPayload, RunTurnReq, SteerReq,
+    SteerRes, SystemPromptPayload, SystemPromptSection, TurnRes,
 };
 use nacho_contracts::llm::ModelConfig;
 use nacho_contracts::protocol::PluginToggleReq;
@@ -105,9 +104,7 @@ async fn register_shell_extensions(ctx: &Context) -> Result<(), KernelError> {
     Ok(())
 }
 
-struct LoopHooksPlugin {
-    injected_once: AtomicBool,
-}
+struct LoopHooksPlugin;
 
 impl PluginInstance for LoopHooksPlugin {
     fn describe(&self) -> Manifest {
@@ -148,15 +145,20 @@ impl PluginInstance for LoopHooksPlugin {
                 return Ok(InterceptOutcome::Pass(Payload::json(&payload)?));
             }
             if topic == topics::AGENT_PRE_MODEL
-                && !self.injected_once.swap(true, Ordering::SeqCst)
                 && let Ok(mut payload) = data.parse_json::<PreModelPayload>()
+                && payload.step <= 1
             {
                 payload.messages.push(PreModelMessage {
-                    content: "Runtime reminder.".to_owned(),
+                    content: match payload.step {
+                        0 => "Runtime reminder.",
+                        _ => "Updated reminder.",
+                    }
+                    .to_owned(),
                     images: Vec::new(),
                     attachments: Vec::new(),
                     visible: false,
                     expire_on_compact: false,
+                    continuation: PreModelContinuation::ContextOnly,
                 });
                 return Ok(InterceptOutcome::Pass(Payload::json(&payload)?));
             }
@@ -184,7 +186,10 @@ async fn spawn_mock_llm_server(captured: Arc<Mutex<Vec<Value>>>) -> Result<Strin
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     tokio::spawn(async move {
-        if let Ok((mut stream, _)) = listener.accept().await {
+        for content in ["ack", ""] {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
             let body = read_http_body(&mut stream).await;
             if let Ok(parsed) = serde_json::from_str::<Value>(&body) {
                 captured
@@ -193,7 +198,7 @@ async fn spawn_mock_llm_server(captured: Arc<Mutex<Vec<Value>>>) -> Result<Strin
                     .push(parsed);
             }
             let reply = json!({
-                "choices": [{ "message": { "content": "ack" }, "finish_reason": "stop" }],
+                "choices": [{ "message": { "content": content }, "finish_reason": "stop" }],
                 "usage": { "prompt_tokens": 50, "completion_tokens": 5 }
             })
             .to_string();
@@ -303,12 +308,7 @@ async fn ui_shell_framework_extensions_render_and_clean_up_on_disable()
 async fn durable_loop_hooks_and_steer_work_end_to_end() -> Result<(), Box<dyn Error>> {
     let (kernel, _rpc) = boot_full_kernel(None).await?;
     kernel
-        .register_plugin(
-            Arc::new(LoopHooksPlugin {
-                injected_once: AtomicBool::new(false),
-            }),
-            Payload::empty(),
-        )
+        .register_plugin(Arc::new(LoopHooksPlugin), Payload::empty())
         .await?;
 
     let captured = Arc::new(Mutex::new(Vec::new()));
@@ -347,6 +347,7 @@ async fn durable_loop_hooks_and_steer_work_end_to_end() -> Result<(), Box<dyn Er
         &serde_json::to_value(test_turn_req(base_url))?,
     )
     .await?;
+    assert!(matches!(turn.phase, LoopPhase::Completed { answer } if answer == "ack"));
     assert_eq!(turn.step, 1);
 
     assert_captured_hook_messages(&captured)?;
@@ -362,7 +363,11 @@ async fn durable_loop_hooks_and_steer_work_end_to_end() -> Result<(), Box<dyn Er
         })?,
     )
     .await?;
-    assert!(events.events.iter().any(|e| e.kind == "context_message"));
+    assert!(
+        events.events.iter().any(|e| {
+            e.kind == "context_message" && e.payload["content"] == "Updated reminder."
+        })
+    );
     Ok(())
 }
 

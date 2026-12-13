@@ -94,6 +94,18 @@ pub struct SystemPromptPayload {
     pub sections: Vec<SystemPromptSection>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreModelContinuation {
+    #[default]
+    FollowUp,
+    ContextOnly,
+}
+
+fn is_follow_up(value: &PreModelContinuation) -> bool {
+    *value == PreModelContinuation::FollowUp
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreModelMessage {
     pub content: String,
@@ -105,6 +117,8 @@ pub struct PreModelMessage {
     pub visible: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expire_on_compact: bool,
+    #[serde(default, skip_serializing_if = "is_follow_up")]
+    pub continuation: PreModelContinuation,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
