@@ -188,7 +188,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> ExportResult<Option<&'a
     Ok(Some(text))
 }
 
-fn required_header(headers: &HeaderMap, name: &str) -> ExportResult<String> {
+pub(crate) fn required_header(headers: &HeaderMap, name: &str) -> ExportResult<String> {
     let Some(raw) = header_str(headers, name)? else {
         return Err(export_err(
             StatusCode::BAD_REQUEST,
@@ -265,6 +265,13 @@ fn validate_repo_subpath(raw: &str) -> ExportResult<(String, Vec<String>)> {
         ));
     }
     let segs = validate_export_path(raw)?;
+    if segs.first() == Some(&".attachments") {
+        return Err(export_err(
+            StatusCode::BAD_REQUEST,
+            "invalid_path",
+            "reserved attachment directory",
+        ));
+    }
     if segs.contains(&".git") {
         return Err(export_err(
             StatusCode::BAD_REQUEST,

@@ -122,6 +122,7 @@ pub async fn promotion_poll_delay() {
 pub enum ComputeRoute<'a> {
     ExecWs(&'a str),
     ExportFile(&'a str),
+    ImportFile(&'a str),
     ChangesExport(&'a str),
     ChangesPublished(&'a str),
     HydrateRepo(&'a str),
@@ -140,6 +141,7 @@ pub fn classify_compute_route<'a>(method: &str, path: &'a str) -> Option<Compute
     match (method, tail) {
         ("GET", "exec/ws") => Some(ComputeRoute::ExecWs(session_id)),
         ("POST", "export") => Some(ComputeRoute::ExportFile(session_id)),
+        ("POST", "files/import") => Some(ComputeRoute::ImportFile(session_id)),
         ("POST", "changes/export") => Some(ComputeRoute::ChangesExport(session_id)),
         ("POST", "changes/published") => Some(ComputeRoute::ChangesPublished(session_id)),
         ("POST", "hydrate/repo") => Some(ComputeRoute::HydrateRepo(session_id)),
@@ -185,6 +187,8 @@ pub struct ValidatedChangesForward {
 }
 
 pub const MAX_PROBE_BODY_BYTES: usize = 16 * 1024;
+const MAX_IMPORT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_ENCODED_PATH_BYTES: usize = (".attachments/".len() + 128 + 1 + 200).div_ceil(3) * 4;
 
 fn is_printable_ascii(raw: &str) -> bool {
     raw.bytes().all(|b| (0x20..=0x7e).contains(&b))
@@ -217,6 +221,35 @@ fn validate_identity_pair(gen_raw: &str, ws_raw: &str) -> Result<(String, String
         ));
     }
     Ok((gen_id.to_owned(), ws_id.to_owned()))
+}
+
+pub fn validate_import_headers(
+    header: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<(&'static str, String)>, (u16, Value)> {
+    let (generation, workspace) = validate_identity_pair(
+        &header("x-nacho-expected-generation").unwrap_or_default(),
+        &header("x-nacho-expected-workspace-id").unwrap_or_default(),
+    )?;
+    let path = header("x-nacho-file-path").unwrap_or_default();
+    let size = header("x-nacho-file-size")
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or_else(|| invalid_input_err("missing or invalid file size"))?;
+    if size > MAX_IMPORT_BYTES {
+        return Err((413, json!({ "error": "payload_too_large" })));
+    }
+    if header("content-type").as_deref() != Some("application/octet-stream")
+        || path.is_empty()
+        || path.len() > MAX_ENCODED_PATH_BYTES
+    {
+        return Err(invalid_input_err("invalid file headers"));
+    }
+    Ok(vec![
+        ("content-type", "application/octet-stream".to_owned()),
+        ("x-nacho-expected-generation", generation),
+        ("x-nacho-expected-workspace-id", workspace),
+        ("x-nacho-file-path", path),
+        ("x-nacho-file-size", size.to_string()),
+    ])
 }
 
 fn validate_oid_field(raw: &str, field: &str) -> Result<String, (u16, Value)> {
@@ -1714,6 +1747,43 @@ mod tests {
         assert_eq!(sent.language, "shell");
         assert_eq!(sent.cwd.as_deref(), Some("packages/app"));
         assert_eq!(sent.backend, ExecBackendHint::Container);
+    }
+
+    #[test]
+    fn file_import_has_a_dedicated_route_and_forwards_only_bounded_headers() {
+        let route = "/compute/sessions/s1/files/import";
+        assert_eq!(
+            classify_compute_route("POST", route),
+            Some(ComputeRoute::ImportFile("s1"))
+        );
+        assert_eq!(
+            classify_compute_route("GET", route),
+            Some(ComputeRoute::NotFound)
+        );
+        let mut values = BTreeMap::from([
+            ("authorization", "do-not-forward"),
+            ("content-type", "application/octet-stream"),
+            ("x-nacho-expected-generation", "boot-1"),
+            ("x-nacho-expected-workspace-id", "ws-1"),
+            ("x-nacho-file-size", "10485760"),
+            ("x-nacho-file-path", "LmF0dGFjaG1lbnRzL2lkL2E"),
+        ]);
+        let headers = validate_import_headers(|k| values.get(k).map(ToString::to_string)).unwrap();
+        assert!(!headers.iter().any(|(name, _)| *name == "authorization"));
+        values.insert("x-nacho-file-size", "10485761");
+        assert_eq!(
+            validate_import_headers(|k| values.get(k).map(ToString::to_string))
+                .unwrap_err()
+                .0,
+            413
+        );
+        values.remove("x-nacho-expected-workspace-id");
+        assert_eq!(
+            validate_import_headers(|k| values.get(k).map(ToString::to_string))
+                .unwrap_err()
+                .0,
+            400
+        );
     }
 
     #[test]

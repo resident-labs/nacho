@@ -366,7 +366,7 @@ fn strip_workspace_prefix<'a>(base: &Path, raw: &'a str) -> Result<&'a str, Stri
 }
 
 pub fn should_skip_rel(rel: &str) -> bool {
-    rel.split('/').any(|seg| SKIP_DIRS.contains(&seg))
+    Path::new(rel).starts_with(".attachments") || rel.split('/').any(|seg| SKIP_DIRS.contains(&seg))
 }
 
 pub fn hash_bytes(bytes: &[u8]) -> u64 {

@@ -564,8 +564,6 @@ pub async fn hydrate_repo(
     incoming: &Request,
     validated: &compute_ops::ValidatedHydrateRepoHeaders,
 ) -> Result<Response, DirectOpError> {
-    let stub = container_stub(env, session_id).map_err(DirectOpError::Unavailable)?;
-    let url = format!("{CONTAINER_BASE_URL}/__sandbox/hydrate/repo");
     let headers = Headers::new();
     let _ = headers.set("content-type", &validated.content_type);
     let _ = headers.set("x-nacho-session-id", session_id);
@@ -584,6 +582,48 @@ pub async fn hydrate_repo(
     if let Some(ref email) = validated.git_user_email {
         let _ = headers.set("x-nacho-git-user-email", email);
     }
+    post_direct_stream(
+        env,
+        session_id,
+        incoming,
+        "/__sandbox/hydrate/repo",
+        headers,
+    )
+    .await
+}
+
+pub async fn import_file(
+    env: &Env,
+    session_id: &str,
+    incoming: &Request,
+    values: Vec<(&str, String)>,
+) -> Result<Response, DirectOpError> {
+    let headers = Headers::new();
+    for (name, value) in values {
+        headers
+            .set(name, &value)
+            .map_err(|e| DirectOpError::Transport(e.to_string()))?;
+    }
+    let _ = headers.set("x-nacho-session-id", session_id);
+    post_direct_stream(
+        env,
+        session_id,
+        incoming,
+        "/__sandbox/files/import",
+        headers,
+    )
+    .await
+}
+
+async fn post_direct_stream(
+    env: &Env,
+    session_id: &str,
+    incoming: &Request,
+    path: &str,
+    headers: Headers,
+) -> Result<Response, DirectOpError> {
+    let stub = container_stub(env, session_id).map_err(DirectOpError::Unavailable)?;
+    let url = format!("{CONTAINER_BASE_URL}{path}");
     let mut init = RequestInit::new();
     init.with_method(Method::Post);
     init.with_headers(headers);

@@ -6,6 +6,7 @@ mod export_changes;
 mod files;
 mod hydrate;
 mod hydrate_repo;
+mod import;
 mod state;
 mod storage;
 mod tar_unpack;
@@ -77,6 +78,10 @@ pub fn router(state: AppState) -> Router {
         .route("/files/sizes", post(files::file_sizes))
         .route("/files/snapshot", post(files::snapshot_files))
         .route("/files/export", post(export::export_file))
+        .route(
+            "/files/import",
+            post(import::import_file).layer(DefaultBodyLimit::max(export_changes::MAX_FILE_BYTES)),
+        )
         .route("/changes", get(changes::get_changes))
         .route("/changes/export", post(export_changes::export_changes))
         .route("/changes/published", post(export_changes::mark_published))

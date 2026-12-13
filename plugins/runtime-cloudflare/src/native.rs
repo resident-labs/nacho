@@ -17,6 +17,8 @@ use crate::export_changes::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::hydrate_repo::{self, HydrateRepoReq, HydrateRepoRes, ProbeRepoReq, ProbeRepoRes};
 #[cfg(not(target_arch = "wasm32"))]
+use crate::import_file::{self, ImportFileReq, ImportFileRes};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::stream_exec::{
     self, ExportFileReq, ExportFileRes, SandboxExecStream, SandboxIdentity, StreamExecOpenReq,
 };
@@ -80,6 +82,18 @@ impl RuntimeCloudflareNativePlugin {
         let host = ContextHost::new(ctx);
         let config = api::load_config(&host).await.map_err(kernel_error)?;
         stream_exec::export_file_via_host(&host, &config, req)
+            .await
+            .map_err(|err| KernelError::plugin(err.code, err.message))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn import_workspace_file(
+        &self,
+        req: &ImportFileReq,
+    ) -> Result<ImportFileRes, KernelError> {
+        let host = ContextHost::new(self.context()?);
+        let config = api::load_config(&host).await.map_err(kernel_error)?;
+        import_file::import_file_direct(&config, req)
             .await
             .map_err(|err| KernelError::plugin(err.code, err.message))
     }

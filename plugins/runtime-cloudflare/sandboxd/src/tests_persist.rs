@@ -544,3 +544,7 @@ async fn ws_exec_blocks_workspace_export_and_freeze_rejects_ws_exec() {
     let _ = ws2.close(None).await;
     server.abort();
 }
+
+#[cfg(target_os = "linux")]
+#[path = "tests_import.rs"]
+mod tests_import;

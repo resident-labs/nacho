@@ -656,3 +656,23 @@ async fn fails_closed_when_configured_excludes_file_is_unreadable() {
     assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(res["error"], json!("git_error"));
 }
+
+#[tokio::test]
+async fn root_workspace_excludes_staged_and_untracked_attachments_only() {
+    let repo = setup_repo(&[("main.txt", b"before")]).await;
+    let dir = repo.ws.join(".attachments/att_a");
+    std::fs::create_dir_all(&dir).unwrap_or_else(|_| unreachable!());
+    std::fs::write(dir.join("notes"), b"private").unwrap_or_else(|_| unreachable!());
+    git_ok(&repo.ws, &["add", ".attachments"]);
+    std::fs::write(dir.join("file two"), b"private").unwrap_or_else(|_| unreachable!());
+    std::fs::write(repo.ws.join("main.txt"), b"after").unwrap_or_else(|_| unreachable!());
+    let before = git_ok(&repo.ws, &["status", "--porcelain"]);
+    let (_, delta) = call_json(&repo.app, Method::GET, "/changes", None).await;
+    assert_eq!(delta["files"], json!({"main.txt": "after"}));
+    assert!(!delta.to_string().contains(".attachments"));
+    let (status, res) = post_export(&repo, &repo.base_tree).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["entries"][0]["path"], "main.txt");
+    assert!(!res.to_string().contains(".attachments"));
+    assert_eq!(git_ok(&repo.ws, &["status", "--porcelain"]), before);
+}

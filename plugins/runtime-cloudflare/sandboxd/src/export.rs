@@ -226,7 +226,7 @@ fn read_confined_file(_root: &Path, _segments: &[String], _limit: usize) -> Expo
     ))
 }
 
-fn read_bounded(mut file: std::fs::File, limit: usize) -> ExportResult<Vec<u8>> {
+pub(crate) fn read_bounded(mut file: std::fs::File, limit: usize) -> ExportResult<Vec<u8>> {
     let mut out = Vec::new();
     let mut buf = [0_u8; READ_CHUNK_BYTES];
     loop {
@@ -253,7 +253,7 @@ fn read_bounded(mut file: std::fs::File, limit: usize) -> ExportResult<Vec<u8>> 
 }
 
 #[cfg(unix)]
-fn path_to_cstring(raw: &str) -> ExportResult<CString> {
+pub(crate) fn path_to_cstring(raw: &str) -> ExportResult<CString> {
     CString::new(raw).map_err(|_| {
         export_err(
             StatusCode::BAD_REQUEST,
@@ -289,7 +289,7 @@ fn map_open_errno(err: std::io::Error) -> (StatusCode, Json<ExportErrorRes>) {
 }
 
 #[cfg(unix)]
-fn open_root_dir(root: &Path) -> ExportResult<std::os::fd::OwnedFd> {
+pub(crate) fn open_root_dir(root: &Path) -> ExportResult<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
     use std::os::unix::ffi::OsStrExt;
     let cpath = CString::new(root.as_os_str().as_bytes()).map_err(|_| {
@@ -320,7 +320,7 @@ fn open_root_dir(root: &Path) -> ExportResult<std::os::fd::OwnedFd> {
 }
 
 #[cfg(unix)]
-fn open_subdir_nofollow(
+pub(crate) fn open_subdir_nofollow(
     dir_fd: &std::os::fd::OwnedFd,
     segment: &str,
 ) -> ExportResult<std::os::fd::OwnedFd> {
@@ -335,7 +335,7 @@ fn open_subdir_nofollow(
 }
 
 #[cfg(unix)]
-fn open_leaf_nonblock(
+pub(crate) fn open_leaf_nonblock(
     dir_fd: &std::os::fd::OwnedFd,
     segment: &str,
 ) -> ExportResult<std::os::fd::OwnedFd> {
@@ -350,7 +350,7 @@ fn open_leaf_nonblock(
 }
 
 #[cfg(unix)]
-fn verify_regular_file(fd: &std::os::fd::OwnedFd) -> ExportResult<u64> {
+pub(crate) fn verify_regular_file(fd: &std::os::fd::OwnedFd) -> ExportResult<u64> {
     use std::os::fd::AsRawFd;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
     let rc = unsafe { libc::fstat(fd.as_raw_fd(), stat.as_mut_ptr()) };

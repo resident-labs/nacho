@@ -161,7 +161,7 @@ fn is_printable_ascii(raw: &str) -> bool {
     raw.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
-fn validate_ascii_identity<'a>(
+pub(crate) fn validate_ascii_identity<'a>(
     expected_gen: &'a str,
     expected_ws: &'a str,
 ) -> Result<(&'a str, &'a str), StreamExecError> {
@@ -314,7 +314,7 @@ pub(crate) async fn probe_repo_direct(
     Ok(parsed)
 }
 
-fn build_no_redirect_client() -> Result<reqwest::Client, StreamExecError> {
+pub(crate) fn build_no_redirect_client() -> Result<reqwest::Client, StreamExecError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(HTTP_TIMEOUT)
@@ -394,7 +394,7 @@ async fn post_json_bounded(
     read_checked_response(url, resp).await
 }
 
-async fn read_checked_response(
+pub(crate) async fn read_checked_response(
     url: &str,
     resp: reqwest::Response,
 ) -> Result<Vec<u8>, StreamExecError> {

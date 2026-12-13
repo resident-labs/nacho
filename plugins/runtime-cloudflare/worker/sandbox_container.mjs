@@ -1648,19 +1648,14 @@ export function createSandboxContainer(BaseClass) {
       return await this.handleDirectJsonPost(request, "/files/export");
     }
 
-    async handleHydrateRepo(request) {
-      return await this.handleDirectPost(request, "/hydrate/repo", async (url, signal) => {
+    async handleDirectUpload(request, targetPath, fields) {
+      return await this.handleDirectPost(request, targetPath, async (url, signal) => {
         const forwardHeaders = new Headers();
         const allowed = [
           "content-type",
           "x-nacho-expected-generation",
           "x-nacho-expected-workspace-id",
-          "x-nacho-repo-subpath",
-          "x-nacho-branch",
-          "x-nacho-base-commit",
-          "x-nacho-expected-tree-sha",
-          "x-nacho-git-user-name",
-          "x-nacho-git-user-email",
+          ...fields,
         ];
         for (const name of allowed) {
           const val = request.headers.get(name);
@@ -2005,6 +2000,12 @@ export function createSandboxContainer(BaseClass) {
         this.clearPromise = promise;
         return await promise;
       }
+      if (url.pathname === "/__sandbox/files/import") {
+        return await this.handleDirectUpload(request, "/files/import", [
+          "x-nacho-file-path",
+          "x-nacho-file-size",
+        ]);
+      }
       if (url.pathname === "/__sandbox/files/export") {
         return await this.handleFileExport(request);
       }
@@ -2015,7 +2016,14 @@ export function createSandboxContainer(BaseClass) {
         return await this.handleDirectJsonPost(request, "/changes/published");
       }
       if (url.pathname === "/__sandbox/hydrate/repo") {
-        return await this.handleHydrateRepo(request);
+        return await this.handleDirectUpload(request, "/hydrate/repo", [
+          "x-nacho-repo-subpath",
+          "x-nacho-branch",
+          "x-nacho-base-commit",
+          "x-nacho-expected-tree-sha",
+          "x-nacho-git-user-name",
+          "x-nacho-git-user-email",
+        ]);
       }
       if (url.pathname === "/__sandbox/hydrate/probe") {
         return await this.handleDirectJsonPost(request, "/hydrate/probe");

@@ -25,7 +25,7 @@ const MAX_CAPTURE_FILE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CAPTURE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DISCOVERY_BYTES: usize = 1024 * 1024;
 const MAX_ENTRIES: usize = 200;
-const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DIFF_LIST_BYTES: usize = 1024 * 1024;
 const MAX_WIRE_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
@@ -241,6 +241,13 @@ fn resolve_repo_root(workspace_dir: &Path, subpath: Option<&str>) -> ExportResul
     let root = match subpath {
         Some(raw) if !raw.is_empty() => {
             let segs = validate_export_path(raw)?;
+            if segs.first() == Some(&".attachments") {
+                return Err(export_err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_path",
+                    "reserved attachment directory",
+                ));
+            }
             segs.into_iter()
                 .fold(workspace_dir.to_path_buf(), |acc, seg| acc.join(seg))
         }
@@ -321,8 +328,8 @@ pub async fn export_changes(
     };
     let res = run_export_changes(
         &git,
-        &base_tree_sha,
-        base_commit_sha.as_deref(),
+        (&base_tree_sha, base_commit_sha.as_deref()),
+        repo_root == state.workspace_dir,
         &budget,
         (&state.generation, &workspace_id),
     )
@@ -425,15 +432,36 @@ fn serialize_bounded_response(res: &ExportChangesRes) -> ExportResult<Response> 
 
 async fn run_export_changes(
     git: &GitRunner<'_>,
-    base_tree_sha: &str,
-    base_commit_sha: Option<&str>,
+    (base_tree_sha, base_commit_sha): (&str, Option<&str>),
+    workspace_root: bool,
     budget: &DeltaBudget,
     identity: (&str, &str),
 ) -> ExportResult<ExportChangesRes> {
     verify_tree_object(git, base_tree_sha, "base_tree_not_found").await?;
     let tmp_index = seed_temp_index(git).await?;
     check_unmerged_index(git, tmp_index.path()).await?;
-    let candidates = discover_candidates(git, tmp_index.path()).await?;
+    if workspace_root {
+        let reset = git
+            .run(
+                &["reset", "-q", base_tree_sha, "--", ".attachments"],
+                Some(tmp_index.path()),
+                None,
+                StreamCaps {
+                    max_stdout_bytes: MAX_DISCOVERY_BYTES,
+                    max_nul_records: None,
+                    overflow_code: "git_error",
+                },
+            )
+            .await?;
+        if !reset.success {
+            return Err(export_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "git_error",
+                "failed to exclude attachments",
+            ));
+        }
+    }
+    let candidates = discover_candidates(git, tmp_index.path(), workspace_root).await?;
     let (removals, additions) = partition_candidates(git, tmp_index.path(), &candidates).await?;
     apply_index_updates(git, tmp_index.path(), &removals, &additions).await?;
     let snapshot_tree_sha = write_snapshot_tree(git, tmp_index.path()).await?;
@@ -801,11 +829,20 @@ async fn check_unmerged_index(git: &GitRunner<'_>, tmp_index: &Path) -> ExportRe
 async fn discover_candidates(
     git: &GitRunner<'_>,
     tmp_index: &Path,
+    workspace_root: bool,
 ) -> ExportResult<BTreeSet<String>> {
     let mut paths = BTreeSet::new();
+    let mut diff = vec!["diff-files", "--name-only", "-z"];
+    let mut others = vec!["ls-files", "--others", "--exclude-standard", "-z"];
+    if workspace_root {
+        for args in [&mut diff, &mut others] {
+            args.insert(0, "--no-literal-pathspecs");
+            args.extend(["--", ":(exclude).attachments"]);
+        }
+    }
     let diff_out = git
         .run(
-            &["diff-files", "--name-only", "-z"],
+            &diff,
             Some(tmp_index),
             None,
             StreamCaps {
@@ -825,7 +862,7 @@ async fn discover_candidates(
     parse_nul_paths(&diff_out.stdout, &mut paths)?;
     let others_out = git
         .run(
-            &["ls-files", "--others", "--exclude-standard", "-z"],
+            &others,
             Some(tmp_index),
             None,
             StreamCaps {

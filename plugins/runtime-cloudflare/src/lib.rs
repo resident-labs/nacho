@@ -29,6 +29,8 @@ pub mod export_changes;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod hydrate_repo;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+mod import_file;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub mod stream_exec;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod sync;
@@ -46,6 +48,8 @@ pub use hydrate_repo::{
     CheckoutProbeState, HydrateRepoReq, HydrateRepoRes, HydrateRepoStatus, ProbeRepoReq,
     ProbeRepoRes,
 };
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub use import_file::{ImportFileReq, ImportFileRes};
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 pub use stream_exec::{
     ExportFileReq, ExportFileRes, HostStreamCommand, SandboxExecStream, SandboxIdentity,
