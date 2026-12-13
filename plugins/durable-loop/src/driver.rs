@@ -1,5 +1,5 @@
 use nacho_contracts::agent::{
-    LoopCheckpoint, LoopPhase, PromptUsage, ResumeReq, RunTurnReq, TurnRes,
+    LoopCheckpoint, LoopPhase, PreModelContinuation, PromptUsage, ResumeReq, RunTurnReq, TurnRes,
 };
 use nacho_contracts::llm::{CompleteReq, CompleteRes, ImageAttachment, ToolDef};
 use nacho_contracts::tools::{InvokeToolReq, ListToolsReq, ListToolsRes};
@@ -434,9 +434,14 @@ async fn on_done<H: Host>(
     {
         *last_pre_model_step = Some(checkpoint.step);
         let pending = hooks::collect_pre_model(host, checkpoint).await?;
-        if !pending.is_empty() {
+        let follow_up = pending.iter().any(|message| {
+            message.visible || message.continuation == PreModelContinuation::FollowUp
+        });
+        if follow_up {
             checkpoint.phase = LoopPhase::PendingModel;
-            hooks::commit_pre_model(host, checkpoint, pending).await?;
+        }
+        hooks::commit_pre_model(host, checkpoint, pending).await?;
+        if follow_up {
             emit_ui(host, checkpoint).await;
             return Ok(());
         }
